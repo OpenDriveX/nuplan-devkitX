@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Check lockfile and ruff lint
+        run: |
+          uv lock --check
+          uvx ruff check
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build sdist and C++20 nanobind wheel
+        run: uv build --out-dir dist
+      - name: Install wheel into isolated venv
+        run: |
+          uv venv --clear .venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python dist/nuplan_devkitx-*.whl
+      - name: Verify C++20 extension and zero-extra core runtime imports
+        run: |
+          cd /tmp
+          "${{ github.workspace }}/.venv/bin/python" -c "
+          from nuplan._fast import _fast_sim_cpp, get_math_mode
+          assert get_math_mode() == 'algo_exact'
+          assert _fast_sim_cpp.__cpp_standard__ >= 202002
+          assert _fast_sim_cpp.geos_bridge_available() is True
+          assert _fast_sim_cpp.sqlite_bridge_available() is True
+          from nuplan.common.utils.file_backed_barrier import FileBackedBarrier
+          from nuplan.database.utils.pointclouds.lidar import LidarPointCloud
+          from nuplan.planning.nuboard.nuboard import NuBoard
+          from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
+          from nuplan.planning.simulation.simulation import Simulation
+          from nuplan.planning.metrics.metric_engine import MetricsEngine
+          "
+      - name: Run full test suite across numerical modes
+        run: |
+          uv pip install --python .venv/bin/python pytest hypothesis python-flint
+          cd /tmp
+          "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/" --pyargs nuplan.cli.test.test_nuplan_cli
+          NUPLAN_MATH_MODE=math_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}"/tests/test_exact_math*.py
+          NUPLAN_MATH_MODE=algo_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}"/tests/test_fast_parity*.py "${{ github.workspace }}/tests/test_fast_cpp.py"
+          NUPLAN_FAST_CPP=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/test_fast_config.py" "${{ github.workspace }}/tests/test_packaging.py" "${{ github.workspace }}/tests/test_yaml_hydra_compat.py"
+          NUPLAN_FAST=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/test_fast_config.py" "${{ github.workspace }}/tests/test_packaging.py" "${{ github.workspace }}/tests/test_yaml_hydra_compat.py"

@@ -1,0 +1,6 @@
+learning_rate_monitor_callback:
+  _target_: nuplan.planning.training.modeling.torch_trainer.LearningRateMonitor
+  _convert_: 'all'
+
+  logging_interval: 'step'
+  log_momentum: true
