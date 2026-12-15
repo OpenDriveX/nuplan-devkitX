@@ -732,6 +732,7 @@ def test_polyline_project_point_exact_cpp_vs_python_dd_and_binary_privacy() -> N
     """Verify AABB-pruned C++20 polyline_project_point_exact_c matches Python 106-bit DD and .so leaks no host paths."""
     import shutil
     import subprocess
+    import tempfile
 
     from nuplan._fast.exact_math import _polyline_project_point_dd, exact_polyline_project_point
     from nuplan._fast.geometry_cpp import get_fast_sim_cpp
@@ -761,10 +762,23 @@ def test_polyline_project_point_exact_cpp_vs_python_dd_and_binary_privacy() -> N
         ref = _polyline_project_point_dd(pts, 0.5 * scale, 0.25 * scale)
         assert math.isclose(got, ref, rel_tol=1e-14, abs_tol=0.0)
 
-    # 2. Verify compiled .so contains zero build-machine absolute paths
+    # 2. Verify compiled extension contains zero build-machine or checkout absolute paths
     so_path = pathlib.Path(cpp.__file__).resolve()
     if shutil.which("strings"):
         raw_strings = subprocess.check_output(["strings", str(so_path)], text=True, errors="ignore")
-        for forbidden in ("/data/shared/", "/home/", "/tmp/build-env", "/project/csrc"):
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        candidates = (
+            repo_root,
+            repo_root / "csrc",
+            pathlib.Path.home().resolve(),
+            pathlib.Path(tempfile.gettempdir()).resolve() / "build-env",
+        )
+        forbidden_paths = {
+            form
+            for path in candidates
+            for form in (str(path), path.as_posix())
+            if len(form) > 4
+        }
+        for forbidden in sorted(forbidden_paths):
             assert forbidden not in raw_strings, f"Found build-machine path {forbidden!r} in {so_path}"
 
