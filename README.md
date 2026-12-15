@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/nuplan-devkitX/"><img src="https://img.shields.io/pypi/v/nuplan-devkitX" alt="PyPI" /></a>
-  <img src="https://img.shields.io/badge/python-3.10+-important" alt="Python version" />
+  <img src="https://img.shields.io/badge/python-3.12+-important" alt="Python version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 License" /></a>
   <a href="https://arxiv.org/abs/2106.11810"><img src="https://img.shields.io/badge/arXiv-2106.11810-b31b1b.svg" alt="nuPlan Paper" /></a>
 </p>
