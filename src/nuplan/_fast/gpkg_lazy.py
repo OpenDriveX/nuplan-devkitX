@@ -146,8 +146,7 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         with self._lock:
             if self._pk_col is not None and self._non_geom_cols is not None:
                 return self._pk_col, self._non_geom_cols
-            conn = self._backend._get_conn()
-            info = conn.execute(f'PRAGMA table_info("{self._layer_name}")').fetchall()
+            info = self._backend._fetchall(f'PRAGMA table_info("{self._layer_name}")')
             pk_found: Optional[str] = None
             non_geom_list: List[str] = []
             for row in info:
@@ -170,11 +169,10 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
             if self._meta_loaded:
                 return
             pk_col, non_geom = self._ensure_schema()
-            conn = self._backend._get_conn()
             # Put pk_col first if not already first.
             select_cols = [pk_col] + [c for c in non_geom if c != pk_col]
             sql_cols = ", ".join(f'"{c}"' for c in select_cols)
-            rows = conn.execute(f'SELECT {sql_cols} FROM "{self._layer_name}" ORDER BY "{pk_col}"').fetchall()
+            rows = self._backend._fetchall(f'SELECT {sql_cols} FROM "{self._layer_name}" ORDER BY "{pk_col}"')
             n = len(rows)
             if n == 0:
                 self._pk_ints = []
@@ -309,15 +307,15 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         g = self._geom_by_pk.get(pk_int)
         if g is not None:
             return g
+        backend = self._backend
         pk_col, _ = self._ensure_schema()
-        conn = self._backend._get_conn()
-        row = conn.execute(
+        row = backend._fetchone(
             f'SELECT "{self._geom_col}" FROM "{self._layer_name}" WHERE "{pk_col}" = ? LIMIT 1',
             (pk_int,),
-        ).fetchone()
+        )
         if row is None or row[0] is None:
             return None
-        g = self._backend.decode_single_blob(row[0])
+        g = backend.decode_single_blob(row[0])
         if g is None:
             # 3D or exotic geometry: fall back to GeoDataFrame geometry for this row.
             gdf = self.to_gdf()
@@ -332,23 +330,23 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
     def get_geoms_by_pks(self, pks: Sequence[int]) -> List[Any]:
         missing = [pk for pk in pks if pk not in self._geom_by_pk]
         if missing:
+            backend = self._backend
             pk_col, _ = self._ensure_schema()
-            conn = self._backend._get_conn()
             fetched_pks: List[int] = []
             fetched_blobs: List[bytes] = []
             for start in range(0, len(missing), _SQLITE_IN_CHUNK):
                 chunk = missing[start : start + _SQLITE_IN_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = conn.execute(
+                rows = backend._fetchall(
                     f'SELECT "{pk_col}", "{self._geom_col}" FROM "{self._layer_name}" WHERE "{pk_col}" IN ({placeholders})',
                     chunk,
-                ).fetchall()
+                )
                 for pk_val, blob in rows:
                     if blob is not None:
                         fetched_pks.append(int(pk_val))
                         fetched_blobs.append(blob)
             if fetched_pks:
-                decoded = self._backend.decode_blobs_batch(fetched_blobs)
+                decoded = backend.decode_blobs_batch(fetched_blobs)
                 if decoded is None:
                     gdf = self.to_gdf()
                     with self._lock:
@@ -418,10 +416,9 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
             if self._rtree_table is None:
                 self._rtree_loaded = True
                 return False
-            conn = self._backend._get_conn()
-            rows = conn.execute(
+            rows = self._backend._fetchall(
                 f'SELECT id, minx, maxx, miny, maxy FROM "{self._rtree_table}" ORDER BY id'
-            ).fetchall()
+            )
             if not rows:
                 empty_f = np.empty(0, dtype=np.float32)
                 self._rtree_minx = empty_f
@@ -826,21 +823,23 @@ def _make_transformers(proj_crs: str, utm_pipe: Optional[str]) -> Tuple[Any, Any
 
 
 class _TrackedConn:
-    """Thread-owned SQLite connection wrapper that closes on thread exit or explicit backend close."""
+    """Thread-owned SQLite connection wrapper with per-connection lock serializing queries vs close()."""
 
-    __slots__ = ("conn", "_closed", "__weakref__")
+    __slots__ = ("conn", "lock", "_closed", "__weakref__")
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
+        self.lock = threading.Lock()
         self._closed = False
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+        with self.lock:
+            if not self._closed:
+                self._closed = True
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
 
     def __del__(self) -> None:
         self.close()
@@ -906,14 +905,15 @@ class _LazyGpkgMapBackend:
         tf_xy = self._seed_thread_transformers(tr_fwd, tr_inv)
         return tr_fwd, tr_inv, tf_xy
 
-    def _get_conn(self) -> sqlite3.Connection:
+    def _get_tracked_conn(self) -> _TrackedConn:
         pid = os.getpid()
         gen = self._conn_gen
         state = getattr(self._tls, "conn_state", None)
-        if state is not None and state[0] == pid and state[1] == gen:
-            return cast(sqlite3.Connection, state[2])
+        if state is not None and state[0] == pid and state[1] == gen and not state[2]._closed:
+            return cast(_TrackedConn, state[2])
         # Strictly owned by the calling thread; check_same_thread=False only allows close() /
-        # clear_lazy_gpkg_caches() to release OS file handles across threads (prevents WinError 32).
+        # clear_lazy_gpkg_caches() to release OS file handles across threads (prevents WinError 32),
+        # serialized against concurrent queries via tracked.lock.
         conn = connect_sqlite_ro(self._path_on_disk, immutable=self._immutable, check_same_thread=False)
         tracked = _TrackedConn(conn)
         with self._conn_lock:
@@ -922,8 +922,59 @@ class _LazyGpkgMapBackend:
                 # close() raced with connect; bind to current generation so future close() still tracks it.
                 gen = cur_gen
             self._open_conns.add(tracked)
-        self._tls.conn_state = (pid, gen, conn, tracked)
-        return conn
+        self._tls.conn_state = (pid, gen, tracked)
+        return tracked
+
+    def _get_conn(self) -> sqlite3.Connection:
+        return self._get_tracked_conn().conn
+
+    def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
+        """Execute ``sql`` and fetch all rows under per-connection lock, retrying if closed concurrently."""
+        for _ in range(3):
+            tracked = self._get_tracked_conn()
+            with tracked.lock:
+                if tracked._closed:
+                    continue
+                cur = tracked.conn.cursor()
+                try:
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+                finally:
+                    cur.close()
+        conn = connect_sqlite_ro(self._path_on_disk, immutable=self._immutable)
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql, params)
+                return cur.fetchall()
+            finally:
+                cur.close()
+        finally:
+            conn.close()
+
+    def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Tuple[Any, ...]]:
+        """Execute ``sql`` and fetch one row under per-connection lock, retrying if closed concurrently."""
+        for _ in range(3):
+            tracked = self._get_tracked_conn()
+            with tracked.lock:
+                if tracked._closed:
+                    continue
+                cur = tracked.conn.cursor()
+                try:
+                    cur.execute(sql, params)
+                    return cast(Optional[Tuple[Any, ...]], cur.fetchone())
+                finally:
+                    cur.close()
+        conn = connect_sqlite_ro(self._path_on_disk, immutable=self._immutable)
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql, params)
+                return cast(Optional[Tuple[Any, ...]], cur.fetchone())
+            finally:
+                cur.close()
+        finally:
+            conn.close()
 
     def _close_conns(self) -> None:
         """Close all tracked SQLite connections across threads and invalidate TLS handles."""
@@ -1116,14 +1167,16 @@ def get_lazy_gpkg_backend(
     if ident is None:
         return None
     key = (os.getpid(), path_on_disk)
+    stale_backend: Optional[_LazyGpkgMapBackend] = None
     with _BACKEND_CACHE_LOCK:
         entry = _LAZY_BACKEND_CACHE.get(key)
         if entry is not None:
             if entry[0] == ident:
                 return entry[1]
-            old_backend = entry[1]
+            stale_backend = entry[1]
             _LAZY_BACKEND_CACHE.pop(key, None)
-            old_backend.close()
+    if stale_backend is not None:
+        stale_backend.close()
 
     try:
         # Use SQLite immutable=1 only when no WAL/journal sidecar exists; avoids POSIX fcntl lock contention

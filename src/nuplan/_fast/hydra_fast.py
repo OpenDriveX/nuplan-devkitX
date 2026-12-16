@@ -9,7 +9,7 @@ from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 from hydra._internal.utils import _locate
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate as _hydra_instantiate
-from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict, read_write
 
 _LOCATE_CACHE: Dict[str, Any] = {}
 _UNSUPPORTED_HYDRA_KEYS = frozenset({"_partial_", "_args_"})
@@ -297,13 +297,13 @@ def compile_instantiate_plan(
             if _overrides_need_hydra(overrides) or has_complex_interp or (interp_roots and bool(interp_roots & overrides.keys())):
                 if exclude_keys is not None:
                     if isinstance(cfg, DictConfig):
-                        # Preserve unresolved "${...}" interpolations while stripping excluded keys
-                        raw_unres = OmegaConf.to_container(cfg, resolve=False)
-                        if isinstance(raw_unres, dict):
-                            base_cfg = OmegaConf.create(
-                                {k: v for k, v in raw_unres.items() if k not in exclude_keys}
-                            )
-                            return _hydra_instantiate(base_cfg, **overrides)
+                        # Preserve unresolved "${...}" interpolations AND structured dataclass metadata
+                        base_cfg = copy.deepcopy(cfg)
+                        with open_dict(base_cfg), read_write(base_cfg):
+                            for ek in exclude_keys:
+                                if ek in base_cfg:
+                                    del base_cfg[ek]
+                        return _hydra_instantiate(base_cfg, **overrides)
                     elif isinstance(cfg, dict):
                         base_dict = {k: v for k, v in cfg.items() if k not in exclude_keys}
                         return _hydra_instantiate(base_dict, **overrides)

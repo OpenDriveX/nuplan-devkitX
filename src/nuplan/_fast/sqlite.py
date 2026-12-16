@@ -42,6 +42,7 @@ _FileIdent = Tuple[
     Optional[bytes],
 ]
 _RO_CONN_IDENT_CACHE: Dict[str, _FileIdent] = {}
+_RO_CONN_GUARDS: Dict[str, "_GuardedRoConn"] = {}
 _RO_CACHE_LOCK = threading.Lock()
 _META_CACHE_LOCK = threading.Lock()
 _PARSED_FRAME_CACHE_MAX = 64
@@ -169,23 +170,56 @@ def connect_sqlite_ro(
         return conn
 
 
+class _GuardedRoConn:
+    """Per-connection lock serializing SQLite queries against cross-thread close()."""
+
+    __slots__ = ("conn", "lock", "_closed")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        with self.lock:
+            if not self._closed:
+                self._closed = True
+                try:
+                    self.conn.close()
+                except sqlite3.Error:
+                    pass
+
+
 class _ThreadConnPool:
     """Per-thread bounded LRU SQLite read-only connection pool that closes FDs on thread exit."""
 
     def __init__(self) -> None:
         self.cache: OrderedDict[str, sqlite3.Connection] = OrderedDict()
         self.ident_cache: Dict[str, _FileIdent] = {}
+        self.guards: Dict[str, _GuardedRoConn] = {}
         self.lock = threading.Lock()
 
     def clear(self) -> None:
+        to_close: List[_GuardedRoConn] = []
+        raw_to_close: List[sqlite3.Connection] = []
         with self.lock:
             self.ident_cache.clear()
             while self.cache:
-                _, conn = self.cache.popitem(last=False)
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
+                path, conn = self.cache.popitem(last=False)
+                guard = self.guards.pop(path, None)
+                if guard is not None:
+                    to_close.append(guard)
+                else:
+                    raw_to_close.append(conn)
+            to_close.extend(self.guards.values())
+            self.guards.clear()
+        for guard in to_close:
+            guard.close()
+        for conn in raw_to_close:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     def __del__(self) -> None:
         try:
@@ -235,18 +269,19 @@ _NAN = math.nan
 def _get_thread_ro_cache() -> Tuple[
     OrderedDict[str, sqlite3.Connection],
     Dict[str, _FileIdent],
+    Dict[str, _GuardedRoConn],
     Optional[threading.Lock],
 ]:
-    """Return the calling thread's isolated read-only SQLite connection cache, identity map, and optional lock."""
+    """Return the calling thread's isolated read-only SQLite connection cache, identity map, guards, and optional lock."""
     if threading.current_thread() is threading.main_thread():
-        return _RO_CONN_CACHE, _RO_CONN_IDENT_CACHE, None
+        return _RO_CONN_CACHE, _RO_CONN_IDENT_CACHE, _RO_CONN_GUARDS, None
     pool: Optional[_ThreadConnPool] = getattr(_WORKER_TLS, "pool", None)
     if pool is None:
         pool = _ThreadConnPool()
         _WORKER_TLS.pool = pool
         with _RO_CACHE_LOCK:
             _WORKER_CONN_POOLS.add(pool)
-    return pool.cache, pool.ident_cache, pool.lock
+    return pool.cache, pool.ident_cache, pool.guards, pool.lock
 
 
 def _track_id_cache_state() -> Tuple[int, int, int]:
@@ -288,47 +323,70 @@ def clear_ro_connection_caches() -> None:
     hex_cache = getattr(_HEX_CACHE_TLS, "cache", None)
     if hex_cache is not None:
         hex_cache.clear()
+    main_guards: List[_GuardedRoConn] = []
+    main_raw: List[sqlite3.Connection] = []
     with _RO_CACHE_LOCK:
         _RO_CONN_IDENT_CACHE.clear()
         while _RO_CONN_CACHE:
-            _, conn = _RO_CONN_CACHE.popitem(last=False)
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            path, conn = _RO_CONN_CACHE.popitem(last=False)
+            guard = _RO_CONN_GUARDS.pop(path, None)
+            if guard is not None:
+                main_guards.append(guard)
+            else:
+                main_raw.append(conn)
+        main_guards.extend(_RO_CONN_GUARDS.values())
+        _RO_CONN_GUARDS.clear()
         worker_pools = list(_WORKER_CONN_POOLS)
+    for guard in main_guards:
+        guard.close()
+    for conn in main_raw:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
     for pool in worker_pools:
         pool.clear()
 
 
-def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
-    """Return a thread-local cached read-only immutable SQLite connection for an existing local DB file."""
+def _open_cached_ro_guarded(db_file: str) -> Optional[_GuardedRoConn]:
+    """Return a thread-local cached guarded read-only SQLite connection for an existing local DB file."""
     if not db_file or db_file == ":memory:" or db_file.startswith("file:") or not os.path.isfile(db_file):
         return None
     abs_path = os.path.abspath(db_file)
     ident = _file_identity(abs_path)
     if ident is None:
         return None
-    cache, ident_cache, pool_lock = _get_thread_ro_cache()
+    cache, ident_cache, guards, pool_lock = _get_thread_ro_cache()
     lock = pool_lock if pool_lock is not None else _RO_CACHE_LOCK
     stale = False
+    to_close: List[_GuardedRoConn] = []
+    raw_to_close: List[sqlite3.Connection] = []
     with lock:
         conn = cache.get(abs_path)
         if conn is not None:
             if ident_cache.get(abs_path) == ident:
-                cache.move_to_end(abs_path)
-                return conn
-            # File on disk changed (in-place overwrite / replacement): close stale immutable handle.
+                guard = guards.get(abs_path)
+                if guard is not None and not guard._closed:
+                    cache.move_to_end(abs_path)
+                    return guard
+                if guard is None:
+                    guard = _GuardedRoConn(conn)
+                    guards[abs_path] = guard
+                    cache.move_to_end(abs_path)
+                    return guard
+            # File on disk changed (in-place overwrite / replacement) or guard closed: replace stale handle.
             cache.pop(abs_path, None)
             ident_cache.pop(abs_path, None)
+            old_guard = guards.pop(abs_path, None)
             stale = True
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            if old_guard is not None:
+                to_close.append(old_guard)
+            else:
+                raw_to_close.append(conn)
         has_sidecar = ident[5] is not None or ident[6] is not None
         # Each connection is strictly owned by a single thread's pool; check_same_thread=False
-        # only allows cross-thread teardown in clear_ro_connection_caches() / GC without error.
+        # only allows cross-thread teardown in clear_ro_connection_caches() / GC without error,
+        # serialized against concurrent queries via _GuardedRoConn.lock.
         # Use immutable=1 when no -wal/-journal sidecar exists (validated on every call via _file_identity)
         # to eliminate POSIX fcntl kernel lock contention across many concurrent read-only workers.
         conn = connect_sqlite_ro(abs_path, immutable=not has_sidecar, check_same_thread=False)
@@ -336,34 +394,55 @@ def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
         conn.execute("PRAGMA temp_store=MEMORY;")
         if not has_sidecar:
             conn.execute("PRAGMA mmap_size=268435456;")
+        guard = _GuardedRoConn(conn)
         cache[abs_path] = conn
         ident_cache[abs_path] = ident
+        guards[abs_path] = guard
         if len(cache) > _RO_CONN_CACHE_MAX:
             ev_path, evicted = cache.popitem(last=False)
             ident_cache.pop(ev_path, None)
-            try:
-                evicted.close()
-            except sqlite3.Error:
-                pass
+            ev_guard = guards.pop(ev_path, None)
+            if ev_guard is not None:
+                to_close.append(ev_guard)
+            else:
+                raw_to_close.append(evicted)
+    for g in to_close:
+        g.close()
+    for c in raw_to_close:
+        try:
+            c.close()
+        except sqlite3.Error:
+            pass
     if stale:
         with _META_CACHE_LOCK:
             _DB_STATIC_META_CACHE.pop(abs_path, None)
             for k in [k for k in _PARSED_FRAME_CACHE if k[0] == abs_path and k[1] != ident]:
                 _PARSED_FRAME_CACHE.pop(k, None)
-    return conn
+    return guard
+
+
+def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
+    """Return a thread-local cached read-only immutable SQLite connection for an existing local DB file."""
+    guard = _open_cached_ro_guarded(db_file)
+    return guard.conn if guard is not None else None
 
 
 def execute_many_tuples(query_text: str, query_parameters: Any, db_file: str) -> List[Tuple[Any, ...]]:
     """Read-only fetchall returning raw tuples using the cached connection when fast mode is active."""
     if is_fast_enabled():
-        conn = open_cached_ro_connection(db_file)
-        if conn is not None:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(query_text, query_parameters)
-                return cursor.fetchall()
-            finally:
-                cursor.close()
+        for _ in range(3):
+            guard = _open_cached_ro_guarded(db_file)
+            if guard is None:
+                break
+            with guard.lock:
+                if guard._closed:
+                    continue
+                cursor = guard.conn.cursor()
+                try:
+                    cursor.execute(query_text, query_parameters)
+                    return cursor.fetchall()
+                finally:
+                    cursor.close()
     connection = sqlite3.connect(db_file)
     cursor = connection.cursor()
     try:
@@ -378,17 +457,22 @@ def fast_execute_many(
     query_text: str, query_parameters: Any, db_file: str
 ) -> Optional[Generator[sqlite3.Row, None, None]]:
     """Run ``execute_many`` via the cached read-only connection, or return ``None`` to fall back."""
-    cached_conn = open_cached_ro_connection(db_file)
-    if cached_conn is None:
-        return None
-    cursor = cached_conn.cursor()
-    cursor.row_factory = sqlite3.Row
-    try:
-        cursor.execute(query_text, query_parameters)
-        rows = cursor.fetchall()
-    finally:
-        cursor.close()
-    return (row for row in rows)
+    for _ in range(3):
+        guard = _open_cached_ro_guarded(db_file)
+        if guard is None:
+            return None
+        with guard.lock:
+            if guard._closed:
+                continue
+            cursor = guard.conn.cursor()
+            cursor.row_factory = sqlite3.Row
+            try:
+                cursor.execute(query_text, query_parameters)
+                rows = cursor.fetchall()
+            finally:
+                cursor.close()
+            return (row for row in rows)
+    return None
 
 
 def fast_execute_one(query_text: str, query_parameters: Any, db_file: str) -> Tuple[bool, Optional[sqlite3.Row]]:
@@ -396,19 +480,24 @@ def fast_execute_one(query_text: str, query_parameters: Any, db_file: str) -> Tu
 
     Returns ``(handled, row)`` where ``handled=False`` signals the caller to fall back to vanilla connect.
     """
-    cached_conn = open_cached_ro_connection(db_file)
-    if cached_conn is None:
-        return False, None
-    cursor = cached_conn.cursor()
-    cursor.row_factory = sqlite3.Row
-    try:
-        cursor.execute(query_text, query_parameters)
-        result: Optional[sqlite3.Row] = cursor.fetchone()
-        if result is not None and cursor.fetchone() is not None:
-            raise RuntimeError("execute_one query returned multiple rows.")
-        return True, result
-    finally:
-        cursor.close()
+    for _ in range(3):
+        guard = _open_cached_ro_guarded(db_file)
+        if guard is None:
+            return False, None
+        with guard.lock:
+            if guard._closed:
+                continue
+            cursor = guard.conn.cursor()
+            cursor.row_factory = sqlite3.Row
+            try:
+                cursor.execute(query_text, query_parameters)
+                result: Optional[sqlite3.Row] = cursor.fetchone()
+                if result is not None and cursor.fetchone() is not None:
+                    raise RuntimeError("execute_one query returned multiple rows.")
+                return True, result
+            finally:
+                cursor.close()
+    return False, None
 
 
 def get_allowed_categories_for_types(allowed_types: Iterable[TrackedObjectType]) -> FrozenSet[str]:
@@ -492,9 +581,6 @@ def get_db_static_meta(
     """Return cached per-DB ``(track_token->category_name, lidarpc_token->timestamp, category_name->token)``."""
     if not is_fast_enabled():
         return None
-    conn = open_cached_ro_connection(log_file)
-    if conn is None:
-        return None
     abs_path = os.path.abspath(log_file)
     ident = _file_identity(abs_path)
     if ident is None:
@@ -504,21 +590,32 @@ def get_db_static_meta(
         if cached is not None and cached[0] == ident:
             _DB_STATIC_META_CACHE.move_to_end(abs_path)
             return cached[1]
-    cur = conn.cursor()
-    try:
-        cat_rows = cur.execute("SELECT name, token FROM category").fetchall()
-        cat_name_to_tok: Dict[str, bytes] = {str(name): bytes(tok) for name, tok in cat_rows}
-        track_rows = cur.execute(
-            "SELECT t.token, c.name FROM track AS t INNER JOIN category AS c ON c.token = t.category_token"
-        ).fetchall()
-        track_to_cat: Dict[bytes, str] = {bytes(t): str(n) for t, n in track_rows}
-        lp_rows = cur.execute("SELECT token, timestamp FROM lidar_pc").fetchall()
-        lp_to_ts: Dict[bytes, int] = {bytes(t): int(ts) for t, ts in lp_rows}
-    except sqlite3.Error:
+    meta: Optional[Tuple[Dict[bytes, str], Dict[bytes, int], Dict[str, bytes]]] = None
+    for _ in range(3):
+        guard = _open_cached_ro_guarded(log_file)
+        if guard is None:
+            return None
+        with guard.lock:
+            if guard._closed:
+                continue
+            cur = guard.conn.cursor()
+            try:
+                cat_rows = cur.execute("SELECT name, token FROM category").fetchall()
+                cat_name_to_tok: Dict[str, bytes] = {str(name): bytes(tok) for name, tok in cat_rows}
+                track_rows = cur.execute(
+                    "SELECT t.token, c.name FROM track AS t INNER JOIN category AS c ON c.token = t.category_token"
+                ).fetchall()
+                track_to_cat: Dict[bytes, str] = {bytes(t): str(n) for t, n in track_rows}
+                lp_rows = cur.execute("SELECT token, timestamp FROM lidar_pc").fetchall()
+                lp_to_ts: Dict[bytes, int] = {bytes(t): int(ts) for t, ts in lp_rows}
+                meta = (track_to_cat, lp_to_ts, cat_name_to_tok)
+            except sqlite3.Error:
+                return None
+            finally:
+                cur.close()
+            break
+    if meta is None:
         return None
-    finally:
-        cur.close()
-    meta = (track_to_cat, lp_to_ts, cat_name_to_tok)
     with _META_CACHE_LOCK:
         _DB_STATIC_META_CACHE[abs_path] = (ident, meta)
         if len(_DB_STATIC_META_CACHE) > _DB_STATIC_META_CACHE_MAX:

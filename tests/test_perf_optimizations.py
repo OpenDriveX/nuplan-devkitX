@@ -49,6 +49,9 @@ from nuplan._fast.sqlite import (
     build_sqlite_ro_uri,
     clear_ro_connection_caches,
     connect_sqlite_ro,
+    execute_many_tuples,
+    fast_execute_many,
+    fast_execute_one,
     open_cached_ro_connection,
 )
 from nuplan.common.actor_state.oriented_box import OrientedBox
@@ -1041,12 +1044,26 @@ def test_hydra_fast_edge_cases_overrides_interpolations_and_single_call_on_error
         assert type(got_st.child.x) is type(ref_st.child.x)
         assert got_st.child.x == ref_st.child.x
 
-    # Major R2-2(b): compile_instantiate_plan(..., exclude_keys=...) preserves unresolved "${a}"
-    cfg_excl_interp = OmegaConf.create({"_target_": interp_target, "a": 1, "b": "${a}", "drop_me": 42})
+    # Major R2-2(b) + R3 structured preservation: exclude_keys preserves unresolved "${a}" AND
+    # structured dataclass metadata (e.g. _convert_="all" overridden to _convert_="object")
+    cfg_excl_interp = OmegaConf.create(
+        {
+            "_target_": interp_target,
+            "_convert_": "all",
+            "a": 1,
+            "b": "${a}",
+            "extra": OmegaConf.structured(_StructuredSub(val=9)),
+            "drop_me": 42,
+        }
+    )
+    OmegaConf.set_readonly(cfg_excl_interp, True)
     plan_excl = compile_instantiate_plan(cfg_excl_interp, exclude_keys={"drop_me"})
     assert plan_excl is not None
     assert plan_excl().b == 1
     assert plan_excl(a=999).b == 999
+    got_excl_obj = plan_excl(_convert_="object", a=777)
+    assert got_excl_obj.a == 777 and got_excl_obj.b == 777
+    assert isinstance(got_excl_obj.extra, _StructuredSub) and got_excl_obj.extra.val == 9
 
     # Major R2-2(c): tuple overrides containing nested _target_ dicts must fall back and instantiate
     tuple_ov = ({"_target_": leaf_target, "x": 55},)
@@ -1162,3 +1179,107 @@ def test_cpp_tl_direct_scan_case_variants_and_neg_zero_heading_preserved(
         1.0, p_eager.get_sampled_path()[1].heading
     ) == -1.0
     assert math.copysign(1.0, p_lazy._unwrapped_heading_list[1]) == 1.0
+
+
+def test_concurrent_sqlite_queries_vs_cache_clear_no_segfault(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-1: high-frequency concurrent SQLite queries vs cache/connection close must never segfault or error."""
+    clear_lazy_gpkg_caches()
+    clear_ro_connection_caches()
+    gpkg = _build_synthetic_gpkg(tmp_path / "stress_concurrent.gpkg")
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+
+    def _file_ident(path_str: str) -> tuple[Any, ...]:
+        st = pathlib.Path(path_str).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+    backend = get_lazy_gpkg_backend(str(gpkg), None, "stress", _file_ident, {})
+    assert backend is not None
+    lanes = backend.get_layer("lanes_polygons")
+    assert isinstance(lanes, _LazyGpkgLayer)
+
+    stop_ev = threading.Event()
+    errors: List[BaseException] = []
+
+    def _gpkg_reader(tid: int) -> None:
+        try:
+            for i in range(400):
+                rows = backend._fetchall('SELECT fid, lane_fid FROM "lanes_polygons" ORDER BY fid')
+                assert len(rows) == 3
+                pk = (i + tid) % 3 + 1
+                one = backend._fetchone('SELECT lane_fid FROM "lanes_polygons" WHERE fid = ? LIMIT 1', (pk,))
+                assert one is not None and one[0] == str(100 + pk)
+                if i % 25 == 0:
+                    # Also exercise layer decode & cache clear concurrency
+                    with lanes._lock:
+                        lanes._geom_by_pk.pop(pk, None)
+                    assert lanes.get_geom_by_pk(pk) is not None
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            errors.append(exc)
+
+    def _gpkg_clearer() -> None:
+        try:
+            while not stop_ev.is_set():
+                clear_lazy_gpkg_caches()
+                backend._close_conns()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    clearers = [threading.Thread(target=_gpkg_clearer) for _ in range(2)]
+    readers = [threading.Thread(target=_gpkg_reader, args=(i,)) for i in range(6)]
+    for t in clearers + readers:
+        t.start()
+    for t in readers:
+        t.join()
+    stop_ev.set()
+    for t in clearers:
+        t.join()
+    assert not errors, f"Lazy GPKG concurrent stress errors: {errors!r}"
+
+    # Same high-frequency stress test for sqlite.py _ThreadConnPool / _RO_CONN_CACHE vs clear_ro_connection_caches()
+    stop_ev.clear()
+    sql_errors: List[BaseException] = []
+
+    def _sqlite_reader(tid: int) -> None:
+        try:
+            for i in range(300):
+                pk = (i + tid) % 3 + 1
+                rows = execute_many_tuples(
+                    "SELECT fid, lane_fid FROM lanes_polygons ORDER BY fid", (), str(gpkg)
+                )
+                assert len(rows) == 3
+                gen = fast_execute_many(
+                    "SELECT lane_fid FROM lanes_polygons WHERE fid = ?", (pk,), str(gpkg)
+                )
+                if gen is not None:
+                    got_many = list(gen)
+                    assert len(got_many) == 1 and got_many[0]["lane_fid"] == str(100 + pk)
+                handled, row = fast_execute_one(
+                    "SELECT lane_fid FROM lanes_polygons WHERE fid = ?", (pk,), str(gpkg)
+                )
+                if handled:
+                    assert row is not None and row["lane_fid"] == str(100 + pk)
+        except BaseException as exc:  # pragma: no cover
+            sql_errors.append(exc)
+
+    def _sqlite_clearer() -> None:
+        try:
+            while not stop_ev.is_set():
+                clear_ro_connection_caches()
+        except BaseException as exc:  # pragma: no cover
+            sql_errors.append(exc)
+
+    s_clearers = [threading.Thread(target=_sqlite_clearer) for _ in range(2)]
+    s_readers = [threading.Thread(target=_sqlite_reader, args=(i,)) for i in range(6)]
+    for t in s_clearers + s_readers:
+        t.start()
+    for t in s_readers:
+        t.join()
+    stop_ev.set()
+    for t in s_clearers:
+        t.join()
+    assert not sql_errors, f"SQLite RO pool concurrent stress errors: {sql_errors!r}"
+
+    clear_lazy_gpkg_caches()
+    clear_ro_connection_caches()
