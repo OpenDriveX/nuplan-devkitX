@@ -5,6 +5,8 @@ from typing import List, Optional
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.hydra_fast import compile_instantiate_plan
 from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
 from nuplan.planning.script.builders.metric_builder import build_metrics_engines
@@ -79,6 +81,15 @@ def build_simulations(
 
     logger.info('Building simulations from %d scenarios...', len(scenarios))
 
+    fast_mode = is_fast_enabled()
+    ego_ctrl_plan = compile_instantiate_plan(cfg.ego_controller) if fast_mode else None
+    time_ctrl_plan = compile_instantiate_plan(cfg.simulation_time_controller) if fast_mode else None
+    sim_log_cb_plan = (
+        compile_instantiate_plan(cfg.callback["simulation_log_callback"])
+        if fast_mode and "simulation_log_callback" in cfg.callback
+        else None
+    )
+
     # Build a metric metadata file
     for scenario in scenarios:
 
@@ -93,11 +104,17 @@ def build_simulations(
 
         for planner in planners:
             # Ego Controller
-            ego_controller: AbstractEgoController = instantiate(cfg.ego_controller, scenario=scenario)
+            ego_controller: AbstractEgoController = (
+                ego_ctrl_plan(scenario=scenario)
+                if ego_ctrl_plan is not None
+                else instantiate(cfg.ego_controller, scenario=scenario)
+            )
 
             # Simulation Manager
-            simulation_time_controller: AbstractSimulationTimeController = instantiate(
-                cfg.simulation_time_controller, scenario=scenario
+            simulation_time_controller: AbstractSimulationTimeController = (
+                time_ctrl_plan(scenario=scenario)
+                if time_ctrl_plan is not None
+                else instantiate(cfg.simulation_time_controller, scenario=scenario)
             )
 
             # Perception
@@ -112,7 +129,9 @@ def build_simulations(
 
             if "simulation_log_callback" in cfg.callback:
                 stateful_callbacks.append(
-                    instantiate(cfg.callback["simulation_log_callback"], worker_pool=callbacks_worker)
+                    sim_log_cb_plan(worker_pool=callbacks_worker)
+                    if sim_log_cb_plan is not None
+                    else instantiate(cfg.callback["simulation_log_callback"], worker_pool=callbacks_worker)
                 )
 
             # Construct simulation and manager

@@ -38,6 +38,7 @@ _ALGO_EXACT_ALIASES = frozenset(
 _MATH_MODE_OVERRIDE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "nuplan_math_mode_override", default=None
 )
+_OVERRIDE_DEPTH: int = 0
 
 _ENV_DATA = getattr(os.environ, "_data", None)
 _ENV_ENCODEKEY = getattr(os.environ, "encodekey", None)
@@ -74,50 +75,52 @@ def normalize_math_mode(mode: str) -> str:
 if _ENV_DATA_IS_BYTES:
     _ENV_GET = _ENV_DATA.get
 
-    def is_fast_enabled() -> bool:
+    def is_fast_enabled(_env_get=_ENV_GET) -> bool:
         """Return True unless ``NUPLAN_FAST`` is explicitly set to ``"0"``."""
-        raw = _ENV_GET(_KEY_FAST_B)
+        raw = _env_get(_KEY_FAST_B)
         if raw is None or raw == _ONE_B:
             return True
         return raw != _ZERO_B and raw.strip() != _ZERO_B
 
-    def is_fast_cpp_enabled() -> bool:
+    def is_fast_cpp_enabled(_env_get=_ENV_GET) -> bool:
         """Return True unless ``NUPLAN_FAST_CPP`` is explicitly set to ``"0"``."""
-        raw = _ENV_GET(_KEY_FAST_CPP_B)
+        raw = _env_get(_KEY_FAST_CPP_B)
         if raw is None or raw == _ONE_B:
             return True
         return raw != _ZERO_B and raw.strip() != _ZERO_B
 
-    def get_math_mode() -> str:
+    def get_math_mode(_env_get=_ENV_GET) -> str:
         """Return active math mode: ``"algo_exact"`` (default) or ``"math_exact"``."""
-        override = _MATH_MODE_OVERRIDE.get()
-        if override is not None:
-            return override
-        raw = _ENV_GET(_KEY_MATH_MODE_B)
+        if _OVERRIDE_DEPTH:
+            override = _MATH_MODE_OVERRIDE.get()
+            if override is not None:
+                return override
+        raw = _env_get(_KEY_MATH_MODE_B)
         if raw is None or raw == _ALGO_EXACT_B or raw == _BIT_EXACT_B:
             return MATH_MODE_ALGO_EXACT
         if raw == _MATH_EXACT_B or raw == _EXACT_B:
             return MATH_MODE_MATH_EXACT
         return normalize_math_mode(raw.decode("utf-8", errors="replace"))
 
-    def is_math_exact_mode() -> bool:
+    def is_math_exact_mode(_env_get=_ENV_GET) -> bool:
         """Return True when ``NUPLAN_FAST`` is enabled and active math mode is ``"math_exact"``."""
-        raw_fast = _ENV_GET(_KEY_FAST_B)
+        raw_fast = _env_get(_KEY_FAST_B)
         if raw_fast is not None and raw_fast != _ONE_B and (raw_fast == _ZERO_B or raw_fast.strip() == _ZERO_B):
             return False
-        override = _MATH_MODE_OVERRIDE.get()
-        if override is not None:
-            return override == MATH_MODE_MATH_EXACT
-        raw_mode = _ENV_GET(_KEY_MATH_MODE_B)
+        if _OVERRIDE_DEPTH:
+            override = _MATH_MODE_OVERRIDE.get()
+            if override is not None:
+                return override == MATH_MODE_MATH_EXACT
+        raw_mode = _env_get(_KEY_MATH_MODE_B)
         if raw_mode is None or raw_mode == _ALGO_EXACT_B or raw_mode == _BIT_EXACT_B:
             return False
         if raw_mode == _MATH_EXACT_B or raw_mode == _EXACT_B:
             return True
         return normalize_math_mode(raw_mode.decode("utf-8", errors="replace")) == MATH_MODE_MATH_EXACT
 
-    def is_metric_summary_skipped() -> bool:
+    def is_metric_summary_skipped(_env_get=_ENV_GET) -> bool:
         """Return True iff ``NUPLAN_SKIP_METRIC_SUMMARY=1`` (opt-in; default False)."""
-        raw = _ENV_GET(_KEY_SKIP_SUMMARY_B)
+        raw = _env_get(_KEY_SKIP_SUMMARY_B)
         if raw is None or raw == _ZERO_B:
             return False
         return raw == _ONE_B or raw.strip() == _ONE_B
@@ -165,9 +168,12 @@ is_bit_exact_mode = is_algo_exact_mode
 @contextlib.contextmanager
 def math_mode(mode: str) -> Iterator[str]:
     """Thread- and async-safe context manager overriding ``NUPLAN_MATH_MODE``."""
+    global _OVERRIDE_DEPTH
     canonical = normalize_math_mode(mode)
+    _OVERRIDE_DEPTH += 1
     token = _MATH_MODE_OVERRIDE.set(canonical)
     try:
         yield canonical
     finally:
         _MATH_MODE_OVERRIDE.reset(token)
+        _OVERRIDE_DEPTH -= 1

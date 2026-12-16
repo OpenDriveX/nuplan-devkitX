@@ -5,12 +5,20 @@ from hydra._internal.utils import _locate
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.hydra_fast import fast_instantiate, locate_cached
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.script.builders.utils.utils_type import is_target_type
 from nuplan.planning.simulation.planner.abstract_planner import AbstractPlanner
 
 
 def _is_ml_planner_config(planner_cfg: DictConfig) -> bool:
+    if is_fast_enabled() and "model_config" not in planner_cfg and "checkpoint_path" not in planner_cfg:
+        target = planner_cfg.get("_target_", None)
+        if isinstance(target, str):
+            cls = locate_cached(target)
+            if getattr(cls, "__name__", None) != "MLPlanner":
+                return False
     if (
         importlib.util.find_spec("torch") is None
         and "model_config" not in planner_cfg
@@ -29,8 +37,9 @@ def _build_planner(planner_cfg: DictConfig, scenario: Optional[AbstractScenario]
     :param scenario: scenario
     :return AbstractPlanner
     """
-    config = planner_cfg.copy()
+    fast_mode = is_fast_enabled()
     if _is_ml_planner_config(planner_cfg):
+        config = planner_cfg.copy()
         from nuplan.planning.script.builders.model_builder import build_torch_module_wrapper
         from nuplan.planning.training.modeling.lightning_module_wrapper import LightningModuleWrapper
 
@@ -48,15 +57,26 @@ def _build_planner(planner_cfg: DictConfig, scenario: Optional[AbstractScenario]
 
         planner: AbstractPlanner = instantiate(config, model=model)
     else:
-        planner_cls: Type[AbstractPlanner] = _locate(config._target_)
-
-        if planner_cls.requires_scenario:
-            assert scenario is not None, (
-                "Scenario was not provided to build the planner. " f"Planner {config} can not be build!"
-            )
-            planner = cast(AbstractPlanner, instantiate(config, scenario=scenario))
+        if fast_mode:
+            planner_cls: Type[AbstractPlanner] = locate_cached(planner_cfg._target_)
+            if planner_cls.requires_scenario:
+                assert scenario is not None, (
+                    "Scenario was not provided to build the planner. " f"Planner {planner_cfg} can not be build!"
+                )
+                planner = cast(AbstractPlanner, fast_instantiate(planner_cfg, scenario=scenario))
+            else:
+                planner = cast(AbstractPlanner, fast_instantiate(planner_cfg))
         else:
-            planner = cast(AbstractPlanner, instantiate(config))
+            config = planner_cfg.copy()
+            planner_cls = _locate(config._target_)
+
+            if planner_cls.requires_scenario:
+                assert scenario is not None, (
+                    "Scenario was not provided to build the planner. " f"Planner {config} can not be build!"
+                )
+                planner = cast(AbstractPlanner, instantiate(config, scenario=scenario))
+            else:
+                planner = cast(AbstractPlanner, instantiate(config))
 
     return planner
 

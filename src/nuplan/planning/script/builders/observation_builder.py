@@ -3,6 +3,8 @@ from typing import cast
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.hydra_fast import fast_instantiate
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.script.builders.utils.utils_type import is_TorchModuleWrapper_config
 from nuplan.planning.simulation.observation.abstract_observation import AbstractObservation
@@ -34,6 +36,11 @@ def build_observations(observation_cfg: DictConfig, scenario: AbstractScenario) 
 
         observation: AbstractObservation = instantiate(config, model=model, scenario=scenario)
     else:
-        observation = cast(AbstractObservation, instantiate(observation_cfg, scenario=scenario))
+        observation = cast(
+            AbstractObservation,
+            fast_instantiate(observation_cfg, scenario=scenario)
+            if is_fast_enabled()
+            else instantiate(observation_cfg, scenario=scenario),
+        )
 
     return observation

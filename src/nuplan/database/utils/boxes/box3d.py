@@ -4,11 +4,9 @@ import colorsys
 import functools
 import random
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import cv2
-import matplotlib.colors
-import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from nuplan.common.geometry.quaternion import Quaternion
@@ -16,7 +14,9 @@ from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.database.utils.boxes.box import BoxInterface
 from nuplan.database.utils.geometry import quaternion_yaw, view_points
 from nuplan.database.utils.label.label import Label
-from nuplan.database.utils.plot import rainbow
+
+if TYPE_CHECKING:
+    import matplotlib.pyplot as plt
 
 # Type alias for RGBA colors.
 Color = Tuple[int, int, int, int]
@@ -386,6 +386,8 @@ class Box3D(BoxInterface):
                 # Usually first three classes are vehicle, bike and pedestrian so reserve the standard colors for these.
                 # orange, Red, blue
                 fixed_colors = [(255, 61, 99, 0), (255, 158, 0, 0), (0, 0, 230, 0)]
+                from nuplan.database.utils.plot import rainbow
+
                 colors = [el + (255,) for el in rainbow(self.MAX_LABELS - 3)]
                 random.Random(1).shuffle(colors)
                 colors = fixed_colors + colors
@@ -1122,6 +1124,8 @@ class Box3D(BoxInterface):
             colors = (color, color, 'k')
 
         # Replace string colors with numbers.
+        import matplotlib.colors
+
         colors = tuple(matplotlib.colors.to_rgb(c) if isinstance(c, str) else c for c in colors)  # type: ignore
 
         # Draw the bottom sides first to convey depth ordering.

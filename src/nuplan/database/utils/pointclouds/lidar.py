@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from typing import IO, Any, ByteString, Dict, List, Optional, Tuple, Union
+from typing import IO, TYPE_CHECKING, Any, ByteString, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from matplotlib import axes, cm
-from PIL import Image
 from nuplan.common.geometry.quaternion import Quaternion
 
 from nuplan.database.utils.geometry import view_points
-from nuplan.database.utils.plot import rainbow
 from nuplan.database.utils.pointclouds.pointcloud import PointCloud
+
+if TYPE_CHECKING:
+    from matplotlib import axes
+    from PIL import Image
 
 # Field name used to find lidar sweep time data in pcd files.
 PCD_TIMESTAMP_FIELD_NAME = 'time_delta'
@@ -292,6 +293,9 @@ class LidarPointCloud:
         color_values = 255.0 * (color_values - np.amin(color_values)) / (np.amax(color_values) - np.amin(color_values))
 
         # Rounds to ints and generate colors that will be used in the image.
+        from matplotlib import cm
+        from PIL import Image
+
         points = np.int16(np.round(points[:2, :]))
         color_values = np.int16(np.round(color_values))
         cmap = [cm.jet(i / 255, bytes=True)[:3] for i in range(256)]
@@ -366,6 +370,8 @@ class LidarPointCloud:
         label = self.points[-1]
         colors: Dict[int, Tuple[Any, ...]] = {}
         if id2color is None:
+            from nuplan.database.utils.plot import rainbow
+
             unique_label = np.unique(label)  # type: ignore
             color_rainbow = rainbow(len(unique_label), normalized=True)
             for label_id, c in zip(unique_label, color_rainbow):
