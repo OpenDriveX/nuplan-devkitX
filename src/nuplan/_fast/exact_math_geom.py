@@ -728,6 +728,36 @@ def algo_polyline_index_project(cap: Any, px: float, py: float) -> Optional[floa
     return float(fn(cap, float(px), float(py)))
 
 
+def algo_polyline_index_interpolate_xy(cap: Any, arc_length: float) -> Optional[Tuple[float, float]]:
+    """Interpolate ``(x, y)`` at ``arc_length`` on a precomputed float64 AlgoPolylineIndex capsule."""
+    if cap is None:
+        return None
+    cpp = get_fast_sim_cpp()
+    if cpp is None:
+        return None
+    fn = getattr(cpp, "algo_polyline_index_interpolate_xy_c", None)
+    if fn is None:
+        return None
+    gx, gy = fn(cap, float(arc_length))
+    return float(gx), float(gy)
+
+
+def algo_polyline_index_nearest_pose(
+    cap: Any, px: float, py: float, dh: float = 0.5
+) -> Optional[Tuple[float, float, float]]:
+    """Compute nearest ``(x, y, heading)`` on a precomputed float64 AlgoPolylineIndex capsule."""
+    if cap is None:
+        return None
+    cpp = get_fast_sim_cpp()
+    if cpp is None:
+        return None
+    fn = getattr(cpp, "algo_polyline_index_nearest_pose_c", None)
+    if fn is None:
+        return None
+    gx, gy, hdg = fn(cap, float(px), float(py), float(dh))
+    return float(gx), float(gy), float(hdg)
+
+
 def exact_quaternion_yaw(qw: float, qx: float, qy: float, qz: float) -> float:
     """Exact yaw angle [rad] under nuPlan's aerospace Z-Y'-X'' convention R = Rz(yaw) Ry(pitch) Rx(roll).
 

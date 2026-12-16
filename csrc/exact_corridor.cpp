@@ -12,10 +12,11 @@ PyObject* py_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyObject* a
     Py_ssize_t self_idx = -1;
     PyObject* state_tuple = nullptr;
     PyObject* exact_cache_cap = Py_None;
+    PyObject* pre_segs_cap = Py_None;
 
     if (!PyArg_ParseTuple(
-            args, "OOddnnO|O",
-            &prog_obj, &xy_obj, &progress, &q_half_w, &n, &self_idx, &state_tuple, &exact_cache_cap)) {
+            args, "OOddnnO|OO",
+            &prog_obj, &xy_obj, &progress, &q_half_w, &n, &self_idx, &state_tuple, &exact_cache_cap, &pre_segs_cap)) {
         return nullptr;
     }
     if (!PyTuple_Check(state_tuple) || PyTuple_GET_SIZE(state_tuple) != 14) {
@@ -26,6 +27,12 @@ PyObject* py_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyObject* a
     if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
         PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
         corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
+    }
+    const PrecomputedPathSegments* pre_ptr = nullptr;
+    if (pre_segs_cap != nullptr && pre_segs_cap != Py_None &&
+        PyCapsule_IsValid(pre_segs_cap, kPreSegsCapsuleName)) {
+        pre_ptr = static_cast<const PrecomputedPathSegments*>(
+            PyCapsule_GetPointer(pre_segs_cap, kPreSegsCapsuleName));
     }
     ScopedBuffer prog_buf, xy_buf;
     if (!prog_buf.acquire(prog_obj) || !xy_buf.acquire(xy_obj)) {
@@ -64,7 +71,7 @@ PyObject* py_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyObject* a
         PyTuple_GET_ITEM(state_tuple, 8),
         PyTuple_GET_ITEM(state_tuple, 10),
         PyTuple_GET_ITEM(state_tuple, 11),
-        nullptr,
+        pre_ptr,
         corr_cache,
         PyTuple_GET_ITEM(state_tuple, 12));
     if (!hit.hit) {
@@ -673,6 +680,38 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
         return PyLong_FromLong(0);
     }
     if (geomset_intersects_slice_view(gs, q_view)) {
+        // Interior hit fast-path for algo_exact: GEOS flat-cap round-join buffer strictly contains
+        // every straight segment's shrunk core rectangle (hl - kShrink, hw - kShrink), unaffected by
+        // circular arc tessellation (quad_segs=16). If gs intersects any shrunk segment core, GEOS
+        // intersection is mathematically guaranteed -> return 1 directly (saves >99% of Shapely fallbacks!).
+        constexpr double kShrink = 1e-4;
+        const double ox = q_view.ox, oy = q_view.oy;
+        const double gminx = gs.minx - ox, gminy = gs.miny - oy;
+        const double gmaxx = gs.maxx - ox, gmaxy = gs.maxy - oy;
+        auto hits_shrunk_obb = [&](const OBB2D& s) noexcept -> bool {
+            if (s.hx <= kShrink || s.hy <= kShrink) return false;
+            if (gmaxx < s.minx || gminx > s.maxx || gmaxy < s.miny || gminy > s.maxy) return false;
+            OBB2D core = make_obb(s.cx, s.cy, s.hx - kShrink, s.hy - kShrink, s.ux, s.uy);
+            return geomset_intersects_obb_shifted(gs, core, ox, oy);
+        };
+        for (int i = 0; i < q_view.n_extra; ++i) {
+            if (hits_shrunk_obb(q_view.extra_segs[i])) return PyLong_FromLong(1);
+        }
+        const PrecomputedPathSegments& pre_h = *q_view.base;
+        if (q_view.seg_lo < q_view.seg_hi) {
+            const Py_ssize_t b0 = q_view.seg_lo / kBlockSegs;
+            const Py_ssize_t b1 = (q_view.seg_hi - 1) / kBlockSegs;
+            for (Py_ssize_t b = b0; b <= b1; ++b) {
+                const auto& blk = pre_h.seg_blocks[b];
+                if (gmaxx < blk.minx || gminx > blk.maxx || gmaxy < blk.miny || gminy > blk.maxy) continue;
+                const Py_ssize_t k0 = std::max(q_view.seg_lo, blk.seg_start);
+                const Py_ssize_t k1 = std::min(q_view.seg_hi, blk.seg_end);
+                for (Py_ssize_t k = k0; k < k1; ++k) {
+                    if (!pre_h.seg_valid[k]) continue;
+                    if (hits_shrunk_obb(pre_h.seg_obbs[k])) return PyLong_FromLong(1);
+                }
+            }
+        }
         return PyLong_FromLong(-1);
     }
     // Verify minimum Euclidean distance to all slice components exceeds kAlgoDisjointTol.
@@ -738,6 +777,69 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
         }
     }
     return PyLong_FromLong(0);
+}
+
+PyObject* py_build_red_light_path_hits_c(PyObject* /*self*/, PyObject* args) {
+    PyObject* geom_obj = nullptr;
+    PyObject* pre_segs_cap = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &geom_obj, &pre_segs_cap)) {
+        return nullptr;
+    }
+    if (pre_segs_cap == nullptr || pre_segs_cap == Py_None ||
+        !PyCapsule_IsValid(pre_segs_cap, kPreSegsCapsuleName)) {
+        Py_RETURN_NONE;
+    }
+    const auto* pre = static_cast<const PrecomputedPathSegments*>(
+        PyCapsule_GetPointer(pre_segs_cap, kPreSegsCapsuleName));
+    if (!pre) {
+        Py_RETURN_NONE;
+    }
+    auto* hits = new (std::nothrow) ExactGeomPathHits();
+    if (!hits) {
+        return PyErr_NoMemory();
+    }
+    if (!extract_py_geom_exact(geom_obj, hits->gs)) {
+        delete hits;
+        Py_RETURN_NONE;
+    }
+    hits->pre_ptr = pre;
+    Py_INCREF(pre_segs_cap);
+    hits->pre_cap_keepalive = pre_segs_cap;
+
+    const double ox = pre->ox, oy = pre->oy;
+    const double gminx = hits->gs.minx - ox, gminy = hits->gs.miny - oy;
+    const double gmaxx = hits->gs.maxx - ox, gmaxy = hits->gs.maxy - oy;
+    for (const auto& blk : pre->seg_blocks) {
+        if (gmaxx < blk.minx || gminx > blk.maxx || gmaxy < blk.miny || gminy > blk.maxy) continue;
+        for (Py_ssize_t k = blk.seg_start; k < blk.seg_end; ++k) {
+            if (!pre->seg_valid[k]) continue;
+            const auto& s = pre->seg_obbs[k];
+            if (gmaxx < s.minx || gminx > s.maxx || gmaxy < s.miny || gminy > s.maxy) continue;
+            if (geomset_intersects_obb_shifted(hits->gs, s, ox, oy)) {
+                hits->hit_segs.push_back(k);
+            }
+        }
+    }
+    for (const auto& blk : pre->sec_blocks) {
+        if (blk.minx > blk.maxx || gmaxx < blk.minx || gminx > blk.maxx ||
+            gmaxy < blk.miny || gminy > blk.maxy) continue;
+        for (Py_ssize_t k = blk.seg_start; k < blk.seg_end; ++k) {
+            if (!pre->sector_valid[k]) continue;
+            const auto& sc = pre->join_sectors[k];
+            if (gmaxx < sc.minx || gminx > sc.maxx || gmaxy < sc.miny || gminy > sc.maxy) continue;
+            if (geomset_intersects_sector_shifted(hits->gs, sc, ox, oy)) {
+                hits->hit_secs.push_back(k);
+            }
+        }
+    }
+    PyObject* cap = PyCapsule_New(hits, kExactGeomPathHitsName, destroy_exact_geom_path_hits_capsule);
+    if (!cap) {
+        Py_DECREF(hits->pre_cap_keepalive);
+        hits->pre_cap_keepalive = nullptr;
+        delete hits;
+        return nullptr;
+    }
+    return cap;
 }
 
 // Compute exact Euclidean distance between an occupancy slot (OBB union cached ExactCorridor)

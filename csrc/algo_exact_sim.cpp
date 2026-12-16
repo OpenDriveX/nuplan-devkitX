@@ -1825,7 +1825,9 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
     PyObject* alloc_1d_fn = nullptr;
     PyObject* alloc_k2_fn = nullptr;
     int exact_mode = 0;
-    if (!PyArg_ParseTuple(args, "OOOO|p", &states_obj, &cls_prog_se2, &alloc_1d_fn, &alloc_k2_fn, &exact_mode)) {
+    int lazy_states = 0;
+    if (!PyArg_ParseTuple(
+            args, "OOOO|pp", &states_obj, &cls_prog_se2, &alloc_1d_fn, &alloc_k2_fn, &exact_mode, &lazy_states)) {
         return nullptr;
     }
     ensure_interned_strings();
@@ -1911,23 +1913,33 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
         Py_RETURN_NONE;
     }
 
-    auto* tp_pse2 = reinterpret_cast<PyTypeObject*>(cls_prog_se2);
-    PyObject* d_x = PyObject_GetAttr(cls_prog_se2, g_geos.str_x);
-    PyObject* d_y = PyObject_GetAttr(cls_prog_se2, g_geos.str_y);
-    PyObject* d_h = PyObject_GetAttr(cls_prog_se2, g_geos.str_heading);
-    PyObject* d_p = PyObject_GetAttr(cls_prog_se2, g_geos.str_progress);
-    if (!d_x || !d_y || !d_h || !d_p) {
-        Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
-        return nullptr;
+    PyTypeObject* tp_pse2 = reinterpret_cast<PyTypeObject*>(cls_prog_se2);
+    PyObject* d_x = nullptr;
+    PyObject* d_y = nullptr;
+    PyObject* d_h = nullptr;
+    PyObject* d_p = nullptr;
+    descrsetfunc set_x = nullptr;
+    descrsetfunc set_y = nullptr;
+    descrsetfunc set_h = nullptr;
+    descrsetfunc set_p = nullptr;
+    if (!lazy_states) {
+        d_x = PyObject_GetAttr(cls_prog_se2, g_geos.str_x);
+        d_y = PyObject_GetAttr(cls_prog_se2, g_geos.str_y);
+        d_h = PyObject_GetAttr(cls_prog_se2, g_geos.str_heading);
+        d_p = PyObject_GetAttr(cls_prog_se2, g_geos.str_progress);
+        if (!d_x || !d_y || !d_h || !d_p) {
+            Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
+            return nullptr;
+        }
+        set_x = Py_TYPE(d_x)->tp_descr_set;
+        set_y = Py_TYPE(d_y)->tp_descr_set;
+        set_h = Py_TYPE(d_h)->tp_descr_set;
+        set_p = Py_TYPE(d_p)->tp_descr_set;
     }
-    const auto set_x = Py_TYPE(d_x)->tp_descr_set;
-    const auto set_y = Py_TYPE(d_y)->tp_descr_set;
-    const auto set_h = Py_TYPE(d_h)->tp_descr_set;
-    const auto set_p = Py_TYPE(d_p)->tp_descr_set;
 
     PyObject* m_obj = PyLong_FromSsize_t(m);
     if (!m_obj) {
-        Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+        Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
         return nullptr;
     }
     PyObject* prog_arr_obj = PyObject_CallOneArg(alloc_1d_fn, m_obj);
@@ -1936,7 +1948,7 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
     Py_DECREF(m_obj);
     if (!prog_arr_obj || !h_arr_obj || !xy_arr_obj) {
         Py_XDECREF(prog_arr_obj); Py_XDECREF(h_arr_obj); Py_XDECREF(xy_arr_obj);
-        Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+        Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
         return nullptr;
     }
 
@@ -1946,14 +1958,14 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
         !h_buf.acquire(h_arr_obj, kWriteFlags) ||
         !xy_buf.acquire(xy_arr_obj, kWriteFlags)) {
         Py_DECREF(prog_arr_obj); Py_DECREF(h_arr_obj); Py_DECREF(xy_arr_obj);
-        Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+        Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
         return nullptr;
     }
     auto* p_arr = static_cast<double*>(p_buf.view.buf);
     auto* h_arr = static_cast<double*>(h_buf.view.buf);
     auto* xy_arr = static_cast<double*>(xy_buf.view.buf);
 
-    PyObject* states_list = PyList_New(m);
+    PyObject* states_list = lazy_states ? (Py_INCREF(Py_None), Py_None) : PyList_New(m);
     PyObject* prog_list = PyList_New(m);
     PyObject* x_list = PyList_New(m);
     PyObject* y_list = PyList_New(m);
@@ -1961,7 +1973,7 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
     if (!states_list || !prog_list || !x_list || !y_list || !h_list) {
         Py_XDECREF(states_list); Py_XDECREF(prog_list); Py_XDECREF(x_list); Py_XDECREF(y_list); Py_XDECREF(h_list);
         Py_DECREF(prog_arr_obj); Py_DECREF(h_arr_obj); Py_DECREF(xy_arr_obj);
-        Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+        Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
         return nullptr;
     }
 
@@ -1987,24 +1999,32 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
         PyObject* ox = PyFloat_FromDouble(xv);
         PyObject* oy = PyFloat_FromDouble(yv);
         PyObject* oh = PyFloat_FromDouble(hv);
-        PyObject* ps = tp_pse2->tp_alloc(tp_pse2, 0);
-        if (!op || !ox || !oy || !oh || !ps ||
-            set_p(d_p, ps, op) != 0 || set_x(d_x, ps, ox) != 0 ||
-            set_y(d_y, ps, oy) != 0 || set_h(d_h, ps, oh) != 0) {
-            Py_XDECREF(op); Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh); Py_XDECREF(ps);
+        if (!op || !ox || !oy || !oh) {
+            Py_XDECREF(op); Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
             Py_DECREF(states_list); Py_DECREF(prog_list); Py_DECREF(x_list); Py_DECREF(y_list); Py_DECREF(h_list);
             Py_DECREF(prog_arr_obj); Py_DECREF(h_arr_obj); Py_DECREF(xy_arr_obj);
-            Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+            Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
             return nullptr;
         }
-        PyList_SET_ITEM(states_list, out_i, ps);  // steals ref
+        if (!lazy_states) {
+            PyObject* ps = tp_pse2->tp_alloc(tp_pse2, 0);
+            if (!ps || set_p(d_p, ps, op) != 0 || set_x(d_x, ps, ox) != 0 ||
+                set_y(d_y, ps, oy) != 0 || set_h(d_h, ps, oh) != 0) {
+                Py_DECREF(op); Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh); Py_XDECREF(ps);
+                Py_DECREF(states_list); Py_DECREF(prog_list); Py_DECREF(x_list); Py_DECREF(y_list); Py_DECREF(h_list);
+                Py_DECREF(prog_arr_obj); Py_DECREF(h_arr_obj); Py_DECREF(xy_arr_obj);
+                Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
+                return nullptr;
+            }
+            PyList_SET_ITEM(states_list, out_i, ps);  // steals ref
+        }
         PyList_SET_ITEM(prog_list, out_i, op);    // steals ref
         PyList_SET_ITEM(x_list, out_i, ox);       // steals ref
         PyList_SET_ITEM(y_list, out_i, oy);       // steals ref
         PyList_SET_ITEM(h_list, out_i, oh);       // steals ref (valid if !needs_unwrap)
     }
 
-    Py_DECREF(d_x); Py_DECREF(d_y); Py_DECREF(d_h); Py_DECREF(d_p);
+    Py_XDECREF(d_x); Py_XDECREF(d_y); Py_XDECREF(d_h); Py_XDECREF(d_p);
     if (!needs_unwrap) {
         for (Py_ssize_t i = 1; i < m; ++i) {
             if (h_arr[i] == 0.0 && std::signbit(h_arr[i])) {

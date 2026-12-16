@@ -1,9 +1,11 @@
 import logging
+import math
 from typing import List, Optional, Tuple
 
 import numpy as np
 from tqdm import tqdm
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.oriented_box import OrientedBox
 from nuplan.common.actor_state.state_representation import StateSE2, StateVector2D
@@ -91,10 +93,14 @@ def build_idm_agents_on_map_rails(
     # Initialize occupancy map
     occupancy_map = STRTreeOccupancyMap({})
     desc = "Converting detections to smart agents"
+    fast_mode = is_fast_enabled()
 
     agent: Agent
     for agent in tqdm(
-        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE), desc=desc, leave=False
+        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE),
+        desc=desc,
+        leave=False,
+        disable=fast_mode,
     ):
         # filter for only vehicles
         if agent.track_token not in unique_agents:
@@ -115,14 +121,18 @@ def build_idm_agents_on_map_rails(
             if not init_agent_occupancy.intersects(box_on_baseline.geometry).is_empty():
                 continue
 
-            # Add to init_agent_occupancy for collision checking
-            init_agent_occupancy.insert(agent.track_token, box_on_baseline.geometry)
-
-            # Add to occupancy_map to pass on to IDMAgentManger
-            occupancy_map.insert(agent.track_token, box_on_baseline.geometry)
+            # Add to init_agent_occupancy for collision checking and occupancy_map for IDMAgentManager
+            if fast_mode:
+                init_agent_occupancy._fast_upsert_box(agent.track_token, box_on_baseline)
+                occupancy_map._fast_upsert_box(agent.track_token, box_on_baseline)
+            else:
+                init_agent_occupancy.insert(agent.track_token, box_on_baseline.geometry)
+                occupancy_map.insert(agent.track_token, box_on_baseline.geometry)
 
             # Project velocity into local frame
-            if np.isnan(agent.velocity.array).any():
+            vx = float(agent.velocity.x)
+            vy = float(agent.velocity.y)
+            if math.isnan(vx) or math.isnan(vy):
                 ego_state = scenario.get_ego_state_at_iteration(0)
                 logger.debug(
                     f"Agents has nan velocity. Setting velocity to ego's velocity of "
@@ -130,7 +140,7 @@ def build_idm_agents_on_map_rails(
                 )
                 velocity = StateVector2D(ego_state.dynamic_car_state.speed, 0.0)
             else:
-                velocity = StateVector2D(np.hypot(agent.velocity.x, agent.velocity.y), 0)
+                velocity = StateVector2D(math.hypot(vx, vy), 0)
 
             initial_state = IDMInitialState(
                 metadata=agent.metadata,

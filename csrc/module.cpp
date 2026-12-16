@@ -769,6 +769,42 @@ NB_MODULE(_fast_sim_cpp, m) {
         "Project point onto a precomputed float64 AlgoPolylineIndex.");
 
     m.def(
+        "algo_polyline_index_interpolate_xy_c",
+        [](nb::object cap, double arc_length) -> nb::tuple {
+            auto* idx = static_cast<AlgoPolylineIndex*>(
+                PyCapsule_GetPointer(cap.ptr(), "nuplan_algo_polyline_index_v1"));
+            if (!idx) {
+                throw nb::python_error();
+            }
+            double ox = 0.0, oy = 0.0;
+            {
+                nb::gil_scoped_release rel;
+                algo_polyline_index_interpolate_xy_raw(idx, arc_length, ox, oy);
+            }
+            return nb::make_tuple(ox, oy);
+        },
+        nb::arg("cap"), nb::arg("arc_length"),
+        "Interpolate (x, y) at arc_length on a precomputed float64 AlgoPolylineIndex.");
+
+    m.def(
+        "algo_polyline_index_nearest_pose_c",
+        [](nb::object cap, double px, double py, double dh) -> nb::tuple {
+            auto* idx = static_cast<AlgoPolylineIndex*>(
+                PyCapsule_GetPointer(cap.ptr(), "nuplan_algo_polyline_index_v1"));
+            if (!idx) {
+                throw nb::python_error();
+            }
+            double ox = 0.0, oy = 0.0, oh = 0.0;
+            {
+                nb::gil_scoped_release rel;
+                algo_polyline_index_nearest_pose_raw(idx, px, py, dh, ox, oy, oh);
+            }
+            return nb::make_tuple(ox, oy, oh);
+        },
+        nb::arg("cap"), nb::arg("px"), nb::arg("py"), nb::arg("dh"),
+        "Compute nearest (x, y, heading) on a precomputed float64 AlgoPolylineIndex.");
+
+    m.def(
         "savgol_apply_exact_c",
         [](ConstF64_2D x_2d,
            ConstF64_1D c_hi,
@@ -912,6 +948,8 @@ NB_MODULE(_fast_sim_cpp, m) {
           "Fused zero-STRTree algo_exact IDMPlanner occupancy extraction + 16-step Euler rollout.");
     m.def("build_precomputed_path_segments_c", &call_legacy<py_build_precomputed_path_segments_c>,
           "Build a reusable PyCapsule-cached PrecomputedPathSegments with 8-segment block AABBs.");
+    m.def("build_red_light_path_hits_c", &call_legacy<py_build_red_light_path_hits_c>,
+          "Build a reusable PyCapsule-cached ExactGeomPathHits for O(log H) red-light corridor checks.");
     m.def("exact_corridor_cache_create_c", &call_legacy<py_exact_corridor_cache_create_c>,
           "Create a FastOccupancyIndex-owned C++20 ExactCorridorCache PyCapsule.");
     m.def(

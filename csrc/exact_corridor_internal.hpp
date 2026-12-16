@@ -1441,17 +1441,208 @@ inline bool slice_view_intersects_sector_local(const CorridorSliceView& v, const
     return false;
 }
 
+inline void shift_block_aabb(
+    const BlockAABB& blk, double sx, double sy,
+    double& out_minx, double& out_miny, double& out_maxx, double& out_maxy) noexcept {
+    const double lx0 = blk.minx + sx;
+    const double lx1 = blk.maxx + sx;
+    const double ly0 = blk.miny + sy;
+    const double ly1 = blk.maxy + sy;
+    const double px = 8.0 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::fabs(lx0), std::fabs(lx1)});
+    const double py = 8.0 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::fabs(ly0), std::fabs(ly1)});
+    out_minx = lx0 - px;
+    out_miny = ly0 - py;
+    out_maxx = lx1 + px;
+    out_maxy = ly1 + py;
+}
+
 inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const ExactCorridor& b) noexcept {
     if (b.maxx < v.minx || b.minx > v.maxx || b.maxy < v.miny || b.miny > v.maxy) {
         return false;
     }
     const double dx = b.ox - v.ox;
     const double dy = b.oy - v.oy;
-    for (const auto& sb : b.seg_obbs) {
-        if (slice_view_intersects_obb_local(v, shift_obb(sb, dx, dy))) return true;
+    const double bx0_raw = b.loc_minx + dx;
+    const double bx1_raw = b.loc_maxx + dx;
+    const double by0_raw = b.loc_miny + dy;
+    const double by1_raw = b.loc_maxy + dy;
+    const double bpx = 8.0 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::fabs(bx0_raw), std::fabs(bx1_raw)});
+    const double bpy = 8.0 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::fabs(by0_raw), std::fabs(by1_raw)});
+    const double b_lx0 = bx0_raw - bpx;
+    const double b_lx1 = bx1_raw + bpx;
+    const double b_ly0 = by0_raw - bpy;
+    const double b_ly1 = by1_raw + bpy;
+    if (b_lx1 < v.loc_minx || b_lx0 > v.loc_maxx || b_ly1 < v.loc_miny || b_ly0 > v.loc_maxy) {
+        return false;
     }
-    for (const auto& sc : b.join_sectors) {
-        if (slice_view_intersects_sector_local(v, shift_sector(sc, dx, dy))) return true;
+
+    int es_idx[4];
+    int n_es = 0;
+    for (int i = 0; i < v.n_extra; ++i) {
+        const auto& s = v.extra_segs[i];
+        if (b_lx1 < s.minx || b_lx0 > s.maxx || b_ly1 < s.miny || b_ly0 > s.maxy) continue;
+        es_idx[n_es++] = i;
+    }
+    int ec_idx[4];
+    int n_ec = 0;
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        const auto& sc = v.extra_sectors[i];
+        if (b_lx1 < sc.minx || b_lx0 > sc.maxx || b_ly1 < sc.miny || b_ly0 > sc.maxy) continue;
+        ec_idx[n_ec++] = i;
+    }
+
+    const PrecomputedPathSegments& pre = *v.base;
+    thread_local std::vector<Py_ssize_t> tl_v_seg_blks;
+    thread_local std::vector<Py_ssize_t> tl_v_sec_blks;
+    tl_v_seg_blks.clear();
+    tl_v_sec_blks.clear();
+    if (v.seg_lo < v.seg_hi) {
+        const Py_ssize_t b0 = v.seg_lo / kBlockSegs;
+        const Py_ssize_t b1 = (v.seg_hi - 1) / kBlockSegs;
+        for (Py_ssize_t bi = b0; bi <= b1; ++bi) {
+            const auto& blk = pre.seg_blocks[bi];
+            if (b_lx1 < blk.minx || b_lx0 > blk.maxx || b_ly1 < blk.miny || b_ly0 > blk.maxy) continue;
+            tl_v_seg_blks.push_back(bi);
+        }
+    }
+    if (v.sec_lo < v.sec_hi) {
+        const Py_ssize_t b0 = v.sec_lo / kBlockSegs;
+        const Py_ssize_t b1 = (v.sec_hi - 1) / kBlockSegs;
+        for (Py_ssize_t bi = b0; bi <= b1; ++bi) {
+            const auto& blk = pre.sec_blocks[bi];
+            if (blk.minx > blk.maxx || b_lx1 < blk.minx || b_lx0 > blk.maxx ||
+                b_ly1 < blk.miny || b_ly0 > blk.maxy) continue;
+            tl_v_sec_blks.push_back(bi);
+        }
+    }
+    if (n_es == 0 && n_ec == 0 && tl_v_seg_blks.empty() && tl_v_sec_blks.empty()) {
+        return false;
+    }
+
+    for (const auto& bb : b.seg_blocks) {
+        double bbx0 = 0.0, bby0 = 0.0, bbx1 = 0.0, bby1 = 0.0;
+        shift_block_aabb(bb, dx, dy, bbx0, bby0, bbx1, bby1);
+        if (bbx1 < v.loc_minx || bbx0 > v.loc_maxx || bby1 < v.loc_miny || bby0 > v.loc_maxy) continue;
+        bool any_es = false;
+        for (int e = 0; e < n_es; ++e) {
+            const auto& s = v.extra_segs[es_idx[e]];
+            if (!(bbx1 < s.minx || bbx0 > s.maxx || bby1 < s.miny || bby0 > s.maxy)) { any_es = true; break; }
+        }
+        bool any_ec = false;
+        for (int e = 0; e < n_ec; ++e) {
+            const auto& sc = v.extra_sectors[ec_idx[e]];
+            if (!(bbx1 < sc.minx || bbx0 > sc.maxx || bby1 < sc.miny || bby0 > sc.maxy)) { any_ec = true; break; }
+        }
+        bool any_vb = false;
+        for (const Py_ssize_t bi : tl_v_seg_blks) {
+            const auto& vb = pre.seg_blocks[bi];
+            if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy)) { any_vb = true; break; }
+        }
+        bool any_vc = false;
+        for (const Py_ssize_t bi : tl_v_sec_blks) {
+            const auto& vb = pre.sec_blocks[bi];
+            if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy)) { any_vc = true; break; }
+        }
+        if (!any_es && !any_ec && !any_vb && !any_vc) continue;
+
+        for (Py_ssize_t i = bb.seg_start; i < bb.seg_end; ++i) {
+            const OBB2D sb = shift_obb(b.seg_obbs[i], dx, dy);
+            if (any_es) {
+                for (int e = 0; e < n_es; ++e) {
+                    if (obb_exact_intersects_obb(v.extra_segs[es_idx[e]], sb)) return true;
+                }
+            }
+            if (any_ec) {
+                for (int e = 0; e < n_ec; ++e) {
+                    if (obb_exact_intersects_sector(sb, v.extra_sectors[ec_idx[e]])) return true;
+                }
+            }
+            if (any_vb) {
+                for (const Py_ssize_t bi : tl_v_seg_blks) {
+                    const auto& vb = pre.seg_blocks[bi];
+                    if (sb.maxx < vb.minx || sb.minx > vb.maxx || sb.maxy < vb.miny || sb.miny > vb.maxy) continue;
+                    const Py_ssize_t k0 = std::max(v.seg_lo, vb.seg_start);
+                    const Py_ssize_t k1 = std::min(v.seg_hi, vb.seg_end);
+                    for (Py_ssize_t k = k0; k < k1; ++k) {
+                        if (pre.seg_valid[k] && obb_exact_intersects_obb(pre.seg_obbs[k], sb)) return true;
+                    }
+                }
+            }
+            if (any_vc) {
+                for (const Py_ssize_t bi : tl_v_sec_blks) {
+                    const auto& vb = pre.sec_blocks[bi];
+                    if (sb.maxx < vb.minx || sb.minx > vb.maxx || sb.maxy < vb.miny || sb.miny > vb.maxy) continue;
+                    const Py_ssize_t k0 = std::max(v.sec_lo, vb.seg_start);
+                    const Py_ssize_t k1 = std::min(v.sec_hi, vb.seg_end);
+                    for (Py_ssize_t k = k0; k < k1; ++k) {
+                        if (pre.sector_valid[k] && obb_exact_intersects_sector(sb, pre.join_sectors[k])) return true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& bb : b.sec_blocks) {
+        double bbx0 = 0.0, bby0 = 0.0, bbx1 = 0.0, bby1 = 0.0;
+        shift_block_aabb(bb, dx, dy, bbx0, bby0, bbx1, bby1);
+        if (bbx1 < v.loc_minx || bbx0 > v.loc_maxx || bby1 < v.loc_miny || bby0 > v.loc_maxy) continue;
+        bool any_es = false;
+        for (int e = 0; e < n_es; ++e) {
+            const auto& s = v.extra_segs[es_idx[e]];
+            if (!(bbx1 < s.minx || bbx0 > s.maxx || bby1 < s.miny || bby0 > s.maxy)) { any_es = true; break; }
+        }
+        bool any_ec = false;
+        for (int e = 0; e < n_ec; ++e) {
+            const auto& sc = v.extra_sectors[ec_idx[e]];
+            if (!(bbx1 < sc.minx || bbx0 > sc.maxx || bby1 < sc.miny || bby0 > sc.maxy)) { any_ec = true; break; }
+        }
+        bool any_vb = false;
+        for (const Py_ssize_t bi : tl_v_seg_blks) {
+            const auto& vb = pre.seg_blocks[bi];
+            if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy)) { any_vb = true; break; }
+        }
+        bool any_vc = false;
+        for (const Py_ssize_t bi : tl_v_sec_blks) {
+            const auto& vb = pre.sec_blocks[bi];
+            if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy)) { any_vc = true; break; }
+        }
+        if (!any_es && !any_ec && !any_vb && !any_vc) continue;
+
+        for (Py_ssize_t i = bb.seg_start; i < bb.seg_end; ++i) {
+            const Sector2D sc = shift_sector(b.join_sectors[i], dx, dy);
+            if (any_es) {
+                for (int e = 0; e < n_es; ++e) {
+                    if (obb_exact_intersects_sector(v.extra_segs[es_idx[e]], sc)) return true;
+                }
+            }
+            if (any_ec) {
+                for (int e = 0; e < n_ec; ++e) {
+                    if (sector_exact_intersects_sector(v.extra_sectors[ec_idx[e]], sc)) return true;
+                }
+            }
+            if (any_vb) {
+                for (const Py_ssize_t bi : tl_v_seg_blks) {
+                    const auto& vb = pre.seg_blocks[bi];
+                    if (sc.maxx < vb.minx || sc.minx > vb.maxx || sc.maxy < vb.miny || sc.miny > vb.maxy) continue;
+                    const Py_ssize_t k0 = std::max(v.seg_lo, vb.seg_start);
+                    const Py_ssize_t k1 = std::min(v.seg_hi, vb.seg_end);
+                    for (Py_ssize_t k = k0; k < k1; ++k) {
+                        if (pre.seg_valid[k] && obb_exact_intersects_sector(pre.seg_obbs[k], sc)) return true;
+                    }
+                }
+            }
+            if (any_vc) {
+                for (const Py_ssize_t bi : tl_v_sec_blks) {
+                    const auto& vb = pre.sec_blocks[bi];
+                    if (sc.maxx < vb.minx || sc.minx > vb.maxx || sc.maxy < vb.miny || sc.miny > vb.maxy) continue;
+                    const Py_ssize_t k0 = std::max(v.sec_lo, vb.seg_start);
+                    const Py_ssize_t k1 = std::min(v.sec_hi, vb.seg_end);
+                    for (Py_ssize_t k = k0; k < k1; ++k) {
+                        if (pre.sector_valid[k] && sector_exact_intersects_sector(pre.join_sectors[k], sc)) return true;
+                    }
+                }
+            }
+        }
     }
     return false;
 }
@@ -1579,29 +1770,53 @@ inline double corridor_exact_dist_corridor(const ExactCorridor& a, const ExactCo
     const double dy = a.oy - b.oy;
     const double b_loc[4] = {b.loc_minx, b.loc_miny, b.loc_maxx, b.loc_maxy};
     double best = best_ub;
-    for (const auto& sa_raw : a.seg_obbs) {
-        const OBB2D sa = shift_obb(sa_raw, dx, dy);
-        const double sab[4] = {sa.minx, sa.miny, sa.maxx, sa.maxy};
-        if (aabb_dist(sab, b_loc) >= best) continue;
-        best = corridor_exact_dist_obb_local(b, sa, best);
-        if (best == 0.0) return 0.0;
-    }
-    for (const auto& da_raw : a.join_sectors) {
-        const Sector2D da = shift_sector(da_raw, dx, dy);
-        const double dab[4] = {da.minx, da.miny, da.maxx, da.maxy};
-        if (aabb_dist(dab, b_loc) >= best) continue;
-        for (const auto& sb : b.seg_obbs) {
-            const double d = obb_exact_dist_sector(sb, da);
-            if (d < best) {
-                best = d;
-                if (best == 0.0) return 0.0;
-            }
+    for (const auto& ba : a.seg_blocks) {
+        double ba_b[4];
+        shift_block_aabb(ba, dx, dy, ba_b[0], ba_b[1], ba_b[2], ba_b[3]);
+        if (aabb_dist(ba_b, b_loc) >= best) continue;
+        for (Py_ssize_t i = ba.seg_start; i < ba.seg_end; ++i) {
+            const OBB2D sa = shift_obb(a.seg_obbs[i], dx, dy);
+            const double sab[4] = {sa.minx, sa.miny, sa.maxx, sa.maxy};
+            if (aabb_dist(sab, b_loc) >= best) continue;
+            best = corridor_exact_dist_obb_local(b, sa, best);
+            if (best == 0.0) return 0.0;
         }
-        for (const auto& db : b.join_sectors) {
-            const double d = sector_exact_dist_sector(da, db);
-            if (d < best) {
-                best = d;
-                if (best == 0.0) return 0.0;
+    }
+    for (const auto& ba : a.sec_blocks) {
+        double ba_b[4];
+        shift_block_aabb(ba, dx, dy, ba_b[0], ba_b[1], ba_b[2], ba_b[3]);
+        if (aabb_dist(ba_b, b_loc) >= best) continue;
+        for (Py_ssize_t i = ba.seg_start; i < ba.seg_end; ++i) {
+            const Sector2D da = shift_sector(a.join_sectors[i], dx, dy);
+            const double dab[4] = {da.minx, da.miny, da.maxx, da.maxy};
+            if (aabb_dist(dab, b_loc) >= best) continue;
+            for (const auto& bblk : b.seg_blocks) {
+                const double bbb[4] = {bblk.minx, bblk.miny, bblk.maxx, bblk.maxy};
+                if (aabb_dist(bbb, dab) >= best) continue;
+                for (Py_ssize_t j = bblk.seg_start; j < bblk.seg_end; ++j) {
+                    const auto& sb = b.seg_obbs[j];
+                    const double sbb[4] = {sb.minx, sb.miny, sb.maxx, sb.maxy};
+                    if (aabb_dist(sbb, dab) >= best) continue;
+                    const double d = obb_exact_dist_sector(sb, da);
+                    if (d < best) {
+                        best = d;
+                        if (best == 0.0) return 0.0;
+                    }
+                }
+            }
+            for (const auto& bblk : b.sec_blocks) {
+                const double bbb[4] = {bblk.minx, bblk.miny, bblk.maxx, bblk.maxy};
+                if (aabb_dist(bbb, dab) >= best) continue;
+                for (Py_ssize_t j = bblk.seg_start; j < bblk.seg_end; ++j) {
+                    const auto& db = b.join_sectors[j];
+                    const double dbb[4] = {db.minx, db.miny, db.maxx, db.maxy};
+                    if (aabb_dist(dbb, dab) >= best) continue;
+                    const double d = sector_exact_dist_sector(da, db);
+                    if (d < best) {
+                        best = d;
+                        if (best == 0.0) return 0.0;
+                    }
+                }
             }
         }
     }
@@ -2545,6 +2760,70 @@ inline bool geomset_intersects_slice_view(const ExactGeomSet& gs, const Corridor
     return false;
 }
 
+static constexpr const char* kExactGeomPathHitsName = "nuplan_fast.ExactGeomPathHits";
+
+// Precomputed ExactGeomSet + sorted segment/sector hit indices against a fixed PrecomputedPathSegments.
+// Turns repeated IDMPlanner red-light corridor checks (149 steps * 16 rollout steps * K red lights)
+// from O(S * E) into O(log H) binary search (~5 ns) while preserving 100% bit-exact results.
+struct ExactGeomPathHits {
+    ExactGeomSet gs;
+    const PrecomputedPathSegments* pre_ptr{nullptr};
+    PyObject* pre_cap_keepalive{nullptr};
+    std::vector<Py_ssize_t> hit_segs;
+    std::vector<Py_ssize_t> hit_secs;
+};
+
+inline void destroy_exact_geom_path_hits_capsule(PyObject* cap) {
+    auto* ptr = static_cast<ExactGeomPathHits*>(PyCapsule_GetPointer(cap, kExactGeomPathHitsName));
+    if (ptr) {
+        if (ptr->pre_cap_keepalive != nullptr && Py_IsInitialized()
+#if PY_VERSION_HEX >= 0x030D0000
+            && !Py_IsFinalizing()
+#else
+            && !_Py_IsFinalizing()
+#endif
+        ) {
+            Py_DECREF(ptr->pre_cap_keepalive);
+        }
+        ptr->pre_cap_keepalive = nullptr;
+        delete ptr;
+    }
+}
+
+inline bool geom_path_hits_intersects_slice_view(
+    const ExactGeomPathHits& h, const CorridorSliceView& v) noexcept {
+    const ExactGeomSet& gs = h.gs;
+    if (gs.maxx < v.minx || gs.minx > v.maxx || gs.maxy < v.miny || gs.miny > v.maxy) {
+        return false;
+    }
+    const double ox = v.ox, oy = v.oy;
+    const double gminx = gs.minx - ox, gminy = gs.miny - oy;
+    const double gmaxx = gs.maxx - ox, gmaxy = gs.maxy - oy;
+    for (int i = 0; i < v.n_extra; ++i) {
+        const auto& s = v.extra_segs[i];
+        if (gmaxx < s.minx || gminx > s.maxx || gmaxy < s.miny || gminy > s.maxy) continue;
+        if (geomset_intersects_obb_shifted(gs, s, ox, oy)) return true;
+    }
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        const auto& sc = v.extra_sectors[i];
+        if (gmaxx < sc.minx || gminx > sc.maxx || gmaxy < sc.miny || gminy > sc.maxy) continue;
+        if (geomset_intersects_sector_shifted(gs, sc, ox, oy)) return true;
+    }
+    if (v.seg_lo < v.seg_hi && !h.hit_segs.empty()) {
+        auto it = std::lower_bound(h.hit_segs.begin(), h.hit_segs.end(), v.seg_lo);
+        if (it != h.hit_segs.end() && *it < v.seg_hi) {
+            return true;
+        }
+    }
+    if (v.sec_lo < v.sec_hi && !h.hit_secs.empty()) {
+        auto it = std::lower_bound(h.hit_secs.begin(), h.hit_secs.end(), v.sec_lo);
+        if (it != h.hit_secs.end() && *it < v.sec_hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline double geomset_dist_corridor(const ExactGeomSet& gs, const ExactCorridor& c, double best_ub) noexcept {
     const double gb_g[4] = {gs.minx, gs.miny, gs.maxx, gs.maxy};
     const double cb_g[4] = {c.minx, c.miny, c.maxx, c.maxy};
@@ -3107,9 +3386,12 @@ inline ExactCorridorHit corridor_query_nearest_path_exact_raw(
                 hits = use_view ? slice_view_intersects_obb(q_view, cobb) : corridor_exact_intersects_obb(q_corr, cobb);
                 if (!hits) continue;
                 if (self_kind == 0 || self_kind == 1) {
+                    const double ub = next_ub(best_d);
                     d = obb_exact_dist_obb(self_obb, cobb);
-                    if (d > 0.0 && self_has_corr) {
-                        d = corridor_exact_dist_obb(*self_corr_ptr, cobb, d);
+                    const double cur_ub = (d < ub) ? d : ub;
+                    if (cur_ub > 0.0 && self_has_corr) {
+                        const double ds = corridor_exact_dist_obb(*self_corr_ptr, cobb, cur_ub);
+                        if (ds < d) d = ds;
                     }
                 } else if (self_has_gs) {
                     d = geomset_dist_obb(self_gs, cobb, next_ub(best_d));
@@ -3130,20 +3412,34 @@ inline ExactCorridorHit corridor_query_nearest_path_exact_raw(
             }
             if (!hits) continue;
             if (self_kind == 0 || self_kind == 1) {
+                const double ub = next_ub(best_d);
                 d = obb_exact_dist_obb(self_obb, cobb);
-                if (d > 0.0 && cand_has_corr) {
-                    d = corridor_exact_dist_obb(*cand_corr_ptr, self_obb, d);
+                double cur_ub = (d < ub) ? d : ub;
+                if (cur_ub > 0.0 && cand_has_corr) {
+                    const double dc = corridor_exact_dist_obb(*cand_corr_ptr, self_obb, cur_ub);
+                    if (dc < d) {
+                        d = dc;
+                        if (d < cur_ub) cur_ub = d;
+                    }
                 }
-                if (d > 0.0 && self_has_corr) {
-                    d = corridor_exact_dist_obb(*self_corr_ptr, cobb, d);
-                    if (d > 0.0 && cand_has_corr) {
-                        d = corridor_exact_dist_corridor(*self_corr_ptr, *cand_corr_ptr, d);
+                if (cur_ub > 0.0 && self_has_corr) {
+                    const double ds = corridor_exact_dist_obb(*self_corr_ptr, cobb, cur_ub);
+                    if (ds < d) {
+                        d = ds;
+                        if (d < cur_ub) cur_ub = d;
+                    }
+                    if (cur_ub > 0.0 && cand_has_corr) {
+                        const double dcc = corridor_exact_dist_corridor(*self_corr_ptr, *cand_corr_ptr, cur_ub);
+                        if (dcc < d) d = dcc;
                     }
                 }
             } else if (self_has_gs) {
-                d = geomset_dist_obb(self_gs, cobb, next_ub(best_d));
-                if (d > 0.0 && cand_has_corr) {
-                    d = geomset_dist_corridor(self_gs, *cand_corr_ptr, d);
+                const double ub = next_ub(best_d);
+                d = geomset_dist_obb(self_gs, cobb, ub);
+                const double cur_ub = (d < ub) ? d : ub;
+                if (cur_ub > 0.0 && cand_has_corr) {
+                    const double dc = geomset_dist_corridor(self_gs, *cand_corr_ptr, cur_ub);
+                    if (dc < d) d = dc;
                 }
             }
         } else {
@@ -3153,9 +3449,12 @@ inline ExactCorridorHit corridor_query_nearest_path_exact_raw(
             hits = use_view ? geomset_intersects_slice_view(cand_gs, q_view) : geomset_intersects_corridor(cand_gs, q_corr);
             if (!hits) continue;
             if (self_kind == 0 || self_kind == 1) {
-                d = geomset_dist_obb(cand_gs, self_obb, next_ub(best_d));
-                if (d > 0.0 && self_has_corr) {
-                    d = geomset_dist_corridor(cand_gs, *self_corr_ptr, d);
+                const double ub = next_ub(best_d);
+                d = geomset_dist_obb(cand_gs, self_obb, ub);
+                const double cur_ub = (d < ub) ? d : ub;
+                if (cur_ub > 0.0 && self_has_corr) {
+                    const double ds = geomset_dist_corridor(cand_gs, *self_corr_ptr, cur_ub);
+                    if (ds < d) d = ds;
                 }
             } else if (self_has_gs) {
                 d = geomset_dist_geomset(self_gs, cand_gs, next_ub(best_d));

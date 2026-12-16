@@ -1006,17 +1006,20 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
         int8_t agent_state;  // -1 = unknown, 0 = static, 1 = agent
     };
     struct PlannerPolyEntry {
-        ExactGeomSet gs;
+        const ExactGeomSet* gs_ptr{nullptr};
+        const ExactGeomPathHits* hits_ptr{nullptr};
         std::string_view id;
     };
 
     thread_local std::vector<PlannerObsEntry> tl_obs;
     thread_local std::vector<PlannerPolyEntry> tl_polys;
+    thread_local std::vector<ExactGeomSet> tl_owned_polys;
     thread_local std::vector<size_t> tl_active_obs;
     thread_local std::vector<size_t> tl_active_polys;
     thread_local std::unordered_map<std::string_view, size_t> tl_tok_idx;
     tl_obs.clear();
     tl_polys.clear();
+    tl_owned_polys.clear();
     tl_active_obs.clear();
     tl_active_polys.clear();
     tl_tok_idx.clear();
@@ -1110,13 +1113,14 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
         }
     }
 
-    // 3. Extract red-light lane connector polygons (0..3 items)
+    // 3. Extract red-light lane connector polygons (0..N items; supports cached ExactGeomPathHits capsules)
     PyObject* fast_reds = nullptr;
     if (red_entries_seq != nullptr && red_entries_seq != Py_None) {
         fast_reds = PySequence_Fast(red_entries_seq, "red_entries must be a sequence");
         if (!fast_reds) { cleanup_refs(); return nullptr; }
         const Py_ssize_t n_reds = PySequence_Fast_GET_SIZE(fast_reds);
         PyObject** red_items = PySequence_Fast_ITEMS(fast_reds);
+        tl_owned_polys.reserve(static_cast<size_t>(n_reds));
         for (Py_ssize_t i = 0; i < n_reds; ++i) {
             PyObject* pair = red_items[i];
             if (!PyTuple_Check(pair) || PyTuple_GET_SIZE(pair) != 2) continue;
@@ -1125,10 +1129,24 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
             Py_ssize_t rlen = 0;
             const char* rdata = PyUnicode_AsUTF8AndSize(rid, &rlen);
             if (!rdata) { Py_DECREF(fast_reds); cleanup_refs(); return nullptr; }
+            if (PyCapsule_IsValid(rpoly, kExactGeomPathHitsName)) {
+                const auto* hp = static_cast<const ExactGeomPathHits*>(
+                    PyCapsule_GetPointer(rpoly, kExactGeomPathHitsName));
+                if (hp != nullptr) {
+                    tl_polys.push_back(PlannerPolyEntry{
+                        .gs_ptr = &hp->gs,
+                        .hits_ptr = hp,
+                        .id = std::string_view(rdata, static_cast<size_t>(rlen)),
+                    });
+                    continue;
+                }
+            }
             ExactGeomSet gs;
             if (extract_py_geom_exact(rpoly, gs)) {
+                tl_owned_polys.push_back(std::move(gs));
                 tl_polys.push_back(PlannerPolyEntry{
-                    .gs = std::move(gs),
+                    .gs_ptr = &tl_owned_polys.back(),
+                    .hits_ptr = nullptr,
                     .id = std::string_view(rdata, static_cast<size_t>(rlen)),
                 });
             }
@@ -1210,7 +1228,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                 }
             }
             for (size_t i = 0; i < tl_polys.size(); ++i) {
-                const auto& g = tl_polys[i].gs;
+                const auto& g = *tl_polys[i].gs_ptr;
                 if (g.maxx >= env_minx && g.minx <= env_maxx && g.maxy >= env_miny && g.miny <= env_maxy) {
                     tl_active_polys.push_back(i);
                 }
@@ -1274,7 +1292,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                 tl_cands.push_back(CandRef{.d_lb = aabb_dist(ego_b, ob), .idx = idx, .is_poly = false});
             }
             for (const size_t idx : tl_active_polys) {
-                const auto& g = tl_polys[idx].gs;
+                const auto& g = *tl_polys[idx].gs_ptr;
                 if (g.maxx < q_minx || g.minx > q_maxx || g.maxy < q_miny || g.miny > q_maxy) continue;
                 const double gb[4] = {g.minx, g.miny, g.maxx, g.maxy};
                 tl_cands.push_back(CandRef{.d_lb = aabb_dist(ego_b, gb), .idx = idx, .is_poly = true});
@@ -1304,10 +1322,15 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                         cid = entry.id;
                     } else {
                         const auto& entry = tl_polys[c.idx];
-                        const bool hits = geomset_intersects_obb(entry.gs, cur_ego_obb) ||
-                                          geomset_intersects_slice_view(entry.gs, q_view);
-                        if (!hits) continue;
-                        d = geomset_dist_obb(entry.gs, cur_ego_obb, next_ub(best_d));
+                        d = geomset_dist_obb(*entry.gs_ptr, cur_ego_obb, next_ub(best_d));
+                        if (d > best_d) continue;
+                        if (d > 0.0) {
+                            const bool hits =
+                                (entry.hits_ptr != nullptr && entry.hits_ptr->pre_ptr == active_pre)
+                                    ? geom_path_hits_intersects_slice_view(*entry.hits_ptr, q_view)
+                                    : geomset_intersects_slice_view(*entry.gs_ptr, q_view);
+                            if (!hits) continue;
+                        }
                         cid = entry.id;
                     }
                     if (d < best_d || (d == best_d && (!found || cid < best_id))) {

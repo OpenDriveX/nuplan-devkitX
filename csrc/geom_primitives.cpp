@@ -1998,5 +1998,69 @@ double algo_polyline_index_project_raw(AlgoPolylineIndex* idx, double px, double
     return best_s;
 }
 
+void algo_polyline_index_interpolate_xy_raw(
+    const AlgoPolylineIndex* idx, double arc_length, double& out_x, double& out_y) noexcept {
+    if (!idx || idx->n_seg <= 0) [[unlikely]] {
+        out_x = std::numeric_limits<double>::quiet_NaN();
+        out_y = std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
+    const size_t ns = static_cast<size_t>(idx->n_seg);
+    const double total_len = idx->cum_s[ns];
+    if (std::isnan(arc_length)) [[unlikely]] {
+        out_x = std::numeric_limits<double>::quiet_NaN();
+        out_y = std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
+    if (arc_length < 0.0) {
+        arc_length = total_len + arc_length;
+    }
+    if (arc_length <= 0.0) {
+        out_x = idx->ax[0];
+        out_y = idx->ay[0];
+        return;
+    }
+    if (arc_length >= total_len) {
+        out_x = idx->bx[ns - 1];
+        out_y = idx->by[ns - 1];
+        return;
+    }
+    auto it = std::upper_bound(idx->cum_s.begin(), idx->cum_s.end(), arc_length);
+    size_t seg = (it == idx->cum_s.begin()) ? 0 : static_cast<size_t>((it - idx->cum_s.begin()) - 1);
+    if (seg >= ns) seg = ns - 1;
+    const double sl = idx->seg_len[seg];
+    if (sl <= 0.0) {
+        out_x = idx->ax[seg];
+        out_y = idx->ay[seg];
+        return;
+    }
+    double t = (arc_length - idx->cum_s[seg]) / sl;
+    if (t < 0.0) t = 0.0;
+    else if (t > 1.0) t = 1.0;
+    out_x = idx->ax[seg] + t * idx->dx[seg];
+    out_y = idx->ay[seg] + t * idx->dy[seg];
+}
+
+void algo_polyline_index_nearest_pose_raw(
+    AlgoPolylineIndex* idx, double px, double py, double dh,
+    double& out_x, double& out_y, double& out_heading) noexcept {
+    const double s = algo_polyline_index_project_raw(idx, px, py);
+    if (!std::isfinite(s) || !idx || idx->n_seg <= 0) [[unlikely]] {
+        out_x = out_y = out_heading = std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
+    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+    algo_polyline_index_interpolate_xy_raw(idx, s, x1, y1);
+    algo_polyline_index_interpolate_xy_raw(idx, s + dh, x2, y2);
+    if (x1 == x2 && y1 == y2) {
+        algo_polyline_index_interpolate_xy_raw(idx, s - dh, x2, y2);
+        out_heading = std::atan2(y1 - y2, x1 - x2);
+    } else {
+        out_heading = std::atan2(y2 - y1, x2 - x1);
+    }
+    out_x = x1;
+    out_y = y1;
+}
+
 
 }  // namespace nuplan_fast

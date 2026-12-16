@@ -202,6 +202,7 @@ struct CachedRoDb {
 
     bool tl_loaded{false};
     bool tl_ok{false};
+    uint32_t tl_direct_scans{0};
     std::unordered_map<std::string, std::vector<CompactTlEntry>, TransparentBytesHash, TransparentBytesEq> tl_by_lp;
 
     // Lazy PK-indexed track_token -> category_name ("" sentinel = dangling FK)
@@ -288,7 +289,36 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
         tl_db_pool.conns.erase(oldest);
     }
     sqlite3* db = nullptr;
-    const int rc = sqlite3_open_v2(log_file, &db, kSqliteOpenReadonly | kSqliteOpenNoMutex, nullptr);
+    int rc = SQLITE_ERROR;
+    if (!cur_id.has_wal && !cur_id.has_journal) {
+        // Open with immutable=1 when no WAL/journal sidecar exists to eliminate POSIX fcntl
+        // kernel lock contention across many concurrent read-only workers sharing the same DB.
+        std::string uri;
+        uri.reserve(std::strlen(log_file) + 32);
+        uri += "file:";
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(log_file); *p != 0; ++p) {
+            if (*p == '%') {
+                uri += "%25";
+            } else if (*p == '?') {
+                uri += "%3F";
+            } else if (*p == '#') {
+                uri += "%23";
+            } else {
+                uri.push_back(static_cast<char>(*p));
+            }
+        }
+        uri += "?mode=ro&immutable=1";
+        rc = sqlite3_open_v2(uri.c_str(), &db, kSqliteOpenReadonly | kSqliteOpenNoMutex | SQLITE_OPEN_URI, nullptr);
+        if (rc != kSqliteOk || !db) {
+            if (db) {
+                sqlite3_close_v2(db);
+                db = nullptr;
+            }
+            rc = sqlite3_open_v2(log_file, &db, kSqliteOpenReadonly | kSqliteOpenNoMutex, nullptr);
+        }
+    } else {
+        rc = sqlite3_open_v2(log_file, &db, kSqliteOpenReadonly | kSqliteOpenNoMutex, nullptr);
+    }
     if (rc != kSqliteOk || !db) {
         if (db) sqlite3_close_v2(db);
         return nullptr;
@@ -720,9 +750,16 @@ struct RawBoxRow {
     uint32_t tt_len{0};
     uint32_t tok_off{0};
     uint32_t tok_len{0};
+    uint32_t track_idx{0xFFFFFFFFu};
     int16_t cat_idx{-1};  // index into TrackedObjectFrameStore::cat_names (-1 = dangling FK / unresolved)
     // x(0), y(1), z(2), yaw(3), width(4), length(5), height(6), vx(7), vy(8)
     RawColVal cols[9];
+};
+
+struct UniqueTrackEntry {
+    uint32_t tt_off{0};
+    uint32_t tt_len{0};
+    mutable PyObject* tt_hex{nullptr};  // lazily cached owned PyUnicode ref
 };
 
 struct RawFrameEntry {
@@ -734,8 +771,26 @@ struct RawFrameEntry {
 struct TrackedObjectFrameStore {
     std::vector<uint8_t> arena;
     std::vector<std::string> cat_names;
+    std::vector<UniqueTrackEntry> unique_tracks;
     bool has_embedded_meta{false};
     std::unordered_map<std::string, RawFrameEntry, TransparentBytesHash, TransparentBytesEq> frames;
+
+    void clear_py_refs_with_gil() noexcept {
+        const bool can_decref = Py_IsInitialized()
+#if PY_VERSION_HEX >= 0x030D0000
+            && !Py_IsFinalizing()
+#else
+            && !_Py_IsFinalizing()
+#endif
+            ;
+        for (auto& ut : unique_tracks) {
+            PyObject* obj = ut.tt_hex;
+            ut.tt_hex = nullptr;
+            if (can_decref && obj != nullptr) {
+                Py_DECREF(obj);
+            }
+        }
+    }
 };
 
 static const char* kRawFrameStoreCapsuleName = "nuplan._fast.raw_frame_store";
@@ -743,7 +798,10 @@ static const char* kRawFrameStoreCapsuleName = "nuplan._fast.raw_frame_store";
 void raw_frame_store_destructor(PyObject* cap) {
     auto* ptr = static_cast<TrackedObjectFrameStore*>(
         PyCapsule_GetPointer(cap, kRawFrameStoreCapsuleName));
-    delete ptr;
+    if (ptr) {
+        ptr->clear_py_refs_with_gil();
+        delete ptr;
+    }
 }
 
 [[nodiscard]] inline RawColVal col_to_raw_val(sqlite3_stmt* stmt, int col) noexcept {
@@ -812,6 +870,7 @@ struct CachedSlotDescrs {
     descrsetfunc set_m_tid{nullptr};
     descrsetfunc set_m_tt{nullptr};
     descrsetfunc set_m_cat{nullptr};
+
     bool meta_has_slots{false};
 
     ~CachedSlotDescrs() noexcept = default;
@@ -926,42 +985,37 @@ struct SlotCacheGlobal {
             return {};
         }
 
-        // Optional metadata slot descriptors: only probed after all required slots succeeded.
-        auto lookup_opt = [&](PyObject* attr, PyObject*& dst, descrsetfunc& setter, bool& ok_slot) noexcept -> bool {
-            PyObject* d = PyObject_GetAttr(c_meta, attr);
+        // Probe optional member_descriptor slots on a class (only accepts CPython member_descriptor,
+        // never @property setters which may validate or mutate side effects).
+        auto lookup_member = [&](PyObject* cls, PyObject* attr, PyObject*& dst, descrsetfunc& setter, bool& ok_slot) noexcept -> bool {
+            PyObject* d = PyObject_GetAttr(cls, attr);
             if (!d) {
                 if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
                     PyErr_Clear();
                     ok_slot = false;
                     return true;
                 }
-                return false;  // propagate non-AttributeError exceptions
+                return false;
+            }
+            if (Py_TYPE(d) != &PyMemberDescr_Type || Py_TYPE(d)->tp_descr_set == nullptr) {
+                Py_DECREF(d);
+                ok_slot = false;
+                return true;
             }
             dst = d;
             setter = Py_TYPE(d)->tp_descr_set;
-            if (!setter) {
-                ok_slot = false;
-            }
             return true;
         };
 
         bool meta_ok = true;
-        if (!lookup_opt(g_db_str.s_timestamp_us, s->d_m_ts, s->set_m_ts, meta_ok) ||
-            (meta_ok && !lookup_opt(g_db_str.s_token, s->d_m_tok, s->set_m_tok, meta_ok)) ||
-            (meta_ok && !lookup_opt(g_db_str.s_track_id, s->d_m_tid, s->set_m_tid, meta_ok)) ||
-            (meta_ok && !lookup_opt(g_db_str.s_track_token, s->d_m_tt, s->set_m_tt, meta_ok)) ||
-            (meta_ok && !lookup_opt(g_db_str.s_category_name, s->d_m_cat, s->set_m_cat, meta_ok))) {
+        if (!lookup_member(c_meta, g_db_str.s_timestamp_us, s->d_m_ts, s->set_m_ts, meta_ok) ||
+            (meta_ok && !lookup_member(c_meta, g_db_str.s_token, s->d_m_tok, s->set_m_tok, meta_ok)) ||
+            (meta_ok && !lookup_member(c_meta, g_db_str.s_track_id, s->d_m_tid, s->set_m_tid, meta_ok)) ||
+            (meta_ok && !lookup_member(c_meta, g_db_str.s_track_token, s->d_m_tt, s->set_m_tt, meta_ok)) ||
+            (meta_ok && !lookup_member(c_meta, g_db_str.s_category_name, s->d_m_cat, s->set_m_cat, meta_ok))) {
             return {};
         }
         s->meta_has_slots = meta_ok;
-        if (!meta_ok) {
-            PyObject* partial_meta[5] = {s->d_m_ts, s->d_m_tok, s->d_m_tid, s->d_m_tt, s->d_m_cat};
-            s->d_m_ts = s->d_m_tok = s->d_m_tid = s->d_m_tt = s->d_m_cat = nullptr;
-            s->set_m_ts = s->set_m_tok = s->set_m_tid = s->set_m_tt = s->set_m_cat = nullptr;
-            for (PyObject* obj : partial_meta) {
-                Py_XDECREF(obj);
-            }
-        }
 
         Py_INCREF(c_se2);
         Py_INCREF(c_vec2);
@@ -1079,7 +1133,7 @@ bool fetch_raw_rows_into_store(
     if (entry != nullptr) {
         // Resolve unique missing track_tokens via PK query (0.2 ms for ~300 tracks!)
         std::vector<std::string> missing_tracks;
-        std::unordered_map<std::string_view, int16_t, TransparentBytesHash, TransparentBytesEq> local_tt_cat;
+        std::unordered_map<std::string_view, std::pair<int16_t, uint32_t>, TransparentBytesHash, TransparentBytesEq> local_tt;
         const uint8_t* arena_ptr = store.arena.data();
         std::unordered_map<std::string, int16_t, TransparentBytesHash, TransparentBytesEq> cat_name_to_idx;
 
@@ -1096,12 +1150,14 @@ bool fetch_raw_rows_into_store(
         for (auto& [_, f] : store.frames) {
             for (const auto& r : f.rows) {
                 std::string_view sv(reinterpret_cast<const char*>(arena_ptr + r.tt_off), r.tt_len);
-                if (local_tt_cat.find(sv) != local_tt_cat.end()) continue;
+                if (local_tt.find(sv) != local_tt.end()) continue;
+                const uint32_t tidx = static_cast<uint32_t>(store.unique_tracks.size());
+                store.unique_tracks.push_back(UniqueTrackEntry{.tt_off = r.tt_off, .tt_len = r.tt_len, .tt_hex = nullptr});
                 auto cached = entry->track_to_cat.find(sv);
                 if (cached != entry->track_to_cat.end()) {
-                    local_tt_cat.emplace(sv, get_cat_idx(cached->second));
+                    local_tt.emplace(sv, std::pair<int16_t, uint32_t>{get_cat_idx(cached->second), tidx});
                 } else {
-                    local_tt_cat.emplace(sv, -2);
+                    local_tt.emplace(sv, std::pair<int16_t, uint32_t>{-2, tidx});
                     missing_tracks.emplace_back(sv);
                 }
             }
@@ -1110,18 +1166,23 @@ bool fetch_raw_rows_into_store(
             if (!ensure_track_categories(*entry, missing_tracks)) {
                 return false;
             }
-            for (auto& [sv, cid] : local_tt_cat) {
-                if (cid == -2) {
+            for (auto& [sv, pair_val] : local_tt) {
+                if (pair_val.first == -2) {
                     auto cached = entry->track_to_cat.find(sv);
-                    cid = (cached != entry->track_to_cat.end()) ? get_cat_idx(cached->second) : -1;
+                    pair_val.first = (cached != entry->track_to_cat.end()) ? get_cat_idx(cached->second) : -1;
                 }
             }
         }
         for (auto& [_, f] : store.frames) {
             for (auto& r : f.rows) {
                 std::string_view sv(reinterpret_cast<const char*>(arena_ptr + r.tt_off), r.tt_len);
-                auto it = local_tt_cat.find(sv);
-                r.cat_idx = (it != local_tt_cat.end()) ? it->second : -1;
+                auto it = local_tt.find(sv);
+                if (it != local_tt.end()) {
+                    r.cat_idx = it->second.first;
+                    r.track_idx = it->second.second;
+                } else {
+                    r.cat_idx = -1;
+                }
             }
         }
         store.has_embedded_meta = true;
@@ -1301,12 +1362,30 @@ bool materialize_frame_rows(
             }
         }
 
-        // Zero-PyBytes C++ transparent lookup for immutable (track_token_bytes -> tt_hex).
-        PyObject* tt_hex = get_or_cache_hex_unicode(tt_ptr, r.tt_len);
-        if (!tt_hex) {
-            Py_DECREF(tp_obj);
-            cleanup_cats();
-            return false;
+        // O(1) per-store cached PyUnicode hex for unique tracks (avoids repeated FNV1a + g_hex_cache lookup).
+        PyObject* tt_hex = nullptr;
+        if (r.track_idx < store.unique_tracks.size()) [[likely]] {
+            const auto& ut = store.unique_tracks[r.track_idx];
+            if (ut.tt_hex != nullptr) [[likely]] {
+                tt_hex = ut.tt_hex;
+                Py_INCREF(tt_hex);
+            } else {
+                tt_hex = get_or_cache_hex_unicode(tt_ptr, r.tt_len);
+                if (!tt_hex) {
+                    Py_DECREF(tp_obj);
+                    cleanup_cats();
+                    return false;
+                }
+                Py_INCREF(tt_hex);
+                ut.tt_hex = tt_hex;
+            }
+        } else {
+            tt_hex = get_or_cache_hex_unicode(tt_ptr, r.tt_len);
+            if (!tt_hex) {
+                Py_DECREF(tp_obj);
+                cleanup_cats();
+                return false;
+            }
         }
 
         // Register track_id BEFORE allowed_cats check (matches upstream get_tracked_objects_at_iteration).
@@ -2122,7 +2201,7 @@ PyObject* fetch_traffic_light_status_raw(
         return nullptr;
     }
     CachedRoDb* entry = get_ro_db_entry(log_file);
-    if (!entry || !ensure_lp_timestamps(*entry) || !ensure_tl_index(*entry)) {
+    if (!entry || !ensure_lp_timestamps(*entry)) {
         Py_RETURN_NONE;
     }
 
@@ -2143,6 +2222,158 @@ PyObject* fetch_traffic_light_status_raw(
         PyTuple_GET_ITEM(status_tuple, 2),
         PyTuple_GET_ITEM(status_tuple, 3),
     };
+
+    // Direct filtered single-pass scan for the first 2 queries on a DB: avoids allocating
+    // 60k+ std::string/std::vector entries across 600k rows when a worker only visits 1-2 scenarios from a DB.
+    if (!entry->tl_loaded && entry->tl_direct_scans < 2 && n_toks > 0) {
+        struct TlReq {
+            PyObject* tok_str;
+            std::string blob;
+            int64_t ts;
+            bool has_ts;
+            std::vector<CompactTlEntry> rows;
+        };
+        std::vector<TlReq> reqs;
+        reqs.reserve(static_cast<size_t>(n_toks));
+        std::unordered_map<std::string_view, size_t, TransparentBytesHash, TransparentBytesEq> target_map;
+        target_map.reserve(static_cast<size_t>(n_toks) * 2 + 1);
+        for (Py_ssize_t i = 0; i < n_toks; ++i) {
+            PyObject* t_str = tok_items[i];
+            Py_ssize_t slen = 0;
+            const char* sdata = PyUnicode_AsUTF8AndSize(t_str, &slen);
+            if (!sdata) {
+                Py_DECREF(res_dict);
+                Py_DECREF(fast_tokens);
+                return nullptr;
+            }
+            std::string blob;
+            if (!hex_str_to_bytes(std::string_view{sdata, static_cast<size_t>(slen)}, blob)) {
+                PyErr_SetString(PyExc_ValueError, "Invalid lidar_pc hex token");
+                Py_DECREF(res_dict);
+                Py_DECREF(fast_tokens);
+                return nullptr;
+            }
+            if (target_map.find(blob) != target_map.end()) continue;
+            auto lp_it = entry->lp_ts_by_token.find(blob);
+            const size_t ridx = reqs.size();
+            reqs.push_back(TlReq{
+                .tok_str = t_str,
+                .blob = std::move(blob),
+                .ts = (lp_it != entry->lp_ts_by_token.end()) ? lp_it->second : 0,
+                .has_ts = (lp_it != entry->lp_ts_by_token.end()),
+                .rows = {},
+            });
+            target_map.emplace(reqs.back().blob, ridx);
+        }
+        // Rebuild string_view keys in case reqs vector reallocated (safe since reserved, double-check)
+        const char* sql = "SELECT lidar_pc_token, status, lane_connector_id FROM traffic_light_status";
+        sqlite3_stmt* stmt = nullptr;
+        bool scan_ok = false;
+        if (sqlite3_prepare_v2(entry->db, sql, -1, &stmt, nullptr) == kSqliteOk && stmt) {
+            scan_ok = true;
+            while (true) {
+                const int rc = sqlite3_step(stmt);
+                if (rc == kSqliteDone) break;
+                if (rc != kSqliteRow) [[unlikely]] {
+                    scan_ok = false;
+                    break;
+                }
+                const auto* lp_p = static_cast<const char*>(sqlite3_column_blob(stmt, 0));
+                const int lp_n = sqlite3_column_bytes(stmt, 0);
+                if (!lp_p || lp_n <= 0) continue;
+                auto it = target_map.find(std::string_view{lp_p, static_cast<size_t>(lp_n)});
+                if (it == target_map.end()) [[likely]] continue;
+                auto& req = reqs[it->second];
+                if (!req.has_ts) continue;
+                if (sqlite3_column_type(stmt, 2) != kSqliteInteger) [[unlikely]] {
+                    scan_ok = false;
+                    break;
+                }
+                const int64_t lc_id = sqlite3_column_int64(stmt, 2);
+                uint8_t st = 3;
+                if (sqlite3_column_type(stmt, 1) == kSqliteText) [[likely]] {
+                    const auto* s_p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                    const int s_n = sqlite3_column_bytes(stmt, 1);
+                    if (s_p) {
+                        if (s_n == 5 && std::memcmp(s_p, "green", 5) == 0) st = 0;
+                        else if (s_n == 6 && std::memcmp(s_p, "yellow", 6) == 0) st = 1;
+                        else if (s_n == 3 && std::memcmp(s_p, "red", 3) == 0) st = 2;
+                    }
+                }
+                req.rows.push_back(CompactTlEntry{.lc_id = lc_id, .status = st});
+            }
+            sqlite3_finalize(stmt);
+        }
+        if (!scan_ok) {
+            Py_DECREF(res_dict);
+            Py_DECREF(fast_tokens);
+            Py_RETURN_NONE;
+        }
+        ++entry->tl_direct_scans;
+        for (const auto& req : reqs) {
+            if (!req.has_ts || req.rows.empty()) {
+                PyObject* empty_tup = PyTuple_New(0);
+                if (!empty_tup || PyDict_SetItem(res_dict, req.tok_str, empty_tup) != 0) {
+                    Py_XDECREF(empty_tup);
+                    Py_DECREF(res_dict);
+                    Py_DECREF(fast_tokens);
+                    return nullptr;
+                }
+                Py_DECREF(empty_tup);
+                continue;
+            }
+            PyObject* ts_obj = PyLong_FromLongLong(req.ts);
+            PyObject* tup = ts_obj ? PyTuple_New(static_cast<Py_ssize_t>(req.rows.size())) : nullptr;
+            if (!tup) {
+                Py_XDECREF(ts_obj);
+                Py_DECREF(res_dict);
+                Py_DECREF(fast_tokens);
+                return nullptr;
+            }
+            for (size_t j = 0; j < req.rows.size(); ++j) {
+                PyObject* d = tp_tl->tp_alloc(tp_tl, 0);
+                PyObject* lc_obj = d ? PyLong_FromLongLong(req.rows[j].lc_id) : nullptr;
+                if (!lc_obj) {
+                    Py_XDECREF(d);
+                    Py_DECREF(tup);
+                    Py_DECREF(ts_obj);
+                    Py_DECREF(res_dict);
+                    Py_DECREF(fast_tokens);
+                    return nullptr;
+                }
+                const int ok =
+                    PyObject_GenericSetAttr(d, g_db_str.s_status, st_objs[req.rows[j].status & 3U]) == 0 &&
+                    PyObject_GenericSetAttr(d, g_db_str.s_lane_connector_id, lc_obj) == 0 &&
+                    PyObject_GenericSetAttr(d, g_db_str.s_timestamp, ts_obj) == 0;
+                Py_DECREF(lc_obj);
+                if (!ok) {
+                    Py_DECREF(d);
+                    Py_DECREF(tup);
+                    Py_DECREF(ts_obj);
+                    Py_DECREF(res_dict);
+                    Py_DECREF(fast_tokens);
+                    return nullptr;
+                }
+                PyTuple_SET_ITEM(tup, static_cast<Py_ssize_t>(j), d);
+            }
+            Py_DECREF(ts_obj);
+            if (PyDict_SetItem(res_dict, req.tok_str, tup) != 0) {
+                Py_DECREF(tup);
+                Py_DECREF(res_dict);
+                Py_DECREF(fast_tokens);
+                return nullptr;
+            }
+            Py_DECREF(tup);
+        }
+        Py_DECREF(fast_tokens);
+        return res_dict;
+    }
+
+    if (!ensure_tl_index(*entry)) {
+        Py_DECREF(res_dict);
+        Py_DECREF(fast_tokens);
+        Py_RETURN_NONE;
+    }
 
     for (Py_ssize_t i = 0; i < n_toks; ++i) {
         PyObject* t_str = tok_items[i];

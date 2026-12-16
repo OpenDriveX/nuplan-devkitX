@@ -310,27 +310,88 @@ def fast_trim_path_up_to_progress(path: Any, progress: float) -> List[ProgressSt
     """Bisect-accelerated ``trim_path_up_to_progress`` for paths with ``_progress_list``."""
     xl = path._progress_list
     trim_index = bisect.bisect_right(xl, progress)
-    sampled = path.get_sampled_path()
     cut_state = path.get_state_at_progress(progress)
+    sampled = getattr(path, "_path_cache", None)
+    if sampled is not None:
+        if trim_index < len(xl):
+            return [cut_state] + sampled[trim_index:]  # type: ignore[return-value]
+        return sampled[-2:]  # type: ignore[return-value]
+    x_list = getattr(path, "_x_list", None)
+    y_list = getattr(path, "_y_list", None)
+    h_list = getattr(path, "_h_raw_list", None)
+    if x_list is None or y_list is None or h_list is None:
+        sampled = path.get_sampled_path()
+        if trim_index < len(xl):
+            return [cut_state] + sampled[trim_index:]  # type: ignore[return-value]
+        return sampled[-2:]  # type: ignore[return-value]
     if trim_index < len(xl):
-        return [cut_state] + sampled[trim_index:]  # type: ignore[return-value]
-    return sampled[-2:]  # type: ignore[return-value]
+        return [cut_state] + [
+            ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+            for p, x, y, h in zip(xl[trim_index:], x_list[trim_index:], y_list[trim_index:], h_list[trim_index:])
+        ]
+    return [
+        ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+        for p, x, y, h in zip(xl[-2:], x_list[-2:], y_list[-2:], h_list[-2:])
+    ]
 
 
 def fast_trim_path(path: Any, start: float, end: float) -> List[ProgressStateSE2]:
     """Bisect-accelerated ``trim_path`` for paths with ``_progress_list``."""
     xl = path._progress_list
-    sampled = path.get_sampled_path()
     trim_front_index = bisect.bisect_right(xl, start)
+    sampled = getattr(path, "_path_cache", None)
+    if sampled is not None:
+        if trim_front_index >= len(xl):
+            path.get_state_at_progresses([start, end])
+            return sampled[-2:]  # type: ignore[return-value]
+        trim_end_index = bisect.bisect_left(xl, end) - 1
+        if trim_end_index < 0:
+            path.get_state_at_progresses([start, end])
+            return sampled[:2]  # type: ignore[return-value]
+        start_state, end_state = path.get_state_at_progresses([start, end])
+        return [start_state] + sampled[trim_front_index : trim_end_index + 1] + [end_state]  # type: ignore[return-value]
+    x_list = getattr(path, "_x_list", None)
+    y_list = getattr(path, "_y_list", None)
+    h_list = getattr(path, "_h_raw_list", None)
+    if x_list is None or y_list is None or h_list is None:
+        sampled = path.get_sampled_path()
+        if trim_front_index >= len(xl):
+            path.get_state_at_progresses([start, end])
+            return sampled[-2:]  # type: ignore[return-value]
+        trim_end_index = bisect.bisect_left(xl, end) - 1
+        if trim_end_index < 0:
+            path.get_state_at_progresses([start, end])
+            return sampled[:2]  # type: ignore[return-value]
+        start_state, end_state = path.get_state_at_progresses([start, end])
+        return [start_state] + sampled[trim_front_index : trim_end_index + 1] + [end_state]  # type: ignore[return-value]
     if trim_front_index >= len(xl):
         path.get_state_at_progresses([start, end])
-        return sampled[-2:]  # type: ignore[return-value]
+        return [
+            ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+            for p, x, y, h in zip(xl[-2:], x_list[-2:], y_list[-2:], h_list[-2:])
+        ]
     trim_end_index = bisect.bisect_left(xl, end) - 1
     if trim_end_index < 0:
         path.get_state_at_progresses([start, end])
-        return sampled[:2]  # type: ignore[return-value]
+        return [
+            ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+            for p, x, y, h in zip(xl[:2], x_list[:2], y_list[:2], h_list[:2])
+        ]
     start_state, end_state = path.get_state_at_progresses([start, end])
-    return [start_state] + sampled[trim_front_index : trim_end_index + 1] + [end_state]  # type: ignore[return-value]
+    hi = trim_end_index + 1
+    return (
+        [start_state]
+        + [
+            ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+            for p, x, y, h in zip(
+                xl[trim_front_index:hi],
+                x_list[trim_front_index:hi],
+                y_list[trim_front_index:hi],
+                h_list[trim_front_index:hi],
+            )
+        ]
+        + [end_state]
+    )
 
 
 # ---------------------------------------------------------------------------

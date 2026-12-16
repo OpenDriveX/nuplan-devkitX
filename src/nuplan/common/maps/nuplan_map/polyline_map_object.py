@@ -202,6 +202,20 @@ def _interp_local_dd(data: _ExactPolylineData, s_hi: float, s_lo: float) -> Tupl
 
 
 @lru_cache(maxsize=4096)
+def _build_algo_polyline_cap(polyline: LineString) -> Any:
+    """Build and cache a C++20 float64 AlgoPolylineIndex PyCapsule for a LineString."""
+    cpp = get_fast_sim_cpp()
+    if cpp is None:
+        return None
+    build_fn = getattr(cpp, "build_algo_polyline_index_c", None)
+    if build_fn is None:
+        return None
+    coords = shapely.get_coordinates(polyline)
+    pts_xy = np.ascontiguousarray(coords[:, :2], dtype=np.float64)
+    return build_fn(pts_xy)
+
+
+@lru_cache(maxsize=4096)
 def _build_exact_polyline_cap(polyline: LineString) -> Any:
     """Build and cache a C++20 106-bit DD ExactPolylineIndex PyCapsule for a LineString."""
     cpp = get_fast_sim_cpp()
@@ -253,6 +267,7 @@ class NuPlanPolylineMapObject(PolylineMapObject):
         self._distance_for_heading_estimation = distance_for_heading_estimation
         self._exact_data: Optional[_ExactPolylineData] = None
         self._exact_cpp_cap: Any = None
+        self._algo_cpp_cap: Any = None
 
     @classmethod
     def _from_fid_and_geom(
@@ -273,13 +288,25 @@ class NuPlanPolylineMapObject(PolylineMapObject):
         obj._distance_for_heading_estimation = distance_for_heading_estimation
         obj._exact_data = None
         obj._exact_cpp_cap = None
+        obj._algo_cpp_cap = None
         return obj
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_exact_cpp_cap"] = None
+        state["_algo_cpp_cap"] = None
         state["_exact_data"] = None
         return state
+
+    def _ensure_algo_cpp_cap(self) -> Tuple[Any, Any]:
+        cpp = get_fast_sim_cpp()
+        if cpp is None:
+            return None, None
+        cap = getattr(self, "_algo_cpp_cap", None)
+        if cap is None:
+            cap = _build_algo_polyline_cap(self._polyline)
+            self._algo_cpp_cap = cap
+        return cpp, cap
 
     def _ensure_exact_cpp_cap(self) -> Tuple[Any, Any]:
         cpp = get_fast_sim_cpp()
@@ -328,6 +355,10 @@ class NuPlanPolylineMapObject(PolylineMapObject):
                 return float(cpp.exact_polyline_index_project_c(cap, float(point.x), float(point.y)))
             data = self._ensure_exact_data()
             return _project_point_exact_fast(data[0], float(point.x), float(point.y))
+        if is_fast_enabled():
+            cpp, cap = self._ensure_algo_cpp_cap()
+            if cap is not None:
+                return float(cpp.algo_polyline_index_project_c(cap, float(point.x), float(point.y)))
         if _SHAPELY_LINE_LOCATE_SCALAR is not None and _SHAPELY_POINTS is not None and is_fast_enabled():
             buf = getattr(_PT_BUF_TLS, "buf", None)
             if buf is None:
@@ -393,6 +424,16 @@ class NuPlanPolylineMapObject(PolylineMapObject):
                 vx_h, _ = _dd_sub(p1x[0], p1x[1], p2x[0], p2x[1])
                 vy_h, _ = _dd_sub(p1y[0], p1y[1], p2y[0], p2y[1])
             return StateSE2(gx1, gy1, math.atan2(vy_h, vx_h))
+
+        if is_fast_enabled():
+            cpp, cap = self._ensure_algo_cpp_cap()
+            if cap is not None:
+                nearest_fn = getattr(cpp, "algo_polyline_index_nearest_pose_c", None)
+                if nearest_fn is not None:
+                    gx, gy, hdg = nearest_fn(
+                        cap, float(point.x), float(point.y), float(self._distance_for_heading_estimation)
+                    )
+                    return StateSE2(gx, gy, hdg)
 
         arc_length = self.get_nearest_arc_length_from_position(point)
         state1 = self._polyline.interpolate(arc_length)

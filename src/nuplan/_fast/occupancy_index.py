@@ -1445,6 +1445,13 @@ class FastOccupancyIndex:
             bp = lo if not (p > lo) else (hi if p > hi else p)
             cqn_exact = getattr(cpp_mod, "corridor_query_nearest_path_exact_c", None) if cpp_mod is not None else None
             if cqn_exact is not None:
+                pre_cap = getattr(path, "_fast_pre_segs_cap", None)
+                if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_half_w:
+                    build_pre = getattr(cpp_mod, "build_precomputed_path_segments_c", None)
+                    if build_pre is not None:
+                        pre_cap = build_pre(path._xy_arr, q_half_w)
+                        path._fast_pre_segs_cap = pre_cap
+                        path._fast_pre_segs_hw = q_half_w
                 return cqn_exact(
                     path._progress_arr,
                     path._xy_arr,
@@ -1454,6 +1461,7 @@ class FastOccupancyIndex:
                     self_slot,
                     self._cpp_state,
                     self.get_exact_cache_cap(cpp_mod),
+                    pre_cap,
                 )
             q_corr = build_corridor_from_path_tail_py(path._progress_list, path._xy_arr, bp, q_half_w)
             return corridor_query_nearest_exact_py(self, self_slot, q_corr)

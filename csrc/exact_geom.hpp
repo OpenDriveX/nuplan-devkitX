@@ -39,6 +39,11 @@ AlgoPolylineIndex* build_algo_polyline_index_raw(
     const double* pts, Py_ssize_t k, Py_ssize_t stride);
 void destroy_algo_polyline_index_raw(AlgoPolylineIndex* idx) noexcept;
 double algo_polyline_index_project_raw(AlgoPolylineIndex* idx, double px, double py) noexcept;
+void algo_polyline_index_interpolate_xy_raw(
+    const AlgoPolylineIndex* idx, double arc_length, double& out_x, double& out_y) noexcept;
+void algo_polyline_index_nearest_pose_raw(
+    AlgoPolylineIndex* idx, double px, double py, double dh,
+    double& out_x, double& out_y, double& out_heading) noexcept;
 
 // Continuous-time exact swept-OBB SAT TTC on [0, time_horizon].
 // Returns exact t_enter in [0, time_horizon], or -1.0 if no collision occurs.
@@ -59,6 +64,7 @@ PyObject* py_idm_planner_rollout_exact_c(PyObject* self, PyObject* args);
 PyObject* py_idm_planner_plan_exact_c(PyObject* self, PyObject* args);
 PyObject* py_idm_planner_plan_algo_c(PyObject* self, PyObject* args);
 PyObject* py_build_precomputed_path_segments_c(PyObject* self, PyObject* args);
+PyObject* py_build_red_light_path_hits_c(PyObject* self, PyObject* args);
 PyObject* py_exact_corridor_cache_create_c(PyObject* self, PyObject* args);
 PyObject* py_idm_propagate_agents_batch_exact_c(PyObject* self, PyObject* args);
 PyObject* py_idm_propagate_agents_batch_algo_c(PyObject* self, PyObject* args);

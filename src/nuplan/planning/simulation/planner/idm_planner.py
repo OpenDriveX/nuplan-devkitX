@@ -69,6 +69,13 @@ class IDMPlanner(AbstractIDMPlanner):
 
         self._initialized = False
         self._fast_lc_poly_cache: Dict[str, Any] = {}
+        self._fast_lc_hits_cache: Dict[str, Tuple[Any, Any]] = {}
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Exclude transient C++ PyCapsule caches when pickling."""
+        state = super().__getstate__()
+        state["_fast_lc_hits_cache"] = {}
+        return state
 
     def initialize(self, initialization: PlannerInitialization) -> None:
         """Inherited, see superclass."""
@@ -76,6 +83,7 @@ class IDMPlanner(AbstractIDMPlanner):
         self._initialize_route_plan(initialization.route_roadblock_ids)
         self._initialized = False
         self._fast_lc_poly_cache.clear()
+        self._fast_lc_hits_cache.clear()
 
     def compute_planner_trajectory(self, current_input: PlannerInput) -> AbstractTrajectory:
         """Inherited, see superclass."""
@@ -138,6 +146,10 @@ class IDMPlanner(AbstractIDMPlanner):
                     cand_lookup = set(self._candidate_lane_edge_ids)
                 if cand_lookup and current_input.traffic_light_data:
                     lc_cache = self._fast_lc_poly_cache
+                    hits_cache = self._fast_lc_hits_cache
+                    build_red_hits = (
+                        getattr(cpp_mod, "build_red_light_path_hits_c", None) if pre_cap is not None else None
+                    )
                     seen_red: set[str] = set()
                     for data in current_input.traffic_light_data:
                         if data.status == TrafficLightStatusType.RED:
@@ -149,7 +161,17 @@ class IDMPlanner(AbstractIDMPlanner):
                                     lane_conn = self._map_api.get_map_object(id_, SemanticMapLayer.LANE_CONNECTOR)
                                     poly = lane_conn.polygon
                                     lc_cache[id_] = poly
-                                red_entries.append((f"{self._red_light_token}_{id_}", poly))
+                                red_obj: Any = poly
+                                if build_red_hits is not None:
+                                    cached_hits = hits_cache.get(id_)
+                                    if cached_hits is None or cached_hits[0] is not pre_cap:
+                                        hcap = build_red_hits(poly, pre_cap)
+                                        hits_cache[id_] = (pre_cap, hcap)
+                                    else:
+                                        hcap = cached_hits[1]
+                                    if hcap is not None:
+                                        red_obj = hcap
+                                red_entries.append((f"{self._red_light_token}_{id_}", red_obj))
 
                 n_samples = self._planned_trajectory_samples
                 n_tot = n_samples + 1

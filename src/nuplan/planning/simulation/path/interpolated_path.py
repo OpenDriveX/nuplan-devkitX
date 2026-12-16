@@ -1,4 +1,4 @@
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -28,7 +28,7 @@ class InterpolatedPath(AbstractPath):
             The path has to have at least 2 elements, otherwise it is considered invalid and the class will raise.
         """
         assert len(path) > 1, "Path has to has more than 1 element!"
-        self._path = path
+        self._path_cache: Optional[List[ProgressStateSE2]] = path
         self._fast_enabled = is_fast_enabled()
 
         if self._fast_enabled:
@@ -62,6 +62,25 @@ class InterpolatedPath(AbstractPath):
         angular_states = np.array(angular_states, dtype='float64')  # type: ignore
         self._function_interp_linear = sp_interp.interp1d(progress, linear_states, axis=0)
         self._angular_interpolator = AngularInterpolator(progress, angular_states)
+
+    @property
+    def _path(self) -> List[ProgressStateSE2]:
+        cache = self.__dict__.get("_path_cache")
+        if cache is None:
+            legacy = self.__dict__.get("_path")
+            if legacy is not None:
+                self._path_cache = legacy
+                return legacy  # type: ignore[no-any-return]
+            cache = [
+                ProgressStateSE2(progress=p, x=x, y=y, heading=h)
+                for p, x, y, h in zip(self._progress_list, self._x_list, self._y_list, self._h_raw_list)
+            ]
+            self._path_cache = cache
+        return cache  # type: ignore[no-any-return]
+
+    @_path.setter
+    def _path(self, value: Optional[List[ProgressStateSE2]]) -> None:
+        self._path_cache = value
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
@@ -124,10 +143,14 @@ class InterpolatedPath(AbstractPath):
 
     def get_start_progress(self) -> float:
         """Inherited, see superclass."""
+        if self._fast_enabled:
+            return float(self._start_progress)
         return self._path[0].progress  # type: ignore
 
     def get_end_progress(self) -> float:
         """Inherited, see superclass."""
+        if self._fast_enabled:
+            return float(self._end_progress)
         return self._path[-1].progress  # type: ignore
 
     def _ensure_slow_interpolators(self) -> None:

@@ -250,18 +250,22 @@ def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
             except sqlite3.Error:
                 pass
         has_sidecar = ident[5] is not None or ident[6] is not None
-        uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
         # Each connection is strictly owned by a single thread's pool; check_same_thread=False
         # only allows cross-thread teardown in clear_ro_connection_caches() / GC without error.
-        try:
+        # Use immutable=1 when no -wal/-journal sidecar exists (validated on every call via _file_identity)
+        # to eliminate POSIX fcntl kernel lock contention across many concurrent read-only workers.
+        if not has_sidecar:
+            uri = f"file:{quote(abs_path, safe='/')}?mode=ro&immutable=1"
+            try:
+                conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            except sqlite3.OperationalError:
+                uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+                conn.execute("PRAGMA query_only=ON;")
+        else:
+            uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             conn.execute("PRAGMA query_only=ON;")
-        except sqlite3.OperationalError:
-            if has_sidecar:
-                raise
-            # Fallback for strictly read-only filesystems where SQLite cannot create -shm for a WAL DB.
-            uri = f"file:{quote(abs_path, safe='/')}?mode=ro&immutable=1"
-            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         conn.execute("PRAGMA cache_size=-8192;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         if not has_sidecar:

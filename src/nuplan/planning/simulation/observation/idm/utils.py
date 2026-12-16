@@ -134,7 +134,7 @@ def create_path_from_se2(states: List[StateSE2]) -> InterpolatedPath:
             cpp = get_fast_sim_cpp()
             create_c = getattr(cpp, "create_path_from_se2_c", None) if cpp is not None else None
             if create_c is not None:
-                res = create_c(states, ProgressStateSE2, _alloc_1d_f64, _alloc_k2_f64, exact_mode)
+                res = create_c(states, ProgressStateSE2, _alloc_1d_f64, _alloc_k2_f64, exact_mode, True)
                 if res is not None:
                     states_list, prog_list, x_list, y_list, h_list, prog_arr, xy_arr, h_arr, needs_unwrap = res
                     if needs_unwrap:
@@ -144,7 +144,7 @@ def create_path_from_se2(states: List[StateSE2]) -> InterpolatedPath:
                         h_unwrapped_arr = h_arr
                         h_unwrapped_list = h_list
                     path_obj = InterpolatedPath.__new__(InterpolatedPath)
-                    path_obj._path = states_list
+                    path_obj._path_cache = states_list
                     path_obj._fast_enabled = True
                     path_obj._progress_list = prog_list
                     path_obj._x_list = x_list

@@ -293,6 +293,12 @@ def get_distance_of_closest_baseline_point_to_its_start(base_line: PolylineMapOb
             except Exception:
                 pass
         return exact_polyline_project_point(xy, float(pose.x), float(pose.y))
+    if is_fast_enabled():
+        ensure_algo = getattr(base_line, "_ensure_algo_cpp_cap", None)
+        if ensure_algo is not None:
+            cpp, cap = ensure_algo()
+            if cap is not None:
+                return float(cpp.algo_polyline_index_project_c(cap, float(pose.x), float(pose.y)))
     if _SHAPELY_LINE_LOCATE_SCALAR is not None and _SHAPELY_POINTS is not None and is_fast_enabled():
         buf = getattr(_PT_BUF_TLS, "buf", None)
         if buf is None:
