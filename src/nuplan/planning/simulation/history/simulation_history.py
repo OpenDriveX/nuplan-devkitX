@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.state_representation import StateSE2
 from nuplan.common.maps.abstract_map import AbstractMap
@@ -43,6 +44,35 @@ class SimulationHistory:
         self.mission_goal = mission_goal
 
         self.data: List[SimulationHistorySample] = data if data is not None else list()
+        self._fast_cache_sig: Optional[Tuple[int, int, int]] = None
+        self._fast_ego_states_cache: Optional[List[EgoState]] = None
+        self._fast_derived_cache: Dict[Any, Any] = {}
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_fast_cache_sig", None)
+        state.pop("_fast_ego_states_cache", None)
+        state.pop("_fast_derived_cache", None)
+        return state
+
+    def _get_fast_cache(self) -> Dict[Any, Any]:
+        data = self.data
+        sig = (len(data), id(data[0]), id(data[-1])) if data else (0, 0, 0)
+        if getattr(self, "_fast_cache_sig", None) != sig:
+            self._fast_cache_sig = sig
+            self._fast_ego_states_cache = None
+            cache: Dict[Any, Any] = {}
+            self._fast_derived_cache = cache
+            return cache
+        return self._fast_derived_cache
+
+    def _get_fast_ego_states_ro(self) -> List[EgoState]:
+        self._get_fast_cache()
+        cached = self._fast_ego_states_cache
+        if cached is None:
+            cached = [sample.ego_state for sample in self.data]
+            self._fast_ego_states_cache = cached
+        return cached
 
     def add_sample(self, sample: SimulationHistorySample) -> None:
         """
@@ -50,6 +80,7 @@ class SimulationHistory:
         :param sample: one snapshot of a simulation
         """
         self.data.append(sample)
+        self._fast_cache_sig = None
 
     def last(self) -> SimulationHistorySample:
         """
@@ -64,6 +95,7 @@ class SimulationHistory:
         Clear the stored data
         """
         self.data.clear()
+        self._fast_cache_sig = None
 
     def __len__(self) -> int:
         """
@@ -77,6 +109,8 @@ class SimulationHistory:
         Extract ego states in simulation history.
         :return An List of ego_states.
         """
+        if is_fast_enabled():
+            return list(self._get_fast_ego_states_ro())
         return [sample.ego_state for sample in self.data]
 
     @property

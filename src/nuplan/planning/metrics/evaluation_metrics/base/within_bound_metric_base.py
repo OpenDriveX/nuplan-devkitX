@@ -3,9 +3,18 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import numpy.typing as npt
 
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan.planning.metrics.evaluation_metrics.base.metric_base import MetricBase
 from nuplan.planning.metrics.metric_result import MetricStatistics, MetricStatisticsType, Statistic, TimeSeries
-from nuplan.planning.metrics.utils.state_extractors import extract_ego_time_point
+from nuplan.planning.metrics.utils.state_extractors import (
+    approximate_derivatives,
+    extract_ego_acceleration,
+    extract_ego_heading,
+    extract_ego_jerk,
+    extract_ego_time_point,
+    extract_ego_yaw_rate,
+    phase_unwrap,
+)
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.history.simulation_history import SimulationHistory
 
@@ -91,18 +100,87 @@ class WithinBoundMetricBase(MetricBase):
         :param min_within_bound_threshold: Minimum threshold to check if value is within bound
         :param max_within_bound_threshold: Maximum threshold to check if value is within bound.
         """
-        ego_pose_states = history.extract_ego_state
+        if is_fast_enabled():
+            cache = history._get_fast_cache()
+            ego_pose_states = history._get_fast_ego_states_ro()
+            ego_pose_timestamps = cache.get("ego_time_point")
+            if ego_pose_timestamps is None:
+                ego_pose_timestamps = extract_ego_time_point(ego_pose_states)
+                cache["ego_time_point"] = ego_pose_timestamps
+            exact_mode = is_exact_math_mode()
+            if extract_function is extract_ego_acceleration:
+                coord = extract_function_params["acceleration_coordinate"]
+                decimals = extract_function_params.get("decimals", 8)
+                poly_order = extract_function_params.get("poly_order", 2)
+                window_length = extract_function_params.get("window_length", 8)
+                acc_key = ("accel", coord, decimals, poly_order, window_length, exact_mode)
+                ego_pose_values = cache.get(acc_key)
+                if ego_pose_values is None:
+                    ego_pose_values = extract_ego_acceleration(ego_pose_states, **extract_function_params)
+                    cache[acc_key] = ego_pose_values
+            elif extract_function is extract_ego_jerk:
+                coord = extract_function_params["acceleration_coordinate"]
+                decimals = extract_function_params.get("decimals", 8)
+                deriv_order = extract_function_params.get("deriv_order", 1)
+                poly_order = extract_function_params.get("poly_order", 2)
+                window_length = extract_function_params.get("window_length", 15)
+                acc_key = ("accel", coord, 8, 2, 8, exact_mode)
+                ego_acc = cache.get(acc_key)
+                if ego_acc is None:
+                    ego_acc = extract_ego_acceleration(ego_pose_states, acceleration_coordinate=coord)
+                    cache[acc_key] = ego_acc
+                time_s = cache.get("ego_time_s")
+                if time_s is None:
+                    time_s = ego_pose_timestamps / 1e6
+                    cache["ego_time_s"] = time_s
+                jerk = approximate_derivatives(
+                    ego_acc,
+                    time_s,
+                    deriv_order=deriv_order,
+                    poly_order=poly_order,
+                    window_length=min(window_length, len(ego_acc)),
+                )
+                ego_pose_values = np.round(jerk, decimals=decimals)
+            elif extract_function is extract_ego_yaw_rate:
+                deriv_order = extract_function_params.get("deriv_order", 1)
+                poly_order = extract_function_params.get("poly_order", 2)
+                decimals = extract_function_params.get("decimals", 8)
+                unwrapped = cache.get("ego_heading_unwrapped")
+                if unwrapped is None:
+                    unwrapped = phase_unwrap(extract_ego_heading(ego_pose_states))
+                    cache["ego_heading_unwrapped"] = unwrapped
+                time_s = cache.get("ego_time_s")
+                if time_s is None:
+                    time_s = ego_pose_timestamps / 1e6
+                    cache["ego_time_s"] = time_s
+                yaw_rate = approximate_derivatives(
+                    unwrapped, time_s, deriv_order=deriv_order, poly_order=poly_order
+                )
+                ego_pose_values = np.round(yaw_rate, decimals=decimals)
+            else:
+                ego_pose_values = extract_function(ego_pose_states, **extract_function_params)
+            ts_list = cache.get("ego_time_point_list")
+            if ts_list is None:
+                ts_list = ego_pose_timestamps.tolist()
+                cache["ego_time_point_list"] = ts_list
+            time_series = TimeSeries(
+                unit=statistic_unit_name,
+                time_stamps=list(ts_list),
+                values=ego_pose_values.tolist() if isinstance(ego_pose_values, np.ndarray) else list(ego_pose_values),
+            )
+        else:
+            ego_pose_states = history.extract_ego_state
 
-        # Extract attribute
-        ego_pose_values = extract_function(ego_pose_states, **extract_function_params)
+            # Extract attribute
+            ego_pose_values = extract_function(ego_pose_states, **extract_function_params)
 
-        # Extract timestamps
-        ego_pose_timestamps = extract_ego_time_point(ego_pose_states)
+            # Extract timestamps
+            ego_pose_timestamps = extract_ego_time_point(ego_pose_states)
 
-        # Timestamps
-        time_series = TimeSeries(
-            unit=statistic_unit_name, time_stamps=list(ego_pose_timestamps), values=list(ego_pose_values)
-        )
+            # Timestamps
+            time_series = TimeSeries(
+                unit=statistic_unit_name, time_stamps=list(ego_pose_timestamps), values=list(ego_pose_values)
+            )
 
         # Compute statistics
         statistics_type_list = [

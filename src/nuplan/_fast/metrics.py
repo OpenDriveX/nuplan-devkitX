@@ -11,9 +11,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from scipy.ndimage import convolve1d
-from scipy.signal import savgol_coeffs, savgol_filter
-from scipy.signal._savitzky_golay import _fit_edges_polyfit
 
 from nuplan._fast.config import is_exact_math_mode
 from nuplan._fast.exact_math import exact_agent_relative_angle, exact_swept_obb_ttc_polar
@@ -260,16 +257,22 @@ def fast_savgol_filter(
         or isinstance(axis, bool)
         or not isinstance(axis, (int, np.integer))
     ):
+        from scipy.signal import savgol_filter
+
         return savgol_filter(arr, window_length=window_length, polyorder=polyorder, deriv=deriv, delta=delta, axis=axis)
     w = int(window_length)
     p = int(polyorder)
     d = int(deriv)
     dt = float(delta)
     if w > arr.shape[axis] or p >= w or w < 1 or d < 0:
+        from scipy.signal import savgol_filter
+
         return savgol_filter(arr, window_length=w, polyorder=p, deriv=d, delta=delta, axis=axis)
 
     if exact or (arr.dtype == np.float64 and math.isfinite(dt) and dt > 0.0 and w >= 2 and get_fast_sim_cpp() is not None):
         if not math.isfinite(dt) or dt <= 0.0:
+            from scipy.signal import savgol_filter
+
             return savgol_filter(arr, window_length=w, polyorder=p, deriv=d, delta=delta, axis=axis)
         if d > p:
             return np.zeros(arr.shape, dtype=np.float64)
@@ -298,7 +301,13 @@ def fast_savgol_filter(
         return np.moveaxis(out, -1, norm_axis)
 
     if w % 2 == 0:
+        from scipy.signal import savgol_filter
+
         return savgol_filter(arr, window_length=w, polyorder=p, deriv=d, delta=delta, axis=axis)
+
+    from scipy.ndimage import convolve1d
+    from scipy.signal import savgol_coeffs
+    from scipy.signal._savitzky_golay import _fit_edges_polyfit
 
     coeff_key = (w, p, d, dt, type(delta))
     coeffs = _SAVGOL_COEFFS_CACHE.get(coeff_key)
@@ -821,75 +830,191 @@ def fast_compute_ttc_algo(
     return out
 
 
-class MetricFileFastAggregator:
-    """Batch-collect 1-row metric dicts to construct a single DataFrame per metric."""
+_CONCAT_DTYPE_CACHE: Dict[Tuple[Tuple[type, ...], bool], Any] = {}
+_METRIC_SCALAR_TYPES = (int, float, str, bool, np.generic, type(None))
+_SIMPLE_FLOAT_TYPES = (float, np.float64)
+_SIMPLE_BOOL_TYPES = (bool, np.bool_)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
-    __slots__ = ("metrics", "_fast_rows", "_col_types")
+
+def _resolve_concat_column_dtype(type_samples: Dict[type, Any], has_missing: bool) -> Any:
+    """Resolve the exact pandas dtype produced by ``pd.concat`` of 1-row DataFrames for these value types."""
+    key_types = tuple(sorted(type_samples.keys(), key=lambda t: (t.__module__, t.__qualname__)))
+    cache_key = (key_types, has_missing)
+    cached = _CONCAT_DTYPE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    probe_dfs: List[pd.DataFrame] = []
+    if has_missing:
+        probe_dfs.append(pd.DataFrame({"_k": [0]}))
+    for t in key_types:
+        probe_dfs.append(pd.DataFrame({"_k": [0], "_c": [type_samples[t]]}))
+    dtype = pd.concat(probe_dfs, ignore_index=True)["_c"].dtype
+    _CONCAT_DTYPE_CACHE[cache_key] = dtype
+    return dtype
+
+
+class _ColumnarMetricBuffer:
+    """Zero-flush columnar accumulator for 1-row metric records."""
+
+    __slots__ = ("n_rows", "cols", "type_samples", "has_missing")
+
+    def __init__(self) -> None:
+        self.n_rows: int = 0
+        self.cols: Dict[str, List[Any]] = {}
+        self.type_samples: Dict[str, Dict[type, Any]] = {}
+        self.has_missing: Set[str] = set()
+
+    def append_row(self, dataframe: Dict[str, Any]) -> None:
+        n = self.n_rows
+        cols = self.cols
+        type_samples = self.type_samples
+        has_missing = self.has_missing
+        if n == 0:
+            for k, v in dataframe.items():
+                val = v[0] if type(v) is list else v
+                cols[k] = [val]
+                type_samples[k] = {type(val): val}
+            self.n_rows = 1
+            return
+
+        if len(dataframe) == len(cols):
+            all_known = True
+            for k in dataframe:
+                if k not in cols:
+                    all_known = False
+                    break
+            if all_known:
+                for k, v in dataframe.items():
+                    val = v[0] if type(v) is list else v
+                    cols[k].append(val)
+                    tv = type(val)
+                    ts = type_samples[k]
+                    if tv not in ts:
+                        ts[tv] = val
+                self.n_rows = n + 1
+                return
+
+        # General path: schema evolution (missing or newly added columns)
+        seen_keys: Set[str] = set()
+        for k, v in dataframe.items():
+            seen_keys.add(k)
+            val = v[0] if type(v) is list else v
+            col_list = cols.get(k)
+            if col_list is None:
+                col_list = [math.nan] * n
+                col_list.append(val)
+                cols[k] = col_list
+                type_samples[k] = {type(val): val}
+                has_missing.add(k)
+            else:
+                col_list.append(val)
+                tv = type(val)
+                ts = type_samples[k]
+                if tv not in ts:
+                    ts[tv] = val
+        if len(seen_keys) < len(cols):
+            for k, col_list in cols.items():
+                if k not in seen_keys:
+                    col_list.append(math.nan)
+                    has_missing.add(k)
+        self.n_rows = n + 1
+
+    def to_dataframe(self) -> pd.DataFrame:
+        n = self.n_rows
+        series_map: Dict[str, Any] = {}
+        has_missing = self.has_missing
+        for k, vals in self.cols.items():
+            samples = self.type_samples[k]
+            missing = k in has_missing
+            if not missing and len(samples) == 1:
+                only_t = next(iter(samples.keys()))
+                if only_t in _SIMPLE_FLOAT_TYPES:
+                    series_map[k] = np.asarray(vals, dtype=np.float64)
+                elif only_t in _SIMPLE_BOOL_TYPES:
+                    series_map[k] = np.asarray(vals, dtype=bool)
+                elif only_t is type(None):
+                    arr = np.empty(n, dtype=object)
+                    arr[:] = vals
+                    series_map[k] = pd.Series(arr, dtype=object)
+                elif only_t is list:
+                    arr = np.empty(n, dtype=object)
+                    arr[:] = vals
+                    series_map[k] = pd.Series(arr, dtype=object)
+                else:
+                    series_map[k] = pd.Series(vals)
+                continue
+
+            # Mixed types or missing-column NaNs: match upstream pd.concat dtype exactly
+            if type(None) in samples or list in samples:
+                target_dtype = _resolve_concat_column_dtype(samples, missing)
+            else:
+                target_dtype = _resolve_concat_column_dtype(samples, missing)
+
+            if target_dtype == np.dtype(object):
+                arr = np.empty(n, dtype=object)
+                arr[:] = vals
+                series_map[k] = pd.Series(arr, dtype=object)
+            elif target_dtype == np.dtype("int64") and int in samples:
+                # Guard against arbitrary-precision Python ints overflowing int64
+                if all(isinstance(v, (bool, np.bool_, np.integer)) or (_INT64_MIN <= v <= _INT64_MAX) for v in vals):
+                    series_map[k] = np.asarray(vals, dtype=np.int64)
+                else:
+                    arr = np.empty(n, dtype=object)
+                    arr[:] = vals
+                    series_map[k] = pd.Series(arr, dtype=object)
+            elif target_dtype == np.dtype("float64"):
+                series_map[k] = np.asarray(vals, dtype=np.float64)
+            else:
+                series_map[k] = pd.Series(vals, dtype=target_dtype)
+
+        return pd.DataFrame(series_map)
+
+
+class MetricFileFastAggregator:
+    """Zero-flush columnar metric-file aggregator matching upstream ``pd.concat`` schemas & dtypes."""
+
+    __slots__ = ("metrics", "_buffers")
 
     def __init__(self) -> None:
         self.metrics: Dict[str, List[pd.DataFrame]] = defaultdict(list)
-        self._fast_rows: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-        self._col_types: Dict[str, Dict[str, Any]] = {}
+        self._buffers: Dict[str, _ColumnarMetricBuffer] = {}
 
-    def _flush_fast_rows(self, metric_name: str) -> None:
-        rows = self._fast_rows[metric_name]
-        if not rows:
-            return
-        self.metrics[metric_name].append(pd.DataFrame(rows))
-        rows.clear()
-        self._col_types.pop(metric_name, None)
+    def _flush_buffer(self, metric_name: str) -> None:
+        buf = self._buffers.pop(metric_name, None)
+        if buf is not None and buf.n_rows > 0:
+            self.metrics[metric_name].append(buf.to_dataframe())
 
     def add_records(self, records: List[Dict[str, Any]]) -> None:
-        _scalar_types = (int, float, str, bool, np.generic, type(None))
+        scalar_types = _METRIC_SCALAR_TYPES
+        buffers = self._buffers
         for dataframe in records:
             metric_name = dataframe["metric_statistics_name"]
             has_list = False
             can_fast = True
             for v in dataframe.values():
-                if isinstance(v, list):
+                if type(v) is list:
                     if len(v) != 1:
                         can_fast = False
                         break
                     has_list = True
-                elif not isinstance(v, _scalar_types):
+                elif not isinstance(v, scalar_types):
                     can_fast = False
                     break
             if can_fast and has_list:
-                row: Dict[str, Any] = {}
-                col_types = self._col_types.get(metric_name)
-                if col_types is None:
-                    new_types: Dict[str, Any] = {}
-                    for k, v in dataframe.items():
-                        val = v[0] if isinstance(v, list) else v
-                        row[k] = val
-                        new_types[k] = type(val)
-                    self._col_types[metric_name] = new_types
-                    self._fast_rows[metric_name].append(row)
-                else:
-                    schema_match = len(dataframe) == len(col_types)
-                    new_types = {}
-                    for k, v in dataframe.items():
-                        val = v[0] if isinstance(v, list) else v
-                        tval = type(val)
-                        row[k] = val
-                        new_types[k] = tval
-                        if schema_match and col_types.get(k) is not tval:
-                            schema_match = False
-                    if not schema_match:
-                        # Flush homogeneous batch so pd.concat handles mixed dtypes (e.g. int+bool, None+float)
-                        # identically to upstream per-record pd.DataFrame + pd.concat across Pandas 2 & 3.
-                        self._flush_fast_rows(metric_name)
-                        self._col_types[metric_name] = new_types
-                    self._fast_rows[metric_name].append(row)
+                buf = buffers.get(metric_name)
+                if buf is None:
+                    buf = _ColumnarMetricBuffer()
+                    buffers[metric_name] = buf
+                buf.append_row(dataframe)
             else:
-                self._flush_fast_rows(metric_name)
+                self._flush_buffer(metric_name)
                 self.metrics[metric_name].append(pd.DataFrame(dataframe))
 
     def finalize(self) -> Dict[str, pd.DataFrame]:
-        for metric_name in list(self._fast_rows.keys()):
-            self._flush_fast_rows(metric_name)
-        self._fast_rows.clear()
-        self._col_types.clear()
+        for metric_name in list(self._buffers.keys()):
+            self._flush_buffer(metric_name)
         return {
             name: (dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True))
             for name, dfs in self.metrics.items()

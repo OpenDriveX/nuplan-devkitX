@@ -1,8 +1,11 @@
+import concurrent.futures
 import logging
+import os
 import pathlib
+import pickle
 import time
 from collections import defaultdict
-from typing import List
+from typing import List, Tuple
 
 import pandas
 
@@ -55,34 +58,67 @@ class MetricFileCallback(AbstractMainCallback):
         fast_aggregator = MetricFileFastAggregator() if fast_mode else None
 
         # Stop if no metric path exists
+        exact_mode = is_exact_math_mode()
         for scenario_metric_path in self._scenario_metric_paths:
             # If it's an dir in S3, path_exists will be False but there may be files
-            if not is_s3_path(scenario_metric_path) and not path_exists(scenario_metric_path):
+            s3_dir = is_s3_path(scenario_metric_path)
+            if not s3_dir and not path_exists(scenario_metric_path):
                 continue
 
             metric_files = list_files_in_directory(scenario_metric_path)
-            if is_exact_math_mode():
+            if exact_mode:
                 metric_files = sorted(metric_files, key=lambda p: p.name)
-            for scenario_metric_file in metric_files:
-                if not scenario_metric_file.name.endswith(JSON_FILE_EXTENSION):
-                    continue
+            valid_files = [p for p in metric_files if p.name.endswith(JSON_FILE_EXTENSION)]
+            if not valid_files:
+                continue
 
-                json_dataframe = read_pickle(scenario_metric_file)
-                if fast_aggregator is not None:
-                    fast_aggregator.add_records(json_dataframe)
+            if fast_aggregator is not None and not s3_dir:
+                delete_files = self._delete_scenario_metric_files
+
+                def _read_local_bytes(path: pathlib.Path) -> bytes:
+                    data = path.read_bytes()
+                    if delete_files:
+                        os.unlink(path)
+                    return data
+
+                if len(valid_files) >= 16:
+                    n_io = min(8, os.cpu_count() or 4, len(valid_files))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=n_io) as io_pool:
+                        for raw in io_pool.map(_read_local_bytes, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))):
+                            fast_aggregator.add_records(pickle.loads(raw))
                 else:
-                    for dataframe in json_dataframe:
-                        pandas_dataframe = pandas.DataFrame(dataframe)
-                        metrics[dataframe['metric_statistics_name']].append(pandas_dataframe)
+                    for scenario_metric_file in valid_files:
+                        fast_aggregator.add_records(pickle.loads(_read_local_bytes(scenario_metric_file)))
+            else:
+                for scenario_metric_file in valid_files:
+                    json_dataframe = read_pickle(scenario_metric_file)
+                    if fast_aggregator is not None:
+                        fast_aggregator.add_records(json_dataframe)
+                    else:
+                        for dataframe in json_dataframe:
+                            pandas_dataframe = pandas.DataFrame(dataframe)
+                            metrics[dataframe['metric_statistics_name']].append(pandas_dataframe)
 
-                # Delete the temp file
-                if self._delete_scenario_metric_files:
-                    delete_file(scenario_metric_file)
+                    # Delete the temp file
+                    if self._delete_scenario_metric_files:
+                        delete_file(scenario_metric_file)
 
         if fast_aggregator is not None:
-            for metric_statistics_name, concat_pandas in fast_aggregator.finalize().items():
-                save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
-                concat_pandas.to_parquet(safe_path_to_string(save_path))
+            finalized = fast_aggregator.finalize()
+            out_s3 = is_s3_path(self._metric_file_output_path)
+            if not out_s3 and len(finalized) >= 2:
+                def _write_parquet(item: Tuple[str, pandas.DataFrame]) -> None:
+                    metric_name, df = item
+                    save_path = self._metric_file_output_path / (metric_name + '.parquet')
+                    df.to_parquet(safe_path_to_string(save_path))
+
+                n_wr = min(8, os.cpu_count() or 4, len(finalized))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
+                    list(wr_pool.map(_write_parquet, finalized.items()))
+            else:
+                for metric_statistics_name, concat_pandas in finalized.items():
+                    save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
+                    concat_pandas.to_parquet(safe_path_to_string(save_path))
         else:
             for metric_statistics_name, dataframe in metrics.items():
                 save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')

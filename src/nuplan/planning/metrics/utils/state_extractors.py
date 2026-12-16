@@ -2,7 +2,6 @@ from typing import Any, List
 
 import numpy as np
 import numpy.typing as npt
-from scipy.signal import savgol_filter
 from shapely.geometry import Polygon
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
@@ -116,6 +115,8 @@ def approximate_derivatives(
             y, polyorder=poly_order, window_length=window_length, deriv=deriv_order, delta=dx, axis=axis
         )
     else:
+        from scipy.signal import savgol_filter
+
         derivative = savgol_filter(
             y, polyorder=poly_order, window_length=window_length, deriv=deriv_order, delta=dx, axis=axis
         )
@@ -224,6 +225,8 @@ def extract_ego_acceleration(
             acceleration, polyorder=poly_order, window_length=min(window_length, len(acceleration))
         )
     else:
+        from scipy.signal import savgol_filter
+
         acceleration = savgol_filter(
             acceleration, polyorder=poly_order, window_length=min(window_length, len(acceleration))
         )

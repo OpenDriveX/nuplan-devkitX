@@ -5,7 +5,48 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
+import numpy as np
+
+from nuplan._fast.config import is_fast_enabled
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
+
+_NATIVE_FLOAT_TYPES = (np.float64,)
+_NATIVE_INT_TYPES = (np.int64,)
+_NATIVE_BOOL_TYPES = (np.bool_,)
+
+
+def _normalize_fast_scalar(val: Any) -> Any:
+    """Convert 64-bit NumPy scalars to native Python scalars for faster pickle & parquet I/O."""
+    t = type(val)
+    if t is float or t is int or t is bool or val is None or t is str:
+        return val
+    if t in _NATIVE_FLOAT_TYPES:
+        return float(val)
+    if t in _NATIVE_INT_TYPES:
+        return int(val)
+    if t in _NATIVE_BOOL_TYPES:
+        return bool(val)
+    return val
+
+
+def _normalize_fast_sequence(vals: Any) -> Any:
+    """Convert NumPy arrays or lists of NumPy scalars to native Python lists."""
+    if vals is None:
+        return None
+    if isinstance(vals, np.ndarray):
+        return vals.tolist()
+    if type(vals) is list:
+        if not vals:
+            return vals
+        t0 = type(vals[0])
+        if t0 is float or t0 is int or t0 is bool:
+            # Fast spot-check: only scan if a non-native element might exist; common homogeneous lists stay untouched
+            if len(vals) == 1 or type(vals[-1]) is t0:
+                if all(type(v) is t0 for v in vals):
+                    return vals
+        if isinstance(vals[0], np.generic):
+            return [v.item() if isinstance(v, np.generic) else v for v in vals]
+    return vals
 
 
 class MetricStatisticsType(Enum):
@@ -196,42 +237,56 @@ class MetricStatistics(MetricResult):
         Serialize a dictionary for dataframe
         :return a dictionary
         """
+        fast = is_fast_enabled()
         columns: Dict[str, Any] = {
-            'metric_score': self.metric_score,
+            'metric_score': _normalize_fast_scalar(self.metric_score) if fast else self.metric_score,
             'metric_score_unit': self.metric_score_unit,
             'metric_category': self.metric_category,
         }
-        for statistic in self.statistics:
-            statistic_columns = {
-                f'{statistic.name}_stat_type': statistic.type.serialize(),
-                f'{statistic.name}_stat_unit': [statistic.unit],
-                f'{statistic.name}_stat_value': [statistic.value],
-            }
-            columns.update(statistic_columns)
-
-        time_series_columns: Dict[str, List[Any]] = {}
-        if self.time_series is None:
-            time_series_columns.update(
-                {
-                    MetricStatisticsDataFrame.time_series_unit_column: [None],
-                    MetricStatisticsDataFrame.time_series_timestamp_column: [None],
-                    MetricStatisticsDataFrame.time_series_values_column: [None],
-                    MetricStatisticsDataFrame.time_series_selected_frames_column: [None],
-                }
-            )
+        if fast:
+            for statistic in self.statistics:
+                sname = statistic.name
+                columns[f'{sname}_stat_type'] = statistic.type.value
+                columns[f'{sname}_stat_unit'] = [statistic.unit]
+                columns[f'{sname}_stat_value'] = [_normalize_fast_scalar(statistic.value)]
         else:
-            time_series_columns.update(
-                {
-                    MetricStatisticsDataFrame.time_series_unit_column: [self.time_series.unit],
-                    MetricStatisticsDataFrame.time_series_timestamp_column: [
-                        [int(timestamp) for timestamp in self.time_series.time_stamps]
-                    ],
-                    MetricStatisticsDataFrame.time_series_values_column: [self.time_series.values],
-                    MetricStatisticsDataFrame.time_series_selected_frames_column: [self.time_series.selected_frames],
+            for statistic in self.statistics:
+                statistic_columns = {
+                    f'{statistic.name}_stat_type': statistic.type.serialize(),
+                    f'{statistic.name}_stat_unit': [statistic.unit],
+                    f'{statistic.name}_stat_value': [statistic.value],
                 }
-            )
+                columns.update(statistic_columns)
 
-        columns.update(time_series_columns)
+        if self.time_series is None:
+            columns[MetricStatisticsDataFrame.time_series_unit_column] = [None]
+            columns[MetricStatisticsDataFrame.time_series_timestamp_column] = [None]
+            columns[MetricStatisticsDataFrame.time_series_values_column] = [None]
+            columns[MetricStatisticsDataFrame.time_series_selected_frames_column] = [None]
+        elif fast:
+            ts = self.time_series.time_stamps
+            if isinstance(ts, np.ndarray) and np.issubdtype(ts.dtype, np.integer):
+                ts_list = ts.tolist()
+            elif type(ts) is list and (not ts or (type(ts[0]) is int and all(type(v) is int for v in ts))):
+                ts_list = ts
+            else:
+                ts_list = [int(timestamp) for timestamp in ts]
+            columns[MetricStatisticsDataFrame.time_series_unit_column] = [self.time_series.unit]
+            columns[MetricStatisticsDataFrame.time_series_timestamp_column] = [ts_list]
+            columns[MetricStatisticsDataFrame.time_series_values_column] = [
+                _normalize_fast_sequence(self.time_series.values)
+            ]
+            columns[MetricStatisticsDataFrame.time_series_selected_frames_column] = [
+                _normalize_fast_sequence(self.time_series.selected_frames)
+            ]
+        else:
+            columns[MetricStatisticsDataFrame.time_series_unit_column] = [self.time_series.unit]
+            columns[MetricStatisticsDataFrame.time_series_timestamp_column] = [
+                [int(timestamp) for timestamp in self.time_series.time_stamps]
+            ]
+            columns[MetricStatisticsDataFrame.time_series_values_column] = [self.time_series.values]
+            columns[MetricStatisticsDataFrame.time_series_selected_frames_column] = [self.time_series.selected_frames]
+
         return columns
 
 
