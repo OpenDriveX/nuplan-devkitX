@@ -9,7 +9,7 @@ import nuplan.common.maps.nuplan_map.lane as lane
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
     fast_get_col_list,
-    fast_get_geom_array,
+    fast_get_geom_at,
     fast_get_polyline_fid_geom,
     fast_get_row_pos,
 )
@@ -197,7 +197,7 @@ class NuPlanLaneConnector(LaneConnector):
         if is_fast_enabled():
             pos = fast_get_row_pos(self._lane_connector_polygon_df, "lane_connector_fid", self.id)
             if pos >= 0:
-                return fast_get_geom_array(self._lane_connector_polygon_df)[pos]  # type: ignore[no-any-return]
+                return fast_get_geom_at(self._lane_connector_polygon_df, pos)  # type: ignore[no-any-return]
         lane_connector_polygon_row = get_row_with_value(self._lane_connector_polygon_df, "lane_connector_fid", self.id)
         return lane_connector_polygon_row.geometry
 

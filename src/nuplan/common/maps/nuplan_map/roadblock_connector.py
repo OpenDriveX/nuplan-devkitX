@@ -10,7 +10,7 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
     fast_get_col_list,
     fast_get_col_values_for_key,
-    fast_get_geom_array,
+    fast_get_geom_at,
     fast_get_row_pos,
 )
 from nuplan.common.maps.abstract_map import AbstractMap
@@ -177,7 +177,7 @@ class NuPlanRoadBlockConnector(RoadBlockGraphEdgeMapObject):
         if is_fast_enabled():
             pos = self._fast_pos()
             if pos >= 0:
-                return fast_get_geom_array(self._roadblock_connectors_df)[pos]  # type: ignore[no-any-return]
+                return fast_get_geom_at(self._roadblock_connectors_df, pos)  # type: ignore[no-any-return]
         return self._roadblock_connector.geometry
 
     @cached_property
@@ -201,5 +201,10 @@ class NuPlanRoadBlockConnector(RoadBlockGraphEdgeMapObject):
     @property
     def intersection(self) -> Optional[Intersection]:
         """Inherited from superclass."""
+        if is_fast_enabled():
+            pos = self._fast_pos()
+            if pos >= 0:
+                intersection_id = str(fast_get_col_list(self._roadblock_connectors_df, "intersection_fid")[pos])
+                return intersection.NuPlanIntersection(intersection_id, self._intersections_df)
         intersection_id = str(self._roadblock_connector['intersection_fid'])
         return intersection.NuPlanIntersection(intersection_id, self._intersections_df)

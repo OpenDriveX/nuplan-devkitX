@@ -6,7 +6,7 @@ from shapely.geometry import Polygon
 
 import nuplan.common.maps.nuplan_map.roadblock_connector as roadblock_connector
 from nuplan._fast.config import is_fast_enabled
-from nuplan._fast.maps import fast_get_col_values_for_key, fast_get_geom_array, fast_get_row_pos
+from nuplan._fast.maps import fast_get_col_values_for_key, fast_get_geom_at, fast_get_row_pos
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.abstract_map_objects import LaneGraphEdgeMapObject, RoadBlockGraphEdgeMapObject, StopLine
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer, VectorLayer
@@ -155,7 +155,7 @@ class NuPlanRoadBlock(RoadBlockGraphEdgeMapObject):
         if is_fast_enabled():
             pos = fast_get_row_pos(self._roadblocks_df, "fid", self.id)
             if pos >= 0:
-                return fast_get_geom_array(self._roadblocks_df)[pos]  # type: ignore[no-any-return]
+                return fast_get_geom_at(self._roadblocks_df, pos)  # type: ignore[no-any-return]
         return self._get_roadblock().geometry
 
     @cached_property

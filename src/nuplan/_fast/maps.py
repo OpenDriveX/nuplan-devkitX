@@ -17,6 +17,14 @@ from shapely.strtree import STRtree
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp_geos
+from nuplan._fast.gpkg_lazy import (
+    _LazyDrivableAreaLayer,
+    _LazyGpkgLayer,
+    _LazyGpkgLayerBase,
+    _LazyGpkgMapBackend,
+    clear_lazy_gpkg_caches,
+    get_lazy_gpkg_backend,
+)
 from nuplan.common.actor_state.state_representation import Point2D
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer, StopLineType, VectorLayer
 
@@ -67,6 +75,28 @@ def clear_map_caches() -> None:
     _FAST_PROJECTION_CACHE.clear()
     _FAST_VECTOR_LAYER_CACHE.clear()
     _PYPROJ_TRANSFORMER_CACHE.clear()
+    clear_lazy_gpkg_caches()
+
+
+def get_lazy_backend_for_gpkg_db(maps_db: Any, location: str) -> Optional[_LazyGpkgMapBackend]:
+    """Return a validated lazy SQLite+R-tree GPKG backend for ``(maps_db, location)`` if available."""
+    loc = location.replace(".gpkg", "")
+    try:
+        rel_path = maps_db._get_gpkg_file_path(loc)
+        path_on_disk = os.path.join(maps_db._map_root, rel_path)
+        if not os.path.exists(path_on_disk):
+            layer_lock_file = f"{maps_db._map_lock_dir}/{loc}_lazy.lock"
+            maps_db._safe_save_layer(layer_lock_file, rel_path)
+        maps_db._wait_for_expected_filesize(path_on_disk, loc)
+    except Exception:
+        return None
+    return get_lazy_gpkg_backend(
+        path_on_disk=path_on_disk,
+        maps_db=maps_db,
+        location=loc,
+        file_identity_fn=_map_file_identity,
+        transformer_cache=_PYPROJ_TRANSFORMER_CACHE,
+    )
 
 
 def reconstruct_gpkg_maps_db(map_version: str, map_root: str) -> Any:
@@ -224,6 +254,10 @@ def get_layer_geos_index(vector_layer: VectorLayer) -> Tuple[Any, Any]:
 
 def get_int_column_index(elements: gpd.GeoDataFrame, column_label: str) -> Dict[int, npt.NDArray[np.intp]]:
     """Build or retrieve a cached O(1) int-value -> row-positions index for a GeoDataFrame column."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_int_column_index(column_label)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     cache = _get_fast_layer_cache(elements)
     col_indices: Dict[str, Dict[int, npt.NDArray[np.intp]]] = cache.setdefault("int_col_idx", {})
     idx_map = col_indices.get(column_label)
@@ -263,6 +297,10 @@ def get_fid_array(elements: gpd.GeoDataFrame) -> npt.NDArray[Any]:
 
 def get_col_str_array(elements: gpd.GeoDataFrame, column_label: str) -> List[str]:
     """Build or retrieve a cached list of stringified values for a GeoDataFrame column."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_col_str_list(column_label)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     cache = _get_fast_layer_cache(elements)
     col_strs: Dict[str, List[str]] = cache.setdefault("col_str_arr", {})
     arr = col_strs.get(column_label)
@@ -275,6 +313,10 @@ def get_col_str_array(elements: gpd.GeoDataFrame, column_label: str) -> List[str
 def get_col_membership_set(elements: gpd.GeoDataFrame, column_label: str, as_int: bool = False) -> Set[Any]:
     """Build or retrieve a cached O(1) membership set matching ``key in elements[column_label].tolist()``."""
     del as_int
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_col_membership_set(column_label)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     cache = _get_fast_layer_cache(elements)
     col_sets: Dict[str, Set[Any]] = cache.setdefault("col_sets", {})
     val_set = col_sets.get(column_label)
@@ -285,7 +327,12 @@ def get_col_membership_set(elements: gpd.GeoDataFrame, column_label: str, as_int
 
 
 def fast_is_in_type(x: float, y: float, vector_layer: VectorLayer) -> bool:
-    """Zero-Point-alloc C++20 ``GeosLayerIndex`` (or STRtree fallback) ``is_in_type`` check."""
+    """Zero-Point-alloc C++20 ``GeosLayerIndex`` (or lazy R-tree / STRtree fallback) ``is_in_type`` check."""
+    if isinstance(vector_layer, (_LazyGpkgLayer, _LazyDrivableAreaLayer)):
+        hit = vector_layer.is_in_xy(float(x), float(y))
+        if hit is not None:
+            return hit
+        vector_layer = vector_layer.to_gdf()
     cpp, cap = get_layer_geos_index(vector_layer)
     if cap is not None:
         return bool(cpp.geos_layer_contains_xy_c(cap, float(x), float(y)))
@@ -299,6 +346,8 @@ def fast_is_in_type(x: float, y: float, vector_layer: VectorLayer) -> bool:
 
 def fast_get_all_rows_with_value(elements: gpd.GeoDataFrame, column_label: str, desired_value: str) -> gpd.GeoDataFrame:
     """O(1) indexed equivalent of ``get_all_rows_with_value``."""
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     idx_map = get_int_column_index(elements, column_label)
     positions = idx_map.get(int(desired_value))
     if positions is None:
@@ -308,6 +357,8 @@ def fast_get_all_rows_with_value(elements: gpd.GeoDataFrame, column_label: str, 
 
 def fast_get_row_with_value(elements: gpd.GeoDataFrame, column_label: str, desired_value: str) -> pd.Series:
     """O(1) indexed equivalent of ``get_row_with_value``."""
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     if column_label == "fid":
         fid_map = get_fid_pos_index(elements)
         if fid_map is not None:
@@ -327,6 +378,10 @@ def fast_get_row_with_value(elements: gpd.GeoDataFrame, column_label: str, desir
 
 def fast_get_row_pos(elements: gpd.GeoDataFrame, column_label: str, desired_value: Any) -> int:
     """Return O(1) integer row position for a unique key, or ``-1`` to fall back to pandas lookup."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_row_pos(column_label, desired_value)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     if column_label == "fid":
         fid_map = get_fid_pos_index(elements)
         if fid_map is not None:
@@ -343,6 +398,10 @@ def fast_get_row_pos(elements: gpd.GeoDataFrame, column_label: str, desired_valu
 
 def fast_get_col_list(elements: gpd.GeoDataFrame, column_label: str) -> List[Any]:
     """Build or retrieve a cached Python list of column values (avoids pandas/Arrow Series slicing)."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_col_list(column_label)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     cache = _get_fast_layer_cache(elements)
     col_lists: Dict[str, List[Any]] = cache.setdefault("col_lists", {})
     vals = col_lists.get(column_label)
@@ -354,6 +413,8 @@ def fast_get_col_list(elements: gpd.GeoDataFrame, column_label: str) -> List[Any
 
 def fast_get_geom_array(elements: gpd.GeoDataFrame) -> npt.NDArray[Any]:
     """Build or retrieve a cached object array of Shapely geometries for O(1) positional access."""
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     cache = _get_fast_layer_cache(elements)
     arr = cache.get("geom_arr")
     if arr is None:
@@ -362,10 +423,21 @@ def fast_get_geom_array(elements: gpd.GeoDataFrame) -> npt.NDArray[Any]:
     return arr
 
 
+def fast_get_geom_at(elements: Any, pos: int) -> Any:
+    """Return a single Shapely geometry by integer row position (on-demand PK decode for lazy layers)."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_geom_by_pos(pos)
+    return fast_get_geom_array(elements)[pos]
+
+
 def fast_get_col_values_for_key(
     elements: gpd.GeoDataFrame, lookup_col: str, desired_value: Any, target_col: str
 ) -> List[Any]:
     """Return ``get_all_rows_with_value(elements, lookup_col, desired_value)[target_col].tolist()`` without slicing."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_col_values_for_key(lookup_col, desired_value, target_col)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     idx_map = get_int_column_index(elements, lookup_col)
     positions = idx_map.get(int(desired_value))
     if positions is None or len(positions) == 0:
@@ -378,6 +450,10 @@ def fast_get_polyline_fid_geom(
     elements: gpd.GeoDataFrame, column_label: str, desired_value: Any
 ) -> Optional[Tuple[Any, Any, bool]]:
     """Return ``(fid, linestring, length_verified)`` for a unique polyline row without building a ``pd.Series``."""
+    if isinstance(elements, _LazyGpkgLayer):
+        return elements.get_polyline_fid_geom(column_label, desired_value)
+    if isinstance(elements, _LazyGpkgLayerBase):
+        elements = elements.to_gdf()
     pos = fast_get_row_pos(elements, column_label, desired_value)
     if pos < 0:
         return None
@@ -395,13 +471,18 @@ def fast_get_polyline_fid_geom(
 
 
 def fast_is_in_turn_stop(point: Point2D, stop_lines: VectorLayer) -> bool:
-    """Zero-Point-alloc C++20 ``TURN_STOP`` membership query for ``NuPlanMap.is_in_layer``."""
+    """Zero-Point-alloc C++20 / lazy R-tree ``TURN_STOP`` membership query for ``NuPlanMap.is_in_layer``."""
+    target_val = StopLineType.TURN_STOP.value
+    if isinstance(stop_lines, _LazyGpkgLayer):
+        hit = stop_lines.is_in_turn_stop_xy(float(point.x), float(point.y), target_val)
+        if hit is not None:
+            return hit
+        stop_lines = stop_lines.to_gdf()
     cache = _get_fast_layer_cache(stop_lines)
     stop_types = cache.get("stop_types")
     if stop_types is None:
         stop_types = stop_lines["stop_polygon_type_fid"].to_numpy()
         cache["stop_types"] = stop_types
-    target_val = StopLineType.TURN_STOP.value
     cpp, cap = get_layer_geos_index(stop_lines)
     if cap is not None:
         hits = cpp.geos_layer_containing_indices_xy_c(cap, float(point.x), float(point.y))
@@ -421,10 +502,15 @@ def fast_is_in_turn_stop(point: Point2D, stop_lines: VectorLayer) -> bool:
 
 
 def fast_distance_to_nearest_map_object(point: Point2D, surfaces: VectorLayer) -> Tuple[Any, float]:
-    """Fast C++20 ``GeosLayerIndex`` nearest-surface lookup (with NaN/empty-layer fallback)."""
-    fids = get_fid_array(surfaces)
+    """Fast lazy R-tree / C++20 ``GeosLayerIndex`` nearest-surface lookup (with NaN/empty-layer fallback)."""
     px = float(point.x)
     py = float(point.y)
+    if isinstance(surfaces, (_LazyGpkgLayer, _LazyDrivableAreaLayer)):
+        res = surfaces.nearest_fid_dist_xy(px, py)
+        if res is not None:
+            return res
+        surfaces = surfaces.to_gdf()
+    fids = get_fid_array(surfaces)
     if math.isfinite(px) and math.isfinite(py):
         cpp, cap = get_layer_geos_index(surfaces)
         if cap is not None:
@@ -448,10 +534,15 @@ def fast_distance_to_nearest_map_object(point: Point2D, surfaces: VectorLayer) -
 
 
 def fast_distances_to_nearest_map_object(points: List[Point2D], surfaces: VectorLayer) -> npt.NDArray[np.float64]:
-    """Batch C++20 ``GeosLayerIndex`` nearest-surface distances for ``NuPlanMap.get_distance_to_nearest_map_object_points``."""
+    """Batch lazy R-tree / C++20 ``GeosLayerIndex`` nearest-surface distances."""
     n_pts = len(points)
     if n_pts == 0:
         return cast(npt.NDArray[np.float64], np.asarray([], dtype=np.float64))
+    if isinstance(surfaces, (_LazyGpkgLayer, _LazyDrivableAreaLayer)):
+        res = surfaces.distances_batch_xy(points)
+        if res is not None:
+            return res
+        surfaces = surfaces.to_gdf()
     cpp, cap = get_layer_geos_index(surfaces)
     if cap is not None:
         xs = np.fromiter((float(p.x) for p in points), dtype=np.float64, count=n_pts)
@@ -480,7 +571,12 @@ def fast_get_all_map_objects(
     layer_df: VectorLayer,
     get_map_object: Callable[[str, SemanticMapLayer], Any],
 ) -> List[Any]:
-    """Zero-Point-alloc C++20 containment query preserving pandas row scan order."""
+    """Zero-Point-alloc lazy R-tree / C++20 containment query preserving pandas row scan order."""
+    if isinstance(layer_df, (_LazyGpkgLayer, _LazyDrivableAreaLayer)):
+        fids_hit = layer_df.containing_fids_xy(float(point.x), float(point.y))
+        if fids_hit is not None:
+            return [get_map_object(fid, layer) for fid in fids_hit]
+        layer_df = layer_df.to_gdf()
     cpp, cap = get_layer_geos_index(layer_df)
     if cap is not None:
         hits = cpp.geos_layer_containing_indices_xy_c(cap, float(point.x), float(point.y))
@@ -504,7 +600,12 @@ def fast_get_all_lane_connectors(
     lane_connectors_df: VectorLayer,
     get_lane_connector: Callable[[str], Any],
 ) -> List[Any]:
-    """Zero-Point-alloc C++20 lane-connector containment query preserving pandas scan order and fresh-instance identity."""
+    """Zero-Point-alloc lazy R-tree / C++20 lane-connector containment query preserving pandas scan order."""
+    if isinstance(lane_connectors_df, _LazyGpkgLayer):
+        lc_ids = lane_connectors_df.containing_col_strs_xy(float(point.x), float(point.y), "lane_connector_fid")
+        if lc_ids is not None:
+            return [get_lane_connector(lc_id) for lc_id in lc_ids]
+        lane_connectors_df = lane_connectors_df.to_gdf()
     cpp, cap = get_layer_geos_index(lane_connectors_df)
     if cap is not None:
         hits = cpp.geos_layer_containing_indices_xy_c(cap, float(point.x), float(point.y))
@@ -529,7 +630,12 @@ def fast_get_proximal_map_objects(
     layer_df: VectorLayer,
     get_map_object: Callable[[str, SemanticMapLayer], Any],
 ) -> List[Any]:
-    """STRtree-indexed intersection query preserving pandas row scan order."""
+    """Lazy R-tree / STRtree-indexed intersection query preserving pandas row scan order."""
+    if isinstance(layer_df, (_LazyGpkgLayer, _LazyDrivableAreaLayer)):
+        fids_hit = layer_df.intersecting_fids_patch(patch)
+        if fids_hit is not None:
+            return [get_map_object(fid, layer) for fid in fids_hit]
+        layer_df = layer_df.to_gdf()
     tree, _ = get_layer_strtree(layer_df)
     candidates = tree.query(patch, predicate="intersects")
     if len(candidates) == 0:

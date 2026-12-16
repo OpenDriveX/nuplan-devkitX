@@ -9,7 +9,7 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
     fast_get_col_list,
     fast_get_col_values_for_key,
-    fast_get_geom_array,
+    fast_get_geom_at,
     fast_get_polyline_fid_geom,
     fast_get_row_pos,
 )
@@ -200,7 +200,7 @@ class NuPlanLane(Lane):
         if is_fast_enabled():
             pos = self._fast_pos()
             if pos >= 0:
-                return fast_get_geom_array(self._lanes_df)[pos]  # type: ignore[no-any-return]
+                return fast_get_geom_at(self._lanes_df, pos)  # type: ignore[no-any-return]
         return self._get_lane().geometry
 
     def is_left_of(self, other: Lane) -> bool:

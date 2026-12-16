@@ -8,6 +8,7 @@ import pandas as pd
 import shapely.geometry as geom
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.gpkg_lazy import _LazyGpkgLayerBase
 from nuplan._fast.maps import (
     fast_distance_to_nearest_map_object,
     fast_distances_to_nearest_map_object,
@@ -16,6 +17,7 @@ from nuplan._fast.maps import (
     fast_get_proximal_map_objects,
     fast_is_in_turn_stop,
     get_col_membership_set,
+    get_lazy_backend_for_gpkg_db,
     reconstruct_nuplan_map,
 )
 from nuplan.common.actor_state.state_representation import Point2D
@@ -90,6 +92,8 @@ class NuPlanMap(AbstractMap):
 
         # Special vector layer mapping for lane connector polygons.
         self._LANE_CONNECTOR_POLYGON_LAYER = 'gen_lane_connectors_scaled_width_polygons'
+        self._lazy_backend: Any = None
+        self._lazy_backend_checked: bool = False
 
     def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
         """
@@ -132,16 +136,17 @@ class NuPlanMap(AbstractMap):
     def is_in_layer(self, point: Point2D, layer: SemanticMapLayer) -> bool:
         """Inherited, see superclass."""
         if layer == SemanticMapLayer.TURN_STOP:
-            stop_lines = self._get_vector_map_layer(SemanticMapLayer.STOP_LINE)
             if is_fast_enabled():
-                hit = fast_is_in_turn_stop(point, stop_lines)
+                stop_lines_fast = self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE)
+                hit = fast_is_in_turn_stop(point, stop_lines_fast)
                 if not hit or is_exact_math_mode():
                     return hit
+            stop_lines = self._get_vector_map_layer(SemanticMapLayer.STOP_LINE)
             in_stop_line = stop_lines.loc[stop_lines.contains(geom.Point(point.x, point.y))]
 
             return any(in_stop_line.loc[in_stop_line["stop_polygon_type_fid"] == StopLineType.TURN_STOP.value].values)
 
-        return bool(is_in_type(point.x, point.y, self._get_vector_map_layer(layer)))
+        return bool(is_in_type(point.x, point.y, self._get_fast_vector_map_layer(layer)))
 
     def get_all_map_objects(self, point: Point2D, layer: SemanticMapLayer) -> List[MapObject]:
         """Inherited, see superclass."""
@@ -199,12 +204,14 @@ class NuPlanMap(AbstractMap):
         self, point: Point2D, layer: SemanticMapLayer
     ) -> Tuple[Optional[str], Optional[float]]:
         """Inherited from superclass."""
+        if is_fast_enabled():
+            surfaces = self._get_fast_vector_map_layer(layer)
+            if surfaces is not None and (isinstance(surfaces, _LazyGpkgLayerBase) or len(surfaces) > 0):
+                return fast_distance_to_nearest_map_object(point, surfaces)
+
         surfaces = self._get_vector_map_layer(layer)
 
         if surfaces is not None:
-            if is_fast_enabled() and len(surfaces) > 0:
-                return fast_distance_to_nearest_map_object(point, surfaces)
-
             surfaces['distance_to_point'] = surfaces.apply(
                 lambda row: geom.Point(point.x, point.y).distance(row.geometry), axis=1
             )
@@ -237,12 +244,14 @@ class NuPlanMap(AbstractMap):
         :param layer: A semantic layer to query.
         :return: An array of shortest distance from each point to the nearest desired surface.
         """
+        if is_fast_enabled():
+            surfaces = self._get_fast_vector_map_layer(layer)
+            if surfaces is not None and (isinstance(surfaces, _LazyGpkgLayerBase) or len(surfaces) > 0):
+                return fast_distances_to_nearest_map_object(points, surfaces)
+
         surfaces = self._get_vector_map_layer(layer)
 
         if surfaces is not None:
-            if is_fast_enabled() and len(surfaces) > 0:
-                return fast_distances_to_nearest_map_object(points, surfaces)
-
             # Construct geo series
             corner_points = geopandas.GeoSeries([geom.Point(point.x, point.y) for point in points])
 
@@ -291,6 +300,41 @@ class NuPlanMap(AbstractMap):
         except KeyError:
             raise ValueError("Unknown layer: {}".format(layer.name))
 
+    def _get_lazy_backend(self) -> Any:
+        if not is_fast_enabled():
+            return None
+        if not self._lazy_backend_checked:
+            self._lazy_backend_checked = True
+            if isinstance(self._maps_db, GPKGMapsDB):
+                self._lazy_backend = get_lazy_backend_for_gpkg_db(self._maps_db, self._map_name)
+        return self._lazy_backend
+
+    def _get_fast_layer(self, layer_name: str) -> Any:
+        if layer_name in self._vector_map or not is_fast_enabled():
+            return self._load_vector_map_layer(layer_name)
+        backend = self._get_lazy_backend()
+        if backend is not None:
+            lazy_layer = backend.get_layer(layer_name)
+            if lazy_layer is not None:
+                return lazy_layer
+        return self._load_vector_map_layer(layer_name)
+
+    def _get_fast_vector_map_layer(self, layer: SemanticMapLayer) -> Any:
+        layer_id = self._semantic_vector_layer_map(layer)
+        return self._get_fast_layer(layer_id)
+
+    def _get_fast_boundaries_layer(self) -> Any:
+        if "boundaries" in self._vector_map:
+            return self._vector_map["boundaries"]
+        if is_fast_enabled():
+            backend = self._get_lazy_backend()
+            if backend is not None:
+                lazy_layer = backend.get_layer("boundaries")
+                if lazy_layer is not None:
+                    return lazy_layer
+            return None
+        return self._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
+
     def _get_vector_map_layer(self, layer: SemanticMapLayer) -> VectorLayer:
         """Inherited, see superclass."""
         layer_id = self._semantic_vector_layer_map(layer)
@@ -331,9 +375,10 @@ class NuPlanMap(AbstractMap):
         if layer == SemanticMapLayer.LANE_CONNECTOR:
             return self._get_all_lane_connectors(point)
         else:
-            layer_df = self._get_vector_map_layer(layer)
             if is_fast_enabled():
+                layer_df = self._get_fast_vector_map_layer(layer)
                 return fast_get_all_map_objects(point, layer, layer_df, self.get_map_object)
+            layer_df = self._get_vector_map_layer(layer)
             ids = layer_df.loc[layer_df.contains(geom.Point(point.x, point.y))]['fid'].tolist()
 
             return [self.get_map_object(map_object_id, layer) for map_object_id in ids]
@@ -344,12 +389,13 @@ class NuPlanMap(AbstractMap):
         :param point: [m] x, y coordinates in global frame.
         :return: a list of lane connectors. An empty list if no lane connectors were found.
         """
-        lane_connectors_df = self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
         if is_fast_enabled():
+            lane_connectors_df = self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
             return cast(
                 List[LaneConnector],
                 fast_get_all_lane_connectors(point, lane_connectors_df, self._get_lane_connector),
             )
+        lane_connectors_df = self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
         ids = lane_connectors_df.loc[lane_connectors_df.contains(geom.Point(point.x, point.y))][
             'lane_connector_fid'
         ].tolist()
@@ -364,18 +410,20 @@ class NuPlanMap(AbstractMap):
         :param layer: desired layer to check.
         :return: A list of map objects.
         """
-        layer_df = self._get_vector_map_layer(layer)
         if is_fast_enabled():
+            layer_df = self._get_fast_vector_map_layer(layer)
             return fast_get_proximal_map_objects(patch, layer, layer_df, self.get_map_object)
+        layer_df = self._get_vector_map_layer(layer)
         map_object_ids = layer_df[layer_df['geometry'].intersects(patch)]['fid']
 
         return [self.get_map_object(map_object_id, layer) for map_object_id in map_object_ids]
 
     def _has_layer_id(self, layer: SemanticMapLayer, column: str, key: Any, as_int: bool = False) -> bool:
         """Check membership of an id in a vector map layer column in O(1) when fast mode is enabled."""
-        layer_df = self._get_vector_map_layer(layer)
         if is_fast_enabled():
+            layer_df = self._get_fast_vector_map_layer(layer)
             return key in get_col_membership_set(layer_df, column, as_int=as_int)
+        layer_df = self._get_vector_map_layer(layer)
         return key in layer_df[column].tolist()
 
     def _get_lane(self, lane_id: str) -> Lane:
@@ -386,19 +434,14 @@ class NuPlanMap(AbstractMap):
         """
         if not self._has_layer_id(SemanticMapLayer.LANE, "lane_fid", int(lane_id), as_int=True):
             return None
-        boundaries_df = (
-            self._vector_map.get("boundaries")
-            if is_fast_enabled()
-            else self._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
-        )
         return NuPlanLane(
             lane_id,
-            self._get_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            boundaries_df,  # type: ignore[arg-type]
-            self._get_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
+            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
+            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
+            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
             self,
         )
 
@@ -410,19 +453,14 @@ class NuPlanMap(AbstractMap):
         """
         if not self._has_layer_id(SemanticMapLayer.LANE_CONNECTOR, "fid", lane_connector_id):
             return None
-        boundaries_df = (
-            self._vector_map.get("boundaries")
-            if is_fast_enabled()
-            else self._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
-        )
         return NuPlanLaneConnector(
             lane_connector_id,
-            self._get_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            boundaries_df,  # type: ignore[arg-type]
-            self._get_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
+            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
+            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
+            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
             self,
         )
 
@@ -434,22 +472,17 @@ class NuPlanMap(AbstractMap):
         """
         if not self._has_layer_id(SemanticMapLayer.ROADBLOCK, "fid", roadblock_id):
             return None
-        boundaries_df = (
-            self._vector_map.get("boundaries")
-            if is_fast_enabled()
-            else self._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
-        )
         return NuPlanRoadBlock(
             roadblock_id,
-            self._get_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            boundaries_df,  # type: ignore[arg-type]
-            self._get_vector_map_layer(SemanticMapLayer.ROADBLOCK),
-            self._get_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._get_vector_map_layer(SemanticMapLayer.INTERSECTION),
-            self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
+            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK),
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION),
+            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
             self,
         )
 
@@ -461,22 +494,17 @@ class NuPlanMap(AbstractMap):
         """
         if not self._has_layer_id(SemanticMapLayer.ROADBLOCK_CONNECTOR, "fid", roadblock_connector_id):
             return None
-        boundaries_df = (
-            self._vector_map.get("boundaries")
-            if is_fast_enabled()
-            else self._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
-        )
         return NuPlanRoadBlockConnector(
             roadblock_connector_id,
-            self._get_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            boundaries_df,  # type: ignore[arg-type]
-            self._get_vector_map_layer(SemanticMapLayer.ROADBLOCK),
-            self._get_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
-            self._get_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._get_vector_map_layer(SemanticMapLayer.INTERSECTION),
-            self._load_vector_map_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
+            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK),
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION),
+            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
             self,
         )
 
@@ -500,7 +528,7 @@ class NuPlanMap(AbstractMap):
         :return: NuPlanStopLine object.
         """
         return (
-            NuPlanStopLine(stop_line_id, self._get_vector_map_layer(SemanticMapLayer.STOP_LINE))
+            NuPlanStopLine(stop_line_id, self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE))
             if self._has_layer_id(SemanticMapLayer.STOP_LINE, "fid", stop_line_id)
             else None
         )
@@ -512,7 +540,7 @@ class NuPlanMap(AbstractMap):
         :return: NuPlanStopLine object.
         """
         return (
-            NuPlanPolygonMapObject(crosswalk_id, self._get_vector_map_layer(SemanticMapLayer.CROSSWALK))
+            NuPlanPolygonMapObject(crosswalk_id, self._get_fast_vector_map_layer(SemanticMapLayer.CROSSWALK))
             if self._has_layer_id(SemanticMapLayer.CROSSWALK, "fid", crosswalk_id)
             else None
         )
@@ -524,7 +552,7 @@ class NuPlanMap(AbstractMap):
         :return: NuPlanStopLine object.
         """
         return (
-            NuPlanIntersection(intersection_id, self._get_vector_map_layer(SemanticMapLayer.INTERSECTION))
+            NuPlanIntersection(intersection_id, self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION))
             if self._has_layer_id(SemanticMapLayer.INTERSECTION, "fid", intersection_id)
             else None
         )
@@ -536,7 +564,7 @@ class NuPlanMap(AbstractMap):
         :return: NuPlanPolygonMapObject object.
         """
         return (
-            NuPlanPolygonMapObject(walkway_id, self._get_vector_map_layer(SemanticMapLayer.WALKWAYS))
+            NuPlanPolygonMapObject(walkway_id, self._get_fast_vector_map_layer(SemanticMapLayer.WALKWAYS))
             if self._has_layer_id(SemanticMapLayer.WALKWAYS, "fid", walkway_id)
             else None
         )
@@ -548,7 +576,7 @@ class NuPlanMap(AbstractMap):
         :return: NuPlanPolygonMapObject object.
         """
         return (
-            NuPlanPolygonMapObject(carpark_area_id, self._get_vector_map_layer(SemanticMapLayer.CARPARK_AREA))
+            NuPlanPolygonMapObject(carpark_area_id, self._get_fast_vector_map_layer(SemanticMapLayer.CARPARK_AREA))
             if self._has_layer_id(SemanticMapLayer.CARPARK_AREA, "fid", carpark_area_id)
             else None
         )
