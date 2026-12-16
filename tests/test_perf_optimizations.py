@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import gc
+import io
 import math
+import os
 import pathlib
 import pickle
 import sqlite3
 import struct
+import threading
+import weakref
 from typing import Any, Dict, List
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 import shapely.geometry as geom
 import shapely.wkb
+from hydra.errors import InstantiationException
 from hydra.utils import instantiate
-from omegaconf import OmegaConf
+from omegaconf import ListConfig, OmegaConf
 
 from nuplan._fast.config import math_mode
 from nuplan._fast.exact_math_geom import (
@@ -32,9 +40,16 @@ from nuplan._fast.gpkg_lazy import (
     get_lazy_gpkg_backend,
 )
 from nuplan._fast.hydra_fast import compile_instantiate_plan, fast_instantiate
+from nuplan._fast.maps import fast_distance_to_nearest_map_object, fast_read_gpkg_projection
 from nuplan._fast.metrics import _ColumnarMetricBuffer, _resolve_concat_column_dtype
+from nuplan._fast.sqlite import (
+    build_sqlite_ro_uri,
+    clear_ro_connection_caches,
+    open_cached_ro_connection,
+)
 from nuplan.common.actor_state.oriented_box import OrientedBox
-from nuplan.common.actor_state.state_representation import StateSE2
+from nuplan.common.actor_state.state_representation import Point2D, StateSE2
+from nuplan.common.maps.maps_datatypes import TrafficLightStatusData, TrafficLightStatusType
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
 from nuplan.planning.metrics.metric_engine import construct_dataframe
 from nuplan.planning.metrics.metric_result import (
@@ -42,6 +57,7 @@ from nuplan.planning.metrics.metric_result import (
     MetricStatisticsType,
     Statistic,
     TimeSeries,
+    _normalize_fast_sequence,
 )
 from nuplan.planning.simulation.main_callback.metric_file_callback import MetricFileCallback
 from nuplan.planning.simulation.observation.idm.utils import create_path_from_se2
@@ -212,6 +228,22 @@ class _DummyParent:
         self.child = child
         self.flag = flag
         self.extra = extra
+
+
+class _InterpTarget:
+    def __init__(self, a: Any, b: Any, extra: Any = None) -> None:
+        self.a = a
+        self.b = b
+        self.extra = extra
+
+
+_EXPLODE_CALLS: List[int] = []
+
+
+class _ExplodingTarget:
+    def __init__(self, msg: str = "boom", child: Any = None) -> None:
+        _EXPLODE_CALLS.append(1)
+        raise ValueError(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +455,11 @@ def test_hydra_fast_instantiate_parity(convert_mode: str) -> None:
         assert got.extra == ref.extra
         assert type(got.child) is type(ref.child)
         assert got.child.x == ref.child.x
+        assert type(got.child.items) is type(ref.child.items)
+        if convert_mode == "none":
+            assert isinstance(got.child.items, ListConfig)
+        else:
+            assert type(got.child.items) is list
         assert list(got.child.items) == list(ref.child.items)
         assert got.child is not ref.child
 
@@ -494,10 +531,10 @@ def test_cpp_red_light_hits_and_corridor_intersects() -> None:
                 rc_hits = cpp.corridor_path_intersects_geom_c(
                     prog, xy, bp, float(prog[-1]), hw, pre_cap, hits_cap, em, 0
                 )
-                if rc_direct != -1:
-                    assert bool(rc_direct) == ref_hit
-                if rc_hits != -1:
-                    assert bool(rc_hits) == ref_hit
+                assert rc_direct in (0, 1), f"Unexpected inconclusive direct result for em={em}, bp={bp}"
+                assert rc_hits in (0, 1), f"ExactGeomPathHits capsule was not evaluated (rc_hits={rc_hits})"
+                assert rc_direct == int(ref_hit)
+                assert rc_hits == int(ref_hit)
 
 
 def test_cpp_algo_polyline_interpolate_and_nearest_pose() -> None:
@@ -590,3 +627,403 @@ def test_cpp_corridor_nearest_with_pre_segs_cap_and_lazy_states(monkeypatch: pyt
         assert res_no_pre is not None and res_with_pre is not None
         assert res_no_pre[0] == res_with_pre[0] == "lead_agent"
         assert res_no_pre[2] == res_with_pre[2]
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Audit Regression Tests (Majors 1-4 & Minors M1-M8)
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_uri_cross_platform_special_chars_and_double_slash(tmp_path: pathlib.Path) -> None:
+    # Unit checks for POSIX & simulated Windows paths (drive, extended \\?\, UNC)
+    assert build_sqlite_ro_uri("//tmp/a#b?c%20d.db", immutable=True, _is_windows=False) == (
+        "file:/tmp/a%23b%3Fc%2520d.db?mode=ro&immutable=1"
+    )
+    assert build_sqlite_ro_uri(r"C:\dir\a#b?c%20d.db", immutable=False, _is_windows=True) == (
+        "file:///C:/dir/a%23b%3Fc%2520d.db?mode=ro"
+    )
+    assert build_sqlite_ro_uri(r"\\?\C:\dir\map.gpkg", immutable=True, _is_windows=True) == (
+        "file:///C:/dir/map.gpkg?mode=ro&immutable=1"
+    )
+    assert build_sqlite_ro_uri(r"\\?\UNC\srv\share\a#b.gpkg", immutable=False, _is_windows=True) == (
+        "file://srv/share/a%23b.gpkg?mode=ro"
+    )
+    assert build_sqlite_ro_uri(r"\\srv\share\sub\a?b.gpkg", immutable=True, _is_windows=True) == (
+        "file://srv/share/sub/a%3Fb.gpkg?mode=ro&immutable=1"
+    )
+
+    # Real filesystem check with #, ?, %20 in path + POSIX leading double-slash
+    special_dir = tmp_path / "dir#1?q=2%20space"
+    special_dir.mkdir(parents=True)
+    gpkg = _build_synthetic_gpkg(special_dir / "map#v1?ok%20.gpkg")
+    clear_lazy_gpkg_caches()
+    clear_ro_connection_caches()
+
+    assert fast_read_gpkg_projection(str(gpkg)) == "EPSG:32611"
+    assert fast_read_gpkg_projection("/" + str(gpkg)) == "EPSG:32611"
+
+    conn_special = open_cached_ro_connection(str(gpkg))
+    assert conn_special is not None
+    assert conn_special.execute("SELECT COUNT(*) FROM lanes_polygons").fetchone()[0] == 3
+    conn_dbl = open_cached_ro_connection("/" + str(gpkg))
+    assert conn_dbl is not None
+    assert conn_dbl.execute("SELECT COUNT(*) FROM lanes_polygons").fetchone()[0] == 3
+
+    def _file_ident(path_str: str) -> tuple[Any, ...]:
+        st = pathlib.Path(path_str).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+    backend = get_lazy_gpkg_backend(str(gpkg), None, "special", _file_ident, {})
+    assert backend is not None
+    lanes = backend.get_layer("lanes_polygons")
+    assert isinstance(lanes, _LazyGpkgLayer)
+    assert len(lanes) == 3
+
+    clear_ro_connection_caches()
+    clear_lazy_gpkg_caches()
+
+
+def test_lazy_gpkg_no_ref_cycle_and_closes_handles_under_gc_disable(tmp_path: pathlib.Path) -> None:
+    clear_lazy_gpkg_caches()
+    gpkg = _build_synthetic_gpkg(tmp_path / "cycle_test.gpkg")
+
+    def _file_ident(path_str: str) -> tuple[Any, ...]:
+        st = pathlib.Path(path_str).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        backend = get_lazy_gpkg_backend(str(gpkg), None, "cycle", _file_ident, {})
+        assert backend is not None
+        lanes = backend.get_layer("lanes_polygons")
+        assert isinstance(lanes, _LazyGpkgLayer)
+        g0 = lanes.get_geom_by_pos(0)
+        assert lanes.is_in_xy(g0.centroid.x, g0.centroid.y) is True
+        assert len(backend._open_conns) >= 1
+
+        ref_backend = weakref.ref(backend)
+        ref_lanes = weakref.ref(lanes)
+        del lanes
+        del backend
+        clear_lazy_gpkg_caches()
+        # With no reference cycle, CPython refcounting reclaims both immediately even with gc disabled.
+        assert ref_lanes() is None
+        assert ref_backend() is None
+        gpkg.unlink()
+        assert not gpkg.exists()
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_lazy_gpkg_multithreaded_rtree_and_fork_safety(tmp_path: pathlib.Path) -> None:
+    clear_lazy_gpkg_caches()
+    gpkg = _build_synthetic_gpkg(tmp_path / "mt_test.gpkg")
+    utm_crs = "EPSG:32611"
+    lanes_ref = gpd.read_file(str(gpkg), layer="lanes_polygons").to_crs(utm_crs)
+    c0 = lanes_ref.geometry.iloc[0].centroid
+
+    def _file_ident(path_str: str) -> tuple[Any, ...]:
+        st = pathlib.Path(path_str).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+    backend = get_lazy_gpkg_backend(str(gpkg), None, "mt", _file_ident, {})
+    assert backend is not None
+    lanes = backend.get_layer("lanes_polygons")
+    assert isinstance(lanes, _LazyGpkgLayer)
+
+    # 8 threads simultaneously trigger first-time _ensure_rtree(), pyproj, and shapely.prepare()
+    barrier = threading.Barrier(8)
+
+    def _worker(_idx: int) -> tuple[Any, Any]:
+        barrier.wait()
+        hit = lanes.is_in_xy(c0.x, c0.y)
+        fids = lanes.containing_fids_xy(c0.x, c0.y)
+        return hit, fids
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_worker, range(8)))
+    for hit, fids in results:
+        assert hit is True
+        assert fids == ["1"]
+
+    # M3: __contains__ and __iter__ on _LazyGpkgLayerBase
+    class _FakeMapsDb:
+        def load_vector_layer(self, location: str, layer_name: str) -> gpd.GeoDataFrame:
+            return gpd.read_file(str(gpkg), layer=layer_name).to_crs(utm_crs)
+
+    backend._maps_db = _FakeMapsDb()
+    assert "lane_fid" in lanes
+    assert list(lanes) == list(lanes_ref)
+
+    # POSIX fork() safety: parent has open SQLite connection before fork; child must work cleanly
+    if hasattr(os, "fork"):
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(r_fd)
+                ok = lanes.is_in_xy(c0.x, c0.y) is True
+                os.write(w_fd, b"1" if ok else b"0")
+            finally:
+                os.close(w_fd)
+                os._exit(0)
+        else:
+            os.close(w_fd)
+            out = os.read(r_fd, 4)
+            os.close(r_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+            assert out == b"1"
+            # Parent also reopens seamlessly after pre-fork close
+            assert lanes.is_in_xy(c0.x, c0.y) is True
+
+    clear_lazy_gpkg_caches()
+
+
+def test_lazy_gpkg_high_latitude_and_empty_layer_exception(tmp_path: pathlib.Path) -> None:
+    clear_lazy_gpkg_caches()
+    # Build a synthetic GPKG at 80°N (EPSG:32633) with a 1-row polygon layer AND a 0-row empty layer
+    path = tmp_path / "high_lat_empty.gpkg"
+    lon0, lat0 = 15.0, 80.0
+    poly = geom.box(lon0, lat0, lon0 + 0.05, lat0 + 0.02)
+    conn = sqlite3.connect(str(path))
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA application_id = 1196444487")
+        cur.execute("PRAGMA user_version = 10200")
+        cur.executescript(
+            """
+            CREATE TABLE gpkg_spatial_ref_sys (
+                srs_name TEXT NOT NULL, srs_id INTEGER NOT NULL PRIMARY KEY,
+                organization TEXT NOT NULL, organization_coordsys_id INTEGER NOT NULL,
+                definition TEXT NOT NULL, description TEXT
+            );
+            INSERT INTO gpkg_spatial_ref_sys VALUES ('WGS 84', 4326, 'EPSG', 4326, 'GEOGCS["WGS 84"]', NULL);
+            CREATE TABLE gpkg_contents (
+                table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL DEFAULT 'features',
+                identifier TEXT UNIQUE, description TEXT DEFAULT '',
+                last_change DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER
+            );
+            CREATE TABLE gpkg_geometry_columns (
+                table_name TEXT NOT NULL PRIMARY KEY, column_name TEXT NOT NULL,
+                geometry_type_name TEXT NOT NULL, srs_id INTEGER NOT NULL, z TINYINT NOT NULL, m TINYINT NOT NULL
+            );
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO meta VALUES ('projectedCoordSystem', 'EPSG:32633');
+            CREATE TABLE lanes_polygons (fid INTEGER PRIMARY KEY, lane_fid TEXT, geom BLOB);
+            INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id)
+                VALUES ('lanes_polygons', 'features', 'lanes_polygons', 15.0, 80.0, 15.05, 80.02, 4326);
+            INSERT INTO gpkg_geometry_columns VALUES ('lanes_polygons', 'geom', 'POLYGON', 4326, 0, 0);
+            CREATE VIRTUAL TABLE rtree_lanes_polygons_geom USING rtree(id, minx, maxx, miny, maxy);
+            CREATE TABLE empty_layer (fid INTEGER PRIMARY KEY, geom BLOB);
+            INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+                VALUES ('empty_layer', 'features', 'empty_layer', 4326);
+            INSERT INTO gpkg_geometry_columns VALUES ('empty_layer', 'geom', 'POLYGON', 4326, 0, 0);
+            CREATE VIRTUAL TABLE rtree_empty_layer_geom USING rtree(id, minx, maxx, miny, maxy);
+            """
+        )
+        cur.execute("INSERT INTO lanes_polygons VALUES (1, '101', ?)", (_make_gpkg_wkb(poly),))
+        minx, miny, maxx, maxy = poly.bounds
+        cur.execute("INSERT INTO rtree_lanes_polygons_geom VALUES (1, ?, ?, ?, ?)", (minx, maxx, miny, maxy))
+        conn.commit()
+    finally:
+        conn.close()
+
+    utm_crs = "EPSG:32633"
+
+    class _FakeMapsDb:
+        def load_vector_layer(self, location: str, layer_name: str) -> gpd.GeoDataFrame:
+            gdf = gpd.read_file(str(path), layer=layer_name).to_crs(utm_crs)
+            gdf["fid"] = gdf.index.astype(str)
+            return gdf
+
+    def _file_ident(path_str: str) -> tuple[Any, ...]:
+        st = pathlib.Path(path_str).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+    backend = get_lazy_gpkg_backend(str(path), _FakeMapsDb(), "high_lat", _file_ident, {})
+    assert backend is not None
+    # M4: at 80°N, unsafe linear affine must be disabled so exact pyproj inverse is used
+    assert backend._affine_inv is None
+    lanes = backend.get_layer("lanes_polygons")
+    assert isinstance(lanes, _LazyGpkgLayer)
+    ref_gdf = _FakeMapsDb().load_vector_layer("high_lat", "lanes_polygons")
+    c = ref_gdf.geometry.iloc[0].centroid
+    assert lanes.is_in_xy(c.x, c.y) is True
+
+    # M5: 0-row empty layer must raise ValueError (not IndexError)
+    empty_lazy = backend.get_layer("empty_layer")
+    assert isinstance(empty_lazy, _LazyGpkgLayer)
+    with pytest.raises(ValueError):
+        fast_distance_to_nearest_map_object(Point2D(c.x, c.y), empty_lazy)
+    clear_lazy_gpkg_caches()
+
+
+def test_hydra_fast_edge_cases_overrides_interpolations_and_single_call_on_error() -> None:
+    leaf_target = f"{__name__}._DummyLeaf"
+    parent_target = f"{__name__}._DummyParent"
+    interp_target = f"{__name__}._InterpTarget"
+    explode_target = f"{__name__}._ExplodingTarget"
+
+    # (a) Default (omitted _convert_) preserves ListConfig
+    cfg_default = OmegaConf.create({"_target_": leaf_target, "x": 1, "items": [10, 20]})
+    ref_def = instantiate(cfg_default)
+    plan_def = compile_instantiate_plan(cfg_default)
+    assert plan_def is not None
+    for got in (plan_def(), fast_instantiate(cfg_default)):
+        assert type(got.items) is type(ref_def.items) is ListConfig
+        assert list(got.items) == [10, 20]
+
+    # (b) Overrides with Hydra directives (_partial_, _recursive_, _convert_, _target_) & nested _target_
+    cfg_base = OmegaConf.create({"_target_": parent_target, "child": {"_target_": leaf_target, "x": 1}})
+    plan_base = compile_instantiate_plan(cfg_base)
+    assert plan_base is not None
+
+    partial_fn = fast_instantiate(cfg_base, _partial_=True)
+    assert callable(partial_fn)
+    assert isinstance(partial_fn(), _DummyParent)
+    partial_plan = plan_base(_partial_=True)
+    assert callable(partial_plan)
+    assert isinstance(partial_plan(), _DummyParent)
+
+    non_rec = fast_instantiate(cfg_base, _recursive_=False)
+    assert not isinstance(non_rec.child, _DummyLeaf)
+    nested_ov = plan_base(child={"_target_": leaf_target, "x": 77})
+    assert isinstance(nested_ov.child, _DummyLeaf) and nested_ov.child.x == 77
+    cfg_retarget = OmegaConf.create({"_target_": parent_target, "x": 5})
+    retarget = fast_instantiate(cfg_retarget, _target_=leaf_target)
+    assert isinstance(retarget, _DummyLeaf) and retarget.x == 5
+
+    # (c) Interpolation referencing overridden key must re-evaluate to new value
+    cfg_interp = OmegaConf.create({"_target_": interp_target, "a": 1, "b": "${a}"})
+    plan_interp = compile_instantiate_plan(cfg_interp)
+    assert plan_interp is not None
+    assert plan_interp().b == 1
+    assert plan_interp(a=999).b == 999
+    assert fast_instantiate(cfg_interp, a=999).b == 999
+    # Unrelated override (not referenced by ${a}) stays fast and exact
+    assert plan_interp(extra="ok").b == 1
+
+    # (d) Constructor raising exception must be called strictly ONCE (no fallback double-invocation)
+    cfg_exp = OmegaConf.create({"_target_": explode_target, "msg": "top_fail"})
+    _EXPLODE_CALLS.clear()
+    with pytest.raises(InstantiationException) as exc_info:
+        fast_instantiate(cfg_exp)
+    assert len(_EXPLODE_CALLS) == 1
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
+    cfg_nested_exp = OmegaConf.create(
+        {"_target_": parent_target, "child": {"_target_": explode_target, "msg": "nested_fail"}}
+    )
+    _EXPLODE_CALLS.clear()
+    with pytest.raises(InstantiationException) as exc_nested:
+        fast_instantiate(cfg_nested_exp)
+    assert len(_EXPLODE_CALLS) == 1
+    assert isinstance(exc_nested.value.__cause__, ValueError)
+
+
+def test_columnar_buffer_bigint_no_cache_pollution_and_float32_sequence_preserved(tmp_path: pathlib.Path) -> None:
+    # M1: big int + missing must NOT pollute int cache or lose precision in mixed int + big int + missing
+    big = 1 << 70
+    b_big = _ColumnarMetricBuffer()
+    b_big.append_row({"x": [big]})
+    b_big.append_row({"y": [1]})  # makes x missing on row 1
+    df_big = b_big.to_dataframe()
+    assert df_big["x"].dtype == np.dtype(object)
+    assert df_big["x"].iloc[0] == big
+
+    b_norm = _ColumnarMetricBuffer()
+    b_norm.append_row({"x": [1]})
+    b_norm.append_row({"y": [2]})
+    df_norm = b_norm.to_dataframe()
+    assert df_norm["x"].dtype == np.dtype("float64")
+
+    b_mix = _ColumnarMetricBuffer()
+    b_mix.append_row({"x": [1]})
+    b_mix.append_row({"x": [big]})
+    b_mix.append_row({"y": [3]})
+    df_mix = b_mix.to_dataframe()
+    assert df_mix["x"].dtype == np.dtype(object)
+    assert df_mix["x"].iloc[1] == big
+
+    # M8: float32 numpy arrays must keep float32 Parquet element type
+    arr32 = np.array([1.25, 2.5], dtype=np.float32)
+    norm32 = _normalize_fast_sequence(arr32)
+    assert isinstance(norm32, np.ndarray) and norm32.dtype == np.float32
+    buf = io.BytesIO()
+    pd.DataFrame({"ts": [norm32]}).to_parquet(buf)
+    buf.seek(0)
+    schema = pq.read_schema(buf)
+    assert "float" in str(schema.field("ts").type) and "double" not in str(schema.field("ts").type)
+
+    # M2: MetricFileCallback must not delete temp files when a file fails to unpickle
+    bad_dir = tmp_path / "corrupt_in"
+    out_dir = tmp_path / "corrupt_out"
+    bad_dir.mkdir()
+    for i in range(18):
+        p = bad_dir / f"f_{i}.pickle.temp"
+        if i == 10:
+            p.write_bytes(b"not-a-valid-pickle")
+        else:
+            p.write_bytes(pickle.dumps([]))
+    with pytest.raises(Exception):
+        MetricFileCallback(str(out_dir), [str(bad_dir)], delete_scenario_metric_files=True).on_run_simulation_end()
+    assert len(list(bad_dir.glob("*.pickle.temp"))) == 18
+
+
+def test_cpp_tl_direct_scan_case_variants_and_neg_zero_heading_preserved(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cpp = get_fast_sim_cpp()
+    assert cpp is not None
+
+    # M6: case-variant hex tokens [tok.lower(), tok.upper()] must match across scans 1, 2, and 3
+    db_path = tmp_path / "tl_case.db"
+    tok_bytes = bytes.fromhex("a1b2c3d4e5f60123456789abcdef0123")
+    tok_lo = tok_bytes.hex().lower()
+    tok_hi = tok_bytes.hex().upper()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE lidar_pc (token BLOB PRIMARY KEY, timestamp INTEGER);
+            CREATE TABLE traffic_light_status (
+                token BLOB PRIMARY KEY, lidar_pc_token BLOB, lane_connector_id INTEGER, status TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO lidar_pc VALUES (?, ?)", (tok_bytes, 123456))
+        conn.execute("INSERT INTO traffic_light_status VALUES (?, ?, ?, ?)", (b"\x01" * 16, tok_bytes, 99, "red"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    status_tup = (
+        TrafficLightStatusType.GREEN,
+        TrafficLightStatusType.YELLOW,
+        TrafficLightStatusType.RED,
+        TrafficLightStatusType.UNKNOWN,
+    )
+    for _scan in range(3):
+        res = cpp.fetch_traffic_light_status_c(
+            str(db_path), [tok_lo, tok_hi], TrafficLightStatusData, status_tup
+        )
+        assert res is not None
+        assert set(res.keys()) == {tok_lo, tok_hi}
+        assert len(res[tok_lo]) == 1 and len(res[tok_hi]) == 1
+        assert res[tok_lo][0].lane_connector_id == 99
+        assert res[tok_hi][0].lane_connector_id == 99
+
+    # M7: create_path_from_se2(lazy_states=True) preserves -0.0 sign bit in raw states while unwrapping to +0.0
+    se2_neg0 = [StateSE2(0.0, 0.0, 0.0), StateSE2(1.0, 0.0, -0.0), StateSE2(2.0, 0.0, -0.0)]
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    p_eager = create_path_from_se2(se2_neg0)
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    p_lazy = create_path_from_se2(se2_neg0)
+    assert math.copysign(1.0, p_lazy.get_sampled_path()[1].heading) == math.copysign(
+        1.0, p_eager.get_sampled_path()[1].heading
+    ) == -1.0
+    assert math.copysign(1.0, p_lazy._unwrapped_heading_list[1]) == 1.0
