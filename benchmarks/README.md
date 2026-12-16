@@ -54,6 +54,39 @@ Full-scale closed-loop validation speed and numerical accuracy comparison betwee
 
 Because `math_exact` removes upstream discretization errors (Euler integration, 0.1 s TTC grid quantization, finite-difference comfort boundaries), its aggregate CLS differs from upstream (`+0.0359` NR, `+0.0121` R) and should not be mixed with upstream scores in the same comparison table.
 
+## Latest End-to-End Optimization Pass (1,118 Scenarios, 96 Workers)
+
+Same-harness 3-repeat median `[min..max]` comparison against prior baseline commit `16bc6c33c3` on the same dual Intel Xeon Platinum 8352V (144 logical CPUs) host with 96 persistent city-grouped `fork` workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`). Cold-to-done wall time includes package import, Hydra composition, scenario discovery, worker startup, warm simulation + metrics, `MetricFileCallback`, and `MetricAggregatorCallback`.
+
+### Val14 Non-Reactive (NR)
+
+| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
+|---|---:|---:|---:|---:|
+| Cold-to-done wall time | 23.06 s [21.88..23.73] | **13.01 s** [12.91..13.77] (**1.77×**) | 22.22 s [21.59..23.06] | **13.76 s** [13.04..14.88] (**1.61×**) |
+| Warm work wall time | 9.50 s [9.38..10.20] | **5.28 s** [5.27..5.68] (**1.80×**) | 9.57 s [9.08..10.03] | **5.99 s** [5.70..6.13] (**1.60×**) |
+| `MetricFileCallback` wall time | 6.78 s [6.72..6.83] | **1.47 s** [1.47..1.56] (**4.61×**) | 6.55 s [6.49..6.58] | **1.42 s** [1.30..1.63] (**4.62×**) |
+| Total simulation + metric CPU | 520.4 s | **348.2 s** (**1.49×**) | 551.3 s | **389.5 s** (**1.42×**) |
+| Simulation / metric CPU | 391.7 / 129.4 s | **250.9 / 96.5 s** (**1.56× / 1.34×**) | 428.1 / 123.2 s | **291.8 / 96.7 s** (**1.47× / 1.27×**) |
+| Per-scenario p95 / max | 1.752 / 2.598 s | **0.544 / 0.790 s** (**3.22× / 3.29×**) | 1.727 / 2.339 s | **0.580 / 0.852 s** (**2.98× / 2.75×**) |
+
+### Val14 Reactive (R)
+
+| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
+|---|---:|---:|---:|---:|
+| Cold-to-done wall time | 27.77 s [27.62..27.83] | **17.13 s** [16.95..17.85] (**1.62×**) | 28.46 s [27.06..28.97] | **18.17 s** [17.91..18.52] (**1.57×**) |
+| Warm work wall time | 14.69 s [14.41..14.71] | **9.33 s** [9.30..9.54] (**1.57×**) | 15.86 s [15.13..15.94] | **10.27 s** [9.99..10.61] (**1.54×**) |
+| `MetricFileCallback` wall time | 6.82 s [6.73..6.82] | **1.47 s** [1.30..1.48] (**4.64×**) | 6.56 s [6.54..6.57] | **1.40 s** [1.35..1.50] (**4.69×**) |
+| Total simulation + metric CPU | 834.0 s | **563.1 s** (**1.48×**) | 875.5 s | **636.8 s** (**1.37×**) |
+| Simulation / metric CPU | 707.1 / 126.1 s | **474.9 / 88.1 s** (**1.49× / 1.43×**) | 760.3 / 115.2 s | **548.8 / 88.0 s** (**1.39× / 1.31×**) |
+| Per-scenario p95 / max | 2.087 / 2.940 s | **0.897 / 1.308 s** (**2.33× / 2.25×**) | 2.122 / 3.144 s | **0.992 / 1.521 s** (**2.14× / 2.07×**) |
+
+### Parity Against Prior Baseline (All 1,118 Scenarios per Challenge)
+
+- **Val14 NR `algo_exact`**: CLS `0.755968` (`diff = -1.11e-16`), final pose max err `0.00e+00 m`, max metric diff `3.33e-16`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
+- **Val14 NR `math_exact`**: CLS `0.791893` (`diff = 0.00e+00`), final pose max err `0.00e+00 m`, max metric diff `0.00e+00`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
+- **Val14 R `algo_exact`**: CLS `0.773256` (`diff = +2.63e-14`), final pose med / p99 / max err `0.00e+00` / `9.31e-10` / `2.33e-09 m`, max metric diff `3.23e-11`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max pose/metric drift `0.00e+00` (`1.11e-16` agg sum rounding).
+- **Val14 R `math_exact`**: CLS `0.785339` (`diff = -7.77e-16`), final pose med / p99 / max err `0.00e+00` / `0.00e+00` / `1.16e-10 m`, max metric diff `3.19e-12`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
+
 ## Reproducing Locally
 
 Run subsystem speed and accuracy checks with [bench_nuplan.py](bench_nuplan.py):
