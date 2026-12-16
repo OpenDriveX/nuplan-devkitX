@@ -825,6 +825,27 @@ def _make_transformers(proj_crs: str, utm_pipe: Optional[str]) -> Tuple[Any, Any
         return tr_fwd, tr_inv
 
 
+class _TrackedConn:
+    """Thread-owned SQLite connection wrapper that closes on thread exit or explicit backend close."""
+
+    __slots__ = ("conn", "_closed", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class _LazyGpkgMapBackend:
     """Process-local, fork-safe and thread-safe lazy SQLite backend for one ``map.gpkg`` file."""
 
@@ -854,7 +875,10 @@ class _LazyGpkgMapBackend:
         self._affine_inv = affine_inv
         self._tls = threading.local()
         self._conn_lock = threading.Lock()
-        self._open_conns: List[sqlite3.Connection] = []
+        # WeakSet of _TrackedConn (strong owner is each thread's _tls.conn_state): short-lived
+        # threads auto-close and evict on thread exit, while close()/clear_lazy_gpkg_caches()
+        # deterministically closes every live thread's handle even under gc.disable().
+        self._open_conns: "weakref.WeakSet[_TrackedConn]" = weakref.WeakSet()
         self._conn_gen: int = 0
         self._layers_lock = threading.RLock()
         # Strong dict keeps hot R-tree & decoded geometry caches alive across repeated queries;
@@ -891,26 +915,24 @@ class _LazyGpkgMapBackend:
         # Strictly owned by the calling thread; check_same_thread=False only allows close() /
         # clear_lazy_gpkg_caches() to release OS file handles across threads (prevents WinError 32).
         conn = connect_sqlite_ro(self._path_on_disk, immutable=self._immutable, check_same_thread=False)
+        tracked = _TrackedConn(conn)
         with self._conn_lock:
             cur_gen = self._conn_gen
             if cur_gen != gen:
                 # close() raced with connect; bind to current generation so future close() still tracks it.
                 gen = cur_gen
-            self._open_conns.append(conn)
-        self._tls.conn_state = (pid, gen, conn)
+            self._open_conns.add(tracked)
+        self._tls.conn_state = (pid, gen, conn, tracked)
         return conn
 
     def _close_conns(self) -> None:
         """Close all tracked SQLite connections across threads and invalidate TLS handles."""
         with self._conn_lock:
             self._conn_gen += 1
-            conns = self._open_conns
-            self._open_conns = []
-        for conn in conns:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            conns = list(self._open_conns)
+            self._open_conns.clear()
+        for tracked in conns:
+            tracked.close()
 
     def close(self) -> None:
         """Close all tracked SQLite connections and clear cached layer wrappers."""
@@ -920,7 +942,7 @@ class _LazyGpkgMapBackend:
 
     def _reset_after_fork_child(self) -> None:
         self._conn_lock = threading.Lock()
-        self._open_conns = []
+        self._open_conns = weakref.WeakSet()
         self._conn_gen += 1
         self._tls = threading.local()
         self._layers_lock = threading.RLock()

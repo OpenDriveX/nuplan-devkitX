@@ -316,12 +316,18 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
         norm_path.assign(raw_path.data(), raw_path.size());
 #endif
         std::string uri;
-        uri.reserve(norm_path.size() + 36);
+        uri.reserve(norm_path.size() + 38);
         uri += "file:";
 #ifdef _WIN32
         if (norm_path.size() >= 2 && norm_path[0] == '/' && norm_path[1] == '/') {
-            // UNC share: //server/share/path -> file://server/share/path
-            // (leading // is already in norm_path)
+            // Windows UNC share: //server/share/path -> file:////server/share/path
+            // Empty URI authority ("file://") + UNC prefix ("//server/share/...") avoids
+            // SQLite rejecting non-empty authorities when SQLITE_ALLOW_URI_AUTHORITY is unset.
+            std::size_t first_non_slash = norm_path.find_first_not_of('/');
+            if (first_non_slash != std::string::npos && first_non_slash > 2) {
+                norm_path.erase(0, first_non_slash - 2);
+            }
+            uri += "//";
         } else if (norm_path.size() >= 2 && norm_path[1] == ':') {
             // Drive path: C:/dir/a.db -> file:///C:/dir/a.db
             uri += "///";

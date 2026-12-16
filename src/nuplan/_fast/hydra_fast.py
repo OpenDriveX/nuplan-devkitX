@@ -32,7 +32,7 @@ def _overrides_need_hydra(overrides: Dict[str, Any]) -> bool:
     for k, v in overrides.items():
         if not isinstance(k, str) or k.startswith("_"):
             return True
-        if isinstance(v, (dict, list, DictConfig, ListConfig)):
+        if isinstance(v, (dict, list, tuple, DictConfig, ListConfig)):
             return True
     return False
 
@@ -166,7 +166,7 @@ def _compile_value(raw: Any, convert_mode: str = "none") -> Tuple[Any, bool]:
         return raw, False
     if t is dict:
         if "_target_" in raw:
-            node = _compile_call_dict(raw)
+            node = _compile_call_dict(raw, default_convert_mode=convert_mode)
             if node is None:
                 raise ValueError("unsupported hydra directive")
             return node, True
@@ -201,11 +201,12 @@ def _compile_value(raw: Any, convert_mode: str = "none") -> Tuple[Any, bool]:
 def _compile_call_dict(
     raw: Dict[Any, Any],
     exclude_keys: Optional[Collection[str]] = None,
+    default_convert_mode: str = "none",
 ) -> Optional[_CallNode]:
     target = raw.get("_target_")
     if not isinstance(target, str) or not target:
         return None
-    convert_mode = "none"
+    convert_mode = default_convert_mode
     for k in raw:
         if not isinstance(k, str):
             return None
@@ -233,20 +234,24 @@ def _compile_call_dict(
     return _CallNode(target, target_fn, tuple(items))
 
 
-def _has_structured_non_target_dict(cfg: Any, convert_mode: str) -> bool:
+def _has_structured_non_target_dict(
+    cfg: Any,
+    convert_mode: str,
+    exclude_keys: Optional[Collection[str]] = None,
+) -> bool:
     """Return True if ``cfg`` has a structured DictConfig that ``partial``/``object`` preserves as dataclass."""
-    if convert_mode not in ("partial", "object"):
-        return False
     if isinstance(cfg, DictConfig):
         if "_target_" in cfg:
-            sub_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else "none"
+            sub_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else convert_mode
             for k in cfg.keys():
                 if k in ("_target_", "_recursive_", "_convert_"):
+                    continue
+                if exclude_keys is not None and k in exclude_keys:
                     continue
                 if _has_structured_non_target_dict(cfg[k], sub_mode):
                     return True
             return False
-        if _is_structured_dictconfig(cfg):
+        if convert_mode in ("partial", "object") and _is_structured_dictconfig(cfg):
             return True
         for k in cfg.keys():
             if _has_structured_non_target_dict(cfg[k], convert_mode):
@@ -272,7 +277,7 @@ def compile_instantiate_plan(
         interp_roots, has_complex_interp = _scan_interpolations(cfg)
         if isinstance(cfg, DictConfig):
             top_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else "none"
-            if _has_structured_non_target_dict(cfg, top_mode):
+            if _has_structured_non_target_dict(cfg, top_mode, exclude_keys=exclude_keys):
                 return None
             raw = OmegaConf.to_container(cfg, resolve=True)
         elif isinstance(cfg, dict):
@@ -290,10 +295,18 @@ def compile_instantiate_plan(
     def _factory(**overrides: Any) -> Any:
         if overrides:
             if _overrides_need_hydra(overrides) or has_complex_interp or (interp_roots and bool(interp_roots & overrides.keys())):
-                if exclude_keys is not None and isinstance(cfg, DictConfig):
-                    # Drop excluded keys on a shallow dict copy only if caller excluded keys
-                    base_cfg = OmegaConf.create({k: cfg[k] for k in cfg.keys() if k not in exclude_keys})
-                    return _hydra_instantiate(base_cfg, **overrides)
+                if exclude_keys is not None:
+                    if isinstance(cfg, DictConfig):
+                        # Preserve unresolved "${...}" interpolations while stripping excluded keys
+                        raw_unres = OmegaConf.to_container(cfg, resolve=False)
+                        if isinstance(raw_unres, dict):
+                            base_cfg = OmegaConf.create(
+                                {k: v for k, v in raw_unres.items() if k not in exclude_keys}
+                            )
+                            return _hydra_instantiate(base_cfg, **overrides)
+                    elif isinstance(cfg, dict):
+                        base_dict = {k: v for k, v in cfg.items() if k not in exclude_keys}
+                        return _hydra_instantiate(base_dict, **overrides)
                 return _hydra_instantiate(cfg, **overrides)
             return node.instantiate(overrides)
         return node.instantiate(None)
@@ -305,7 +318,7 @@ def _prepare_cfg_value_node(val: Any, convert_mode: str = "none") -> Tuple[Any, 
     """Build a pure call-tree representation for a ``DictConfig`` value without invoking targets."""
     if isinstance(val, DictConfig):
         if "_target_" in val:
-            return _prepare_dictconfig_node(val, None), True
+            return _prepare_dictconfig_node(val, None, default_convert_mode=convert_mode), True
         if convert_mode == "none":
             raise ValueError("nested non-target DictConfig")
         if convert_mode in ("partial", "object") and _is_structured_dictconfig(val):
@@ -328,13 +341,17 @@ def _prepare_cfg_value_node(val: Any, convert_mode: str = "none") -> Tuple[Any, 
     return val, True
 
 
-def _prepare_dictconfig_node(cfg: DictConfig, overrides: Optional[Dict[str, Any]]) -> _CallNode:
+def _prepare_dictconfig_node(
+    cfg: DictConfig,
+    overrides: Optional[Dict[str, Any]],
+    default_convert_mode: str = "none",
+) -> _CallNode:
     """Validate and prepare a ``_CallNode`` tree from ``cfg`` WITHOUT executing any target callable."""
     keys = list(cfg.keys())
     target = cfg["_target_"]
     if not isinstance(target, str) or not target:
         raise ValueError("non-string _target_")
-    convert_mode = "none"
+    convert_mode = default_convert_mode
     for k in keys:
         if not isinstance(k, str):
             raise ValueError("non-string key")

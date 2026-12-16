@@ -11,8 +11,11 @@ import pathlib
 import pickle
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 import weakref
+from dataclasses import dataclass
 from typing import Any, Dict, List
 
 import geopandas as gpd
@@ -45,6 +48,7 @@ from nuplan._fast.metrics import _ColumnarMetricBuffer, _resolve_concat_column_d
 from nuplan._fast.sqlite import (
     build_sqlite_ro_uri,
     clear_ro_connection_caches,
+    connect_sqlite_ro,
     open_cached_ro_connection,
 )
 from nuplan.common.actor_state.oriented_box import OrientedBox
@@ -214,6 +218,11 @@ def _build_synthetic_gpkg(path: pathlib.Path) -> pathlib.Path:
     finally:
         conn.close()
     return path
+
+
+@dataclass
+class _StructuredSub:
+    val: int = 7
 
 
 class _DummyLeaf:
@@ -645,12 +654,29 @@ def test_sqlite_uri_cross_platform_special_chars_and_double_slash(tmp_path: path
     assert build_sqlite_ro_uri(r"\\?\C:\dir\map.gpkg", immutable=True, _is_windows=True) == (
         "file:///C:/dir/map.gpkg?mode=ro&immutable=1"
     )
-    assert build_sqlite_ro_uri(r"\\?\UNC\srv\share\a#b.gpkg", immutable=False, _is_windows=True) == (
-        "file://srv/share/a%23b.gpkg?mode=ro"
-    )
-    assert build_sqlite_ro_uri(r"\\srv\share\sub\a?b.gpkg", immutable=True, _is_windows=True) == (
-        "file://srv/share/sub/a%3Fb.gpkg?mode=ro&immutable=1"
-    )
+    unc_ext_uri = build_sqlite_ro_uri(r"\\?\UNC\srv\share\a#b.gpkg", immutable=False, _is_windows=True)
+    assert unc_ext_uri == "file:////srv/share/a%23b.gpkg?mode=ro"
+    unc_uri = build_sqlite_ro_uri(r"\\srv\share\sub\a?b.gpkg", immutable=True, _is_windows=True)
+    assert unc_uri == "file:////srv/share/sub/a%3Fb.gpkg?mode=ro&immutable=1"
+    # Major R2-3: 4-slash UNC URI must pass SQLite URI authority validation (no "invalid uri authority")
+    for test_uri in (unc_ext_uri, unc_uri):
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            sqlite3.connect(test_uri, uri=True)
+        assert "invalid uri authority" not in str(exc_info.value).lower()
+
+    # Major R2-1: read-only openers must NEVER silently create 0-byte files for missing paths
+    missing_path = tmp_path / "does_not_exist.gpkg"
+    assert not missing_path.exists()
+    for imm in (False, True):
+        with pytest.raises(sqlite3.OperationalError):
+            connect_sqlite_ro(str(missing_path), immutable=imm)
+        assert not missing_path.exists()
+    assert fast_read_gpkg_projection(str(missing_path)) is None
+    assert not missing_path.exists()
+    assert open_cached_ro_connection(str(missing_path)) is None
+    assert not missing_path.exists()
+    assert get_lazy_gpkg_backend(str(missing_path), None, "missing", lambda _p: (), {}) is None
+    assert not missing_path.exists()
 
     # Real filesystem check with #, ?, %20 in path + POSIX leading double-slash
     special_dir = tmp_path / "dir#1?q=2%20space"
@@ -717,7 +743,7 @@ def test_lazy_gpkg_no_ref_cycle_and_closes_handles_under_gc_disable(tmp_path: pa
             gc.enable()
 
 
-def test_lazy_gpkg_multithreaded_rtree_and_fork_safety(tmp_path: pathlib.Path) -> None:
+def test_lazy_gpkg_multithreaded_rtree_and_worker_conn_reclaim(tmp_path: pathlib.Path) -> None:
     clear_lazy_gpkg_caches()
     gpkg = _build_synthetic_gpkg(tmp_path / "mt_test.gpkg")
     utm_crs = "EPSG:32611"
@@ -736,17 +762,36 @@ def test_lazy_gpkg_multithreaded_rtree_and_fork_safety(tmp_path: pathlib.Path) -
     # 8 threads simultaneously trigger first-time _ensure_rtree(), pyproj, and shapely.prepare()
     barrier = threading.Barrier(8)
 
-    def _worker(_idx: int) -> tuple[Any, Any]:
+    worker_saw_open: List[int] = []
+
+    def _worker(idx: int) -> tuple[Any, Any]:
         barrier.wait()
         hit = lanes.is_in_xy(c0.x, c0.y)
         fids = lanes.containing_fids_xy(c0.x, c0.y)
+        if idx == 0:
+            # Force this worker thread to open its own SQLite connection on an uncached row
+            lanes.get_geom_by_pos(1)
+            worker_saw_open.append(len(backend._open_conns))
         return hit, fids
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(_worker, range(8)))
-    for hit, fids in results:
-        assert hit is True
-        assert fids == ["1"]
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_worker, range(8)))
+        for hit, fids in results:
+            assert hit is True
+            assert fids == ["1"]
+        assert worker_saw_open and worker_saw_open[0] >= 1
+        # Minor-B: after short-lived worker threads exit, their _TrackedConn objects are closed and
+        # evicted from _open_conns immediately by refcounting even with gc disabled.
+        assert len(backend._open_conns) == 0
+        # Main thread opening an uncached row creates a tracked connection released on clear_lazy_gpkg_caches().
+        assert lanes.get_geom_by_pos(2) is not None
+        assert len(backend._open_conns) == 1
+    finally:
+        if was_enabled:
+            gc.enable()
 
     # M3: __contains__ and __iter__ on _LazyGpkgLayerBase
     class _FakeMapsDb:
@@ -756,30 +801,58 @@ def test_lazy_gpkg_multithreaded_rtree_and_fork_safety(tmp_path: pathlib.Path) -
     backend._maps_db = _FakeMapsDb()
     assert "lane_fid" in lanes
     assert list(lanes) == list(lanes_ref)
-
-    # POSIX fork() safety: parent has open SQLite connection before fork; child must work cleanly
-    if hasattr(os, "fork"):
-        r_fd, w_fd = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            try:
-                os.close(r_fd)
-                ok = lanes.is_in_xy(c0.x, c0.y) is True
-                os.write(w_fd, b"1" if ok else b"0")
-            finally:
-                os.close(w_fd)
-                os._exit(0)
-        else:
-            os.close(w_fd)
-            out = os.read(r_fd, 4)
-            os.close(r_fd)
-            _, status = os.waitpid(pid, 0)
-            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-            assert out == b"1"
-            # Parent also reopens seamlessly after pre-fork close
-            assert lanes.is_in_xy(c0.x, c0.y) is True
-
     clear_lazy_gpkg_caches()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() not available")
+def test_lazy_gpkg_fork_safety_single_threaded(tmp_path: pathlib.Path) -> None:
+    """Major-2 + Minor-A: run fork() in an isolated single-threaded subprocess (0 DeprecationWarning)."""
+    gpkg = _build_synthetic_gpkg(tmp_path / "fork_test.gpkg")
+    utm_crs = "EPSG:32611"
+    lanes_ref = gpd.read_file(str(gpkg), layer="lanes_polygons").to_crs(utm_crs)
+    c0 = lanes_ref.geometry.iloc[0].centroid
+
+    script = f"""
+import os, pathlib
+from nuplan._fast.gpkg_lazy import clear_lazy_gpkg_caches, get_lazy_gpkg_backend
+
+def _ident(p):
+    st = pathlib.Path(p).stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, None, None)
+
+backend = get_lazy_gpkg_backend({str(gpkg)!r}, None, "fork", _ident, {{}})
+assert backend is not None
+lanes = backend.get_layer("lanes_polygons")
+assert lanes is not None
+assert lanes.is_in_xy({c0.x!r}, {c0.y!r}) is True
+
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    try:
+        os.close(r_fd)
+        ok = lanes.is_in_xy({c0.x!r}, {c0.y!r}) is True
+        os.write(w_fd, b"1" if ok else b"0")
+    finally:
+        os.close(w_fd)
+        os._exit(0)
+else:
+    os.close(w_fd)
+    out = os.read(r_fd, 4)
+    os.close(r_fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    assert out == b"1"
+    assert lanes.is_in_xy({c0.x!r}, {c0.y!r}) is True
+    clear_lazy_gpkg_caches()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"fork subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_lazy_gpkg_high_latitude_and_empty_layer_exception(tmp_path: pathlib.Path) -> None:
@@ -923,6 +996,68 @@ def test_hydra_fast_edge_cases_overrides_interpolations_and_single_call_on_error
         fast_instantiate(cfg_nested_exp)
     assert len(_EXPLODE_CALLS) == 1
     assert isinstance(exc_nested.value.__cause__, ValueError)
+
+    # Major R2-2(a): parent _convert_ propagates down to child _target_ without explicit _convert_
+    for parent_mode in ("all", "partial", "object"):
+        cfg_inh = OmegaConf.create(
+            {
+                "_target_": parent_target,
+                "_convert_": parent_mode,
+                "child": {"_target_": leaf_target, "x": 3, "items": [1, 2, 3]},
+            }
+        )
+        ref_inh = instantiate(cfg_inh)
+        plan_inh = compile_instantiate_plan(cfg_inh)
+        assert plan_inh is not None
+        for got_inh in (plan_inh(), fast_instantiate(cfg_inh)):
+            assert type(got_inh.child.items) is type(ref_inh.child.items) is list
+            assert got_inh.child.items == [1, 2, 3]
+
+    # Explicit child _convert_="none" overrides parent _convert_="all"
+    cfg_child_ov = OmegaConf.create(
+        {
+            "_target_": parent_target,
+            "_convert_": "all",
+            "child": {"_target_": leaf_target, "_convert_": "none", "x": 4, "items": [7, 8]},
+        }
+    )
+    ref_cov = instantiate(cfg_child_ov)
+    plan_cov = compile_instantiate_plan(cfg_child_ov)
+    assert plan_cov is not None
+    for got_cov in (plan_cov(), fast_instantiate(cfg_child_ov)):
+        assert type(got_cov.child.items) is type(ref_cov.child.items) is ListConfig
+        assert list(got_cov.child.items) == [7, 8]
+
+    # Inherited _convert_="partial"/"object" or child-only _convert_="partial" with structured dataclass
+    for p_mode, c_spec in (
+        ("partial", {"_target_": leaf_target, "x": OmegaConf.structured(_StructuredSub(val=9))}),
+        ("object", {"_target_": leaf_target, "x": OmegaConf.structured(_StructuredSub(val=9))}),
+        ("none", {"_target_": leaf_target, "_convert_": "partial", "x": OmegaConf.structured(_StructuredSub(val=9))}),
+    ):
+        cfg_struct = OmegaConf.create({"_target_": parent_target, "_convert_": p_mode, "child": c_spec})
+        ref_st = instantiate(cfg_struct)
+        assert compile_instantiate_plan(cfg_struct) is None
+        got_st = fast_instantiate(cfg_struct)
+        assert type(got_st.child.x) is type(ref_st.child.x)
+        assert got_st.child.x == ref_st.child.x
+
+    # Major R2-2(b): compile_instantiate_plan(..., exclude_keys=...) preserves unresolved "${a}"
+    cfg_excl_interp = OmegaConf.create({"_target_": interp_target, "a": 1, "b": "${a}", "drop_me": 42})
+    plan_excl = compile_instantiate_plan(cfg_excl_interp, exclude_keys={"drop_me"})
+    assert plan_excl is not None
+    assert plan_excl().b == 1
+    assert plan_excl(a=999).b == 999
+
+    # Major R2-2(c): tuple overrides containing nested _target_ dicts must fall back and instantiate
+    tuple_ov = ({"_target_": leaf_target, "x": 55},)
+    ref_tup = instantiate(cfg_base, extra=tuple_ov)
+    got_tup_plan = plan_base(extra=tuple_ov)
+    got_tup_fast = fast_instantiate(cfg_base, extra=tuple_ov)
+    for got_tup in (got_tup_plan, got_tup_fast):
+        assert type(got_tup.extra) is type(ref_tup.extra)
+        assert len(got_tup.extra) == 1
+        assert isinstance(got_tup.extra[0], _DummyLeaf)
+        assert got_tup.extra[0].x == 55
 
 
 def test_columnar_buffer_bigint_no_cache_pollution_and_float32_sequence_preserved(tmp_path: pathlib.Path) -> None:

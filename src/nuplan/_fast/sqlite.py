@@ -116,14 +116,12 @@ def build_sqlite_ro_uri(
             p = os.path.abspath(p)
         p_slash = p.replace("\\", "/")
         if p_slash.startswith("//"):
-            # UNC share: //server/share/path -> file://server/share/path
+            # Windows UNC share: //server/share/path -> file:////server/share/path
+            # Standard SQLite (without SQLITE_ALLOW_URI_AUTHORITY) rejects non-empty authorities
+            # like file://server/share/... with "invalid uri authority"; 4 slashes encode an empty
+            # authority followed by the UNC path //server/share/... per sqlite3ParseUri.
             rest = p_slash.lstrip("/")
-            slash_idx = rest.find("/")
-            if slash_idx > 0:
-                host = quote(rest[:slash_idx], safe="-._~:")
-                tail = quote(rest[slash_idx:], safe="/")
-                return f"file://{host}{tail}?{query}"
-            return f"file:///{quote(rest, safe='/')}?{query}"
+            return f"file:////{quote(rest, safe='/')}?{query}"
         if not p_slash.startswith("/"):
             p_slash = "/" + p_slash
         encoded = quote(p_slash, safe="/:")
@@ -142,8 +140,10 @@ def connect_sqlite_ro(
     immutable: bool = False,
     check_same_thread: bool = True,
 ) -> sqlite3.Connection:
-    """Open a SQLite database read-only with cross-platform URI encoding and safe fallbacks."""
+    """Open an existing SQLite database read-only with cross-platform URI encoding and safe fallbacks."""
     abs_path = os.path.abspath(path_on_disk)
+    if not os.path.isfile(abs_path):
+        raise sqlite3.OperationalError(f"Database file does not exist: {abs_path}")
     if immutable:
         try:
             return sqlite3.connect(
@@ -162,6 +162,8 @@ def connect_sqlite_ro(
         conn.execute("PRAGMA query_only=ON;")
         return conn
     except sqlite3.OperationalError:
+        if not os.path.isfile(abs_path):
+            raise
         conn = sqlite3.connect(abs_path, check_same_thread=check_same_thread)
         conn.execute("PRAGMA query_only=ON;")
         return conn
