@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
+import re
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 
 from hydra._internal.utils import _locate
+from hydra.errors import InstantiationException
 from hydra.utils import instantiate as _hydra_instantiate
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 _LOCATE_CACHE: Dict[str, Any] = {}
 _UNSUPPORTED_HYDRA_KEYS = frozenset({"_partial_", "_args_"})
 _ALLOWED_CONVERT_VALUES = frozenset({"none", "partial", "object", "all"})
+_INTERP_RE = re.compile(r"\$\{([^}]+)\}")
+_SIMPLE_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
 
 def locate_cached(target: str) -> Any:
@@ -23,12 +27,88 @@ def locate_cached(target: str) -> Any:
     return obj
 
 
+def _overrides_need_hydra(overrides: Dict[str, Any]) -> bool:
+    """Return True if any override uses Hydra directives or container/nested-target values."""
+    for k, v in overrides.items():
+        if not isinstance(k, str) or k.startswith("_"):
+            return True
+        if isinstance(v, (dict, list, DictConfig, ListConfig)):
+            return True
+    return False
+
+
+def _scan_interpolations(cfg: Any) -> Tuple[Set[str], bool]:
+    """Scan an unresolved OmegaConf/dict config for ``${...}`` interpolation roots.
+
+    Returns ``(simple_roots, has_complex_interp)``. When ``has_complex_interp`` is True or any
+    override key appears in ``simple_roots``, callers must fall back to ``hydra.utils.instantiate``
+    so overrides properly re-evaluate interpolations.
+    """
+    roots: Set[str] = set()
+    has_complex = False
+
+    def _inspect_str(s: str) -> None:
+        nonlocal has_complex
+        if "${" not in s:
+            return
+        matches = _INTERP_RE.findall(s)
+        if not matches:
+            has_complex = True
+            return
+        for expr in matches:
+            if "${" in expr or not _SIMPLE_REF_RE.match(expr):
+                has_complex = True
+            else:
+                roots.add(expr.split(".", 1)[0])
+
+    def _walk(obj: Any) -> None:
+        nonlocal has_complex
+        if isinstance(obj, str):
+            _inspect_str(obj)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    _inspect_str(k)
+                _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item)
+
+    if isinstance(cfg, (DictConfig, ListConfig)):
+        try:
+            raw = OmegaConf.to_container(cfg, resolve=False)
+        except Exception:
+            return roots, True
+        _walk(raw)
+    elif isinstance(cfg, (dict, list, tuple)):
+        _walk(cfg)
+    return roots, has_complex
+
+
+class _ListConfigNode:
+    """Template that materializes a fresh ``omegaconf.ListConfig`` on each call."""
+
+    __slots__ = ("items",)
+
+    def __init__(self, items: Tuple[Any, ...]) -> None:
+        self.items = items
+
+    def materialize(self) -> ListConfig:
+        return ListConfig([_eval_plan_value(x) for x in self.items])
+
+
 class _CallNode:
     """Compiled recursive instantiation node: ``target_fn(**evaluated_kwargs)``."""
 
-    __slots__ = ("target_fn", "items")
+    __slots__ = ("target_name", "target_fn", "items")
 
-    def __init__(self, target_fn: Callable[..., Any], items: Tuple[Tuple[str, Any, bool], ...]) -> None:
+    def __init__(
+        self,
+        target_name: str,
+        target_fn: Callable[..., Any],
+        items: Tuple[Tuple[str, Any, bool], ...],
+    ) -> None:
+        self.target_name = target_name
         self.target_fn = target_fn
         # Each item is (key, val_or_node, needs_copy_or_eval)
         self.items = items
@@ -44,21 +124,38 @@ class _CallNode:
                 kwargs[k] = v
         if overrides:
             kwargs.update(overrides)
-        return self.target_fn(**kwargs)
+        try:
+            return self.target_fn(**kwargs)
+        except InstantiationException:
+            raise
+        except Exception as exc:
+            raise InstantiationException(f"Error in call to target '{self.target_name}':\n{exc!r}") from exc
 
 
 def _eval_plan_value(val: Any) -> Any:
     t = type(val)
     if t is _CallNode:
         return val.instantiate()
+    if t is _ListConfigNode:
+        return val.materialize()
     if t is list:
         return [_eval_plan_value(x) for x in val]
     if t is dict:
         return {k: _eval_plan_value(v) for k, v in val.items()}
+    if val is None or t is int or t is float or t is str or t is bool:
+        return val
     return copy.deepcopy(val)
 
 
-def _compile_value(raw: Any, convert_all: bool = False) -> Tuple[Any, bool]:
+def _is_structured_dictconfig(val: DictConfig) -> bool:
+    try:
+        obj_type = OmegaConf.get_type(val)
+    except Exception:
+        return True
+    return obj_type is not None and obj_type is not dict
+
+
+def _compile_value(raw: Any, convert_mode: str = "none") -> Tuple[Any, bool]:
     """Compile a plain container value from ``OmegaConf.to_container(..., resolve=True)``.
 
     Returns ``(compiled_value, is_dynamic)`` where ``is_dynamic=False`` means the value is
@@ -73,18 +170,29 @@ def _compile_value(raw: Any, convert_all: bool = False) -> Tuple[Any, bool]:
             if node is None:
                 raise ValueError("unsupported hydra directive")
             return node, True
-        if not convert_all:
+        if convert_mode == "none":
             # Preserve Hydra _convert_="none" semantics (nested non-_target_ DictConfigs stay DictConfig).
             raise ValueError("nested non-target dict")
         compiled_d: Dict[Any, Any] = {}
         for k, v in raw.items():
-            cv, _ = _compile_value(v, convert_all=True)
+            cv, _ = _compile_value(v, convert_mode=convert_mode)
             compiled_d[k] = cv
         return compiled_d, True
     if t is list:
+        if convert_mode == "none":
+            # Preserve Hydra _convert_="none" semantics: lists remain omegaconf.ListConfig.
+            # Fall back to Hydra if any element is a dict/target so exact ListConfig wrapping matches.
+            lc_items: List[Any] = []
+            for x in raw:
+                tx = type(x)
+                if tx is dict:
+                    raise ValueError("dict element inside ListConfig under _convert_='none'")
+                cx, _ = _compile_value(x, convert_mode="none")
+                lc_items.append(cx)
+            return _ListConfigNode(tuple(lc_items)), True
         compiled_l: List[Any] = []
         for x in raw:
-            cx, _ = _compile_value(x, convert_all=convert_all)
+            cx, _ = _compile_value(x, convert_mode=convert_mode)
             compiled_l.append(cx)
         return compiled_l, True
     return raw, True
@@ -97,7 +205,7 @@ def _compile_call_dict(
     target = raw.get("_target_")
     if not isinstance(target, str) or not target:
         return None
-    convert_all = False
+    convert_mode = "none"
     for k in raw:
         if not isinstance(k, str):
             return None
@@ -109,7 +217,7 @@ def _compile_call_dict(
             cv_mode = str(raw[k]).lower()
             if cv_mode not in _ALLOWED_CONVERT_VALUES:
                 return None
-            convert_all = cv_mode == "all"
+            convert_mode = cv_mode
             continue
         if k.startswith("_") and k not in ("_target_", "_recursive_"):
             return None
@@ -120,9 +228,35 @@ def _compile_call_dict(
             continue
         if exclude_keys is not None and k in exclude_keys:
             continue
-        cv, dyn = _compile_value(v, convert_all=convert_all)
+        cv, dyn = _compile_value(v, convert_mode=convert_mode)
         items.append((k, cv, dyn))
-    return _CallNode(target_fn, tuple(items))
+    return _CallNode(target, target_fn, tuple(items))
+
+
+def _has_structured_non_target_dict(cfg: Any, convert_mode: str) -> bool:
+    """Return True if ``cfg`` has a structured DictConfig that ``partial``/``object`` preserves as dataclass."""
+    if convert_mode not in ("partial", "object"):
+        return False
+    if isinstance(cfg, DictConfig):
+        if "_target_" in cfg:
+            sub_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else "none"
+            for k in cfg.keys():
+                if k in ("_target_", "_recursive_", "_convert_"):
+                    continue
+                if _has_structured_non_target_dict(cfg[k], sub_mode):
+                    return True
+            return False
+        if _is_structured_dictconfig(cfg):
+            return True
+        for k in cfg.keys():
+            if _has_structured_non_target_dict(cfg[k], convert_mode):
+                return True
+        return False
+    if isinstance(cfg, ListConfig):
+        for i in range(len(cfg)):
+            if _has_structured_non_target_dict(cfg[i], convert_mode):
+                return True
+    return False
 
 
 def compile_instantiate_plan(
@@ -135,7 +269,11 @@ def compile_instantiate_plan(
     signaling the caller to fall back to ``hydra.utils.instantiate``.
     """
     try:
-        if isinstance(cfg, (DictConfig, ListConfig)):
+        interp_roots, has_complex_interp = _scan_interpolations(cfg)
+        if isinstance(cfg, DictConfig):
+            top_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else "none"
+            if _has_structured_non_target_dict(cfg, top_mode):
+                return None
             raw = OmegaConf.to_container(cfg, resolve=True)
         elif isinstance(cfg, dict):
             raw = cfg
@@ -150,30 +288,53 @@ def compile_instantiate_plan(
         return None
 
     def _factory(**overrides: Any) -> Any:
-        return node.instantiate(overrides if overrides else None)
+        if overrides:
+            if _overrides_need_hydra(overrides) or has_complex_interp or (interp_roots and bool(interp_roots & overrides.keys())):
+                if exclude_keys is not None and isinstance(cfg, DictConfig):
+                    # Drop excluded keys on a shallow dict copy only if caller excluded keys
+                    base_cfg = OmegaConf.create({k: cfg[k] for k in cfg.keys() if k not in exclude_keys})
+                    return _hydra_instantiate(base_cfg, **overrides)
+                return _hydra_instantiate(cfg, **overrides)
+            return node.instantiate(overrides)
+        return node.instantiate(None)
 
     return _factory
 
 
-def _fast_resolve_cfg_value(val: Any, convert_all: bool = False) -> Any:
-    """Resolve an OmegaConf value directly without full ``to_container`` + ``OmegaConf.merge``."""
+def _prepare_cfg_value_node(val: Any, convert_mode: str = "none") -> Tuple[Any, bool]:
+    """Build a pure call-tree representation for a ``DictConfig`` value without invoking targets."""
     if isinstance(val, DictConfig):
         if "_target_" in val:
-            return _fast_instantiate_dictconfig(val, None)
-        if not convert_all:
+            return _prepare_dictconfig_node(val, None), True
+        if convert_mode == "none":
             raise ValueError("nested non-target DictConfig")
-        return {k: _fast_resolve_cfg_value(val[k], convert_all=True) for k in val.keys()}
+        if convert_mode in ("partial", "object") and _is_structured_dictconfig(val):
+            raise ValueError("structured DictConfig under partial/object")
+        return {k: _prepare_cfg_value_node(val[k], convert_mode=convert_mode)[0] for k in val.keys()}, True
     if isinstance(val, ListConfig):
-        return [_fast_resolve_cfg_value(val[i], convert_all=convert_all) for i in range(len(val))]
-    return val
+        if convert_mode == "none":
+            lc_items: List[Any] = []
+            for i in range(len(val)):
+                elem = val[i]
+                if isinstance(elem, (DictConfig, dict)):
+                    raise ValueError("dict/DictConfig inside ListConfig under _convert_='none'")
+                cv, _ = _prepare_cfg_value_node(elem, convert_mode="none")
+                lc_items.append(cv)
+            return _ListConfigNode(tuple(lc_items)), True
+        return [_prepare_cfg_value_node(val[i], convert_mode=convert_mode)[0] for i in range(len(val))], True
+    t = type(val)
+    if val is None or t is int or t is float or t is str or t is bool:
+        return val, False
+    return val, True
 
 
-def _fast_instantiate_dictconfig(cfg: DictConfig, overrides: Optional[Dict[str, Any]]) -> Any:
+def _prepare_dictconfig_node(cfg: DictConfig, overrides: Optional[Dict[str, Any]]) -> _CallNode:
+    """Validate and prepare a ``_CallNode`` tree from ``cfg`` WITHOUT executing any target callable."""
     keys = list(cfg.keys())
     target = cfg["_target_"]
     if not isinstance(target, str) or not target:
         raise ValueError("non-string _target_")
-    convert_all = False
+    convert_mode = "none"
     for k in keys:
         if not isinstance(k, str):
             raise ValueError("non-string key")
@@ -185,21 +346,20 @@ def _fast_instantiate_dictconfig(cfg: DictConfig, overrides: Optional[Dict[str, 
             cv_mode = str(cfg[k]).lower()
             if cv_mode not in _ALLOWED_CONVERT_VALUES:
                 raise ValueError("unsupported _convert_")
-            convert_all = cv_mode == "all"
+            convert_mode = cv_mode
             continue
         if k.startswith("_") and k not in ("_target_", "_recursive_"):
             raise ValueError("special hydra key")
     target_fn = locate_cached(target)
-    kwargs: Dict[str, Any] = {}
+    items: List[Tuple[str, Any, bool]] = []
     for k in keys:
         if k in ("_target_", "_recursive_", "_convert_"):
             continue
         if overrides and k in overrides:
             continue
-        kwargs[k] = _fast_resolve_cfg_value(cfg[k], convert_all=convert_all)
-    if overrides:
-        kwargs.update(overrides)
-    return target_fn(**kwargs)
+        cv, dyn = _prepare_cfg_value_node(cfg[k], convert_mode=convert_mode)
+        items.append((k, cv, dyn))
+    return _CallNode(target, target_fn, tuple(items))
 
 
 def fast_instantiate(cfg: Any, **overrides: Any) -> Any:
@@ -207,11 +367,24 @@ def fast_instantiate(cfg: Any, **overrides: Any) -> Any:
 
     Reads ``cfg`` live on every call (safe even if ``cfg`` is mutated in place) while skipping
     Hydra's deepcopy/merge/locate overhead. Falls back transparently to ``hydra.utils.instantiate``
-    for any advanced directive or error.
+    for advanced directives, interpolation-dependent overrides, or preparation errors; never
+    catches or double-invokes target constructor exceptions.
     """
     if isinstance(cfg, DictConfig) and "_target_" in cfg:
-        try:
-            return _fast_instantiate_dictconfig(cfg, overrides if overrides else None)
-        except Exception:
-            pass
+        can_fast = True
+        if overrides:
+            if _overrides_need_hydra(overrides):
+                can_fast = False
+            else:
+                interp_roots, has_complex_interp = _scan_interpolations(cfg)
+                if has_complex_interp or (interp_roots and bool(interp_roots & overrides.keys())):
+                    can_fast = False
+        if can_fast:
+            node: Optional[_CallNode] = None
+            try:
+                node = _prepare_dictconfig_node(cfg, overrides if overrides else None)
+            except Exception:
+                node = None
+            if node is not None:
+                return node.instantiate(overrides if overrides else None)
     return _hydra_instantiate(cfg, **overrides)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import geopandas as gpd
@@ -155,7 +154,9 @@ def set_cached_projection(path_on_disk: str, projection_system: str) -> None:
 def fast_read_gpkg_projection(path_on_disk: str) -> Optional[str]:
     """Read ``projectedCoordSystem`` directly from GPKG SQLite ``meta`` table without opening GDAL."""
     try:
-        conn = sqlite3.connect(f"file:{path_on_disk}?mode=ro", uri=True)
+        from nuplan._fast.sqlite import connect_sqlite_ro
+
+        conn = connect_sqlite_ro(path_on_disk, immutable=False)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'projectedCoordSystem' LIMIT 1").fetchone()
             if row is not None and row[0]:
@@ -511,6 +512,8 @@ def fast_distance_to_nearest_map_object(point: Point2D, surfaces: VectorLayer) -
             return res
         surfaces = surfaces.to_gdf()
     fids = get_fid_array(surfaces)
+    if len(fids) == 0:
+        raise ValueError("Cannot compute nearest map object for an empty vector layer")
     if math.isfinite(px) and math.isfinite(py):
         cpp, cap = get_layer_geos_index(surfaces)
         if cap is not None:

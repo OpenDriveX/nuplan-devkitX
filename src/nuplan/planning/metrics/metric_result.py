@@ -29,12 +29,18 @@ def _normalize_fast_scalar(val: Any) -> Any:
     return val
 
 
+_NATIVE_ARRAY_DTYPES = (np.dtype(np.float64), np.dtype(np.int64), np.dtype(np.bool_))
+_NATIVE_SCALAR_TYPES = (np.float64, np.int64, np.bool_)
+
+
 def _normalize_fast_sequence(vals: Any) -> Any:
-    """Convert NumPy arrays or lists of NumPy scalars to native Python lists."""
+    """Convert 64-bit NumPy arrays/lists to native Python lists while preserving narrower dtypes (e.g. float32)."""
     if vals is None:
         return None
     if isinstance(vals, np.ndarray):
-        return vals.tolist()
+        if vals.dtype in _NATIVE_ARRAY_DTYPES:
+            return vals.tolist()
+        return vals
     if type(vals) is list:
         if not vals:
             return vals
@@ -44,8 +50,8 @@ def _normalize_fast_sequence(vals: Any) -> Any:
             if len(vals) == 1 or type(vals[-1]) is t0:
                 if all(type(v) is t0 for v in vals):
                     return vals
-        if isinstance(vals[0], np.generic):
-            return [v.item() if isinstance(v, np.generic) else v for v in vals]
+        if t0 in _NATIVE_SCALAR_TYPES:
+            return [v.item() if type(v) in _NATIVE_SCALAR_TYPES else v for v in vals]
     return vals
 
 

@@ -73,22 +73,29 @@ class MetricFileCallback(AbstractMainCallback):
                 continue
 
             if fast_aggregator is not None and not s3_dir:
-                delete_files = self._delete_scenario_metric_files
-
                 def _read_local_bytes(path: pathlib.Path) -> bytes:
-                    data = path.read_bytes()
-                    if delete_files:
-                        os.unlink(path)
-                    return data
+                    return path.read_bytes()
 
                 if len(valid_files) >= 16:
                     n_io = min(8, os.cpu_count() or 4, len(valid_files))
                     with concurrent.futures.ThreadPoolExecutor(max_workers=n_io) as io_pool:
-                        for raw in io_pool.map(_read_local_bytes, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))):
+                        for raw in io_pool.map(
+                            _read_local_bytes, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))
+                        ):
                             fast_aggregator.add_records(pickle.loads(raw))
+                        # Defer unlinking until every temp file has been read, unpickled, and aggregated.
+                        if self._delete_scenario_metric_files:
+                            list(
+                                io_pool.map(
+                                    os.unlink, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))
+                                )
+                            )
                 else:
                     for scenario_metric_file in valid_files:
                         fast_aggregator.add_records(pickle.loads(_read_local_bytes(scenario_metric_file)))
+                    if self._delete_scenario_metric_files:
+                        for scenario_metric_file in valid_files:
+                            os.unlink(scenario_metric_file)
             else:
                 for scenario_metric_file in valid_files:
                     json_dataframe = read_pickle(scenario_metric_file)

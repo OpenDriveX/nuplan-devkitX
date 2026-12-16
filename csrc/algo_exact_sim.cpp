@@ -2028,11 +2028,10 @@ PyObject* py_create_path_from_se2_c(PyObject* /*self*/, PyObject* args) {
     if (!needs_unwrap) {
         for (Py_ssize_t i = 1; i < m; ++i) {
             if (h_arr[i] == 0.0 && std::signbit(h_arr[i])) {
-                h_arr[i] = 0.0;
-                PyObject* zero_f = PyFloat_FromDouble(0.0);
-                if (zero_f) {
-                    PyList_SetItem(h_list, i, zero_f);
-                }
+                // Keep raw h_arr / h_list -0.0 sign bits intact for lazy ProgressStateSE2
+                // materialization; delegate +0.0 canonicalization of unwrapped headings to np.unwrap.
+                needs_unwrap = true;
+                break;
             }
         }
     }

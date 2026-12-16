@@ -14,7 +14,8 @@ import math
 import os
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
+import weakref
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 import geopandas as gpd
 import numpy as np
@@ -22,6 +23,8 @@ import numpy.typing as npt
 import pandas as pd
 import shapely
 import shapely.geometry as geom
+
+from nuplan._fast.sqlite import connect_sqlite_ro
 
 _DRIVABLE_SUBLAYERS: Tuple[str, ...] = (
     "road_segments",
@@ -72,6 +75,12 @@ class _LazyGpkgLayerBase:
     def __getitem__(self, key: Any) -> Any:
         return self.to_gdf()[key]
 
+    def __contains__(self, key: Any) -> bool:
+        return key in self.to_gdf()
+
+    def __iter__(self) -> Any:
+        return iter(self.to_gdf())
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
@@ -88,10 +97,12 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         geom_col: str,
         rtree_table: Optional[str],
     ) -> None:
-        self._backend = backend
+        # Weak reference breaks _LazyGpkgMapBackend._layers <-> _LazyGpkgLayer reference cycle.
+        self._backend_ref: "weakref.ReferenceType[_LazyGpkgMapBackend]" = weakref.ref(backend)
         self._layer_name = layer_name
         self._geom_col = geom_col
         self._rtree_table = rtree_table
+        self._lock = threading.RLock()
         self._pk_col: Optional[str] = None
         self._non_geom_cols: Optional[List[str]] = None
 
@@ -120,71 +131,90 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         self._rtree_miny: Optional[npt.NDArray[np.float32]] = None
         self._rtree_maxy: Optional[npt.NDArray[np.float32]] = None
 
+    @property
+    def _backend(self) -> "_LazyGpkgMapBackend":
+        backend = self._backend_ref()
+        if backend is None:
+            raise RuntimeError("Lazy GPKG backend has been closed and reclaimed")
+        return backend
+
     def _ensure_schema(self) -> Tuple[str, List[str]]:
-        if self._pk_col is not None and self._non_geom_cols is not None:
-            return self._pk_col, self._non_geom_cols
-        conn = self._backend._get_conn()
-        info = conn.execute(f'PRAGMA table_info("{self._layer_name}")').fetchall()
-        pk_col: Optional[str] = None
-        non_geom: List[str] = []
-        for row in info:
-            cname = str(row[1])
-            is_pk = int(row[5])
-            if is_pk == 1 and pk_col is None:
-                pk_col = cname
-            if cname != self._geom_col:
-                non_geom.append(cname)
-        if pk_col is None:
-            pk_col = non_geom[0] if non_geom else "fid"
-        self._pk_col = pk_col
-        self._non_geom_cols = non_geom
-        return pk_col, non_geom
+        pk_col = self._pk_col
+        non_geom = self._non_geom_cols
+        if pk_col is not None and non_geom is not None:
+            return pk_col, non_geom
+        with self._lock:
+            if self._pk_col is not None and self._non_geom_cols is not None:
+                return self._pk_col, self._non_geom_cols
+            conn = self._backend._get_conn()
+            info = conn.execute(f'PRAGMA table_info("{self._layer_name}")').fetchall()
+            pk_found: Optional[str] = None
+            non_geom_list: List[str] = []
+            for row in info:
+                cname = str(row[1])
+                is_pk = int(row[5])
+                if is_pk == 1 and pk_found is None:
+                    pk_found = cname
+                if cname != self._geom_col:
+                    non_geom_list.append(cname)
+            if pk_found is None:
+                pk_found = non_geom_list[0] if non_geom_list else "fid"
+            self._non_geom_cols = non_geom_list
+            self._pk_col = pk_found
+            return pk_found, non_geom_list
 
     def _ensure_meta(self) -> None:
         if self._meta_loaded:
             return
-        pk_col, non_geom = self._ensure_schema()
-        conn = self._backend._get_conn()
-        # Put pk_col first if not already first.
-        select_cols = [pk_col] + [c for c in non_geom if c != pk_col]
-        sql_cols = ", ".join(f'"{c}"' for c in select_cols)
-        rows = conn.execute(f'SELECT {sql_cols} FROM "{self._layer_name}" ORDER BY "{pk_col}"').fetchall()
-        n = len(rows)
-        if n == 0:
-            self._pk_ints = []
-            self._fids = []
-            self._fid_to_pos = {}
-            self._pk_to_pos = {}
-            self._cols = {c: [] for c in select_cols}
-            self._cols["fid"] = self._fids
-            self._meta_loaded = True
-            return
+        with self._lock:
+            if self._meta_loaded:
+                return
+            pk_col, non_geom = self._ensure_schema()
+            conn = self._backend._get_conn()
+            # Put pk_col first if not already first.
+            select_cols = [pk_col] + [c for c in non_geom if c != pk_col]
+            sql_cols = ", ".join(f'"{c}"' for c in select_cols)
+            rows = conn.execute(f'SELECT {sql_cols} FROM "{self._layer_name}" ORDER BY "{pk_col}"').fetchall()
+            n = len(rows)
+            if n == 0:
+                self._pk_ints = []
+                self._fids = []
+                self._fid_to_pos = {}
+                self._pk_to_pos = {}
+                self._cols = {c: [] for c in select_cols}
+                self._cols["fid"] = self._fids
+                self._meta_loaded = True
+                return
 
-        col_tuples = list(zip(*rows))
-        pk_ints = [int(v) for v in col_tuples[0]]
-        fids = [str(v) for v in pk_ints]
-        self._pk_ints = pk_ints
-        self._fids = fids
-        self._fid_to_pos = {fid: i for i, fid in enumerate(fids)}
-        self._pk_to_pos = {pk: i for i, pk in enumerate(pk_ints)}
-        cols: Dict[str, List[Any]] = {}
-        for idx, cname in enumerate(select_cols):
-            if cname == pk_col:
-                cols[cname] = fids if cname == "fid" else list(col_tuples[idx])
-            else:
-                cols[cname] = list(col_tuples[idx])
-        cols["fid"] = fids
-        self._cols = cols
-        self._meta_loaded = True
+            col_tuples = list(zip(*rows))
+            pk_ints = [int(v) for v in col_tuples[0]]
+            fids = [str(v) for v in pk_ints]
+            self._pk_ints = pk_ints
+            self._fids = fids
+            self._fid_to_pos = {fid: i for i, fid in enumerate(fids)}
+            self._pk_to_pos = {pk: i for i, pk in enumerate(pk_ints)}
+            cols: Dict[str, List[Any]] = {}
+            for idx, cname in enumerate(select_cols):
+                if cname == pk_col:
+                    cols[cname] = fids if cname == "fid" else list(col_tuples[idx])
+                else:
+                    cols[cname] = list(col_tuples[idx])
+            cols["fid"] = fids
+            self._cols = cols
+            self._meta_loaded = True
 
     def __len__(self) -> int:
         self._ensure_meta()
         return len(self._pk_ints)
 
     def to_gdf(self) -> gpd.GeoDataFrame:
-        if self._gdf_cache is None:
-            self._gdf_cache = self._backend._load_full_gdf(self._layer_name)
-        return self._gdf_cache
+        gdf = self._gdf_cache
+        if gdf is not None:
+            return gdf
+        with self._lock:
+            if self._gdf_cache is None:
+                self._gdf_cache = self._backend._load_full_gdf(self._layer_name)
+            return self._gdf_cache
 
     def has_value(self, column_label: str, key: Any) -> bool:
         self._ensure_meta()
@@ -292,8 +322,12 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
             # 3D or exotic geometry: fall back to GeoDataFrame geometry for this row.
             gdf = self.to_gdf()
             g = gdf.loc[str(pk_int)].geometry
-        self._geom_by_pk[pk_int] = g
-        return g
+        with self._lock:
+            existing = self._geom_by_pk.get(pk_int)
+            if existing is not None:
+                return existing
+            self._geom_by_pk[pk_int] = g
+            return g
 
     def get_geoms_by_pks(self, pks: Sequence[int]) -> List[Any]:
         missing = [pk for pk in pks if pk not in self._geom_by_pk]
@@ -317,11 +351,15 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
                 decoded = self._backend.decode_blobs_batch(fetched_blobs)
                 if decoded is None:
                     gdf = self.to_gdf()
-                    for pk_val in fetched_pks:
-                        self._geom_by_pk[pk_val] = gdf.loc[str(pk_val)].geometry
+                    with self._lock:
+                        for pk_val in fetched_pks:
+                            if pk_val not in self._geom_by_pk:
+                                self._geom_by_pk[pk_val] = gdf.loc[str(pk_val)].geometry
                 else:
-                    for pk_val, g in zip(fetched_pks, decoded):
-                        self._geom_by_pk[pk_val] = g
+                    with self._lock:
+                        for pk_val, g in zip(fetched_pks, decoded):
+                            if pk_val not in self._geom_by_pk:
+                                self._geom_by_pk[pk_val] = g
         return [self._geom_by_pk.get(pk) for pk in pks]
 
     def get_geom_by_pos(self, pos: int) -> Any:
@@ -363,36 +401,44 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         return None
 
     def _prepare_geom(self, pk: int, g: Any) -> Any:
-        if pk not in self._prepared_pks:
-            shapely.prepare(g)
-            self._prepared_pks.add(pk)
+        if pk in self._prepared_pks:
+            return g
+        with self._lock:
+            if pk not in self._prepared_pks:
+                shapely.prepare(g)
+                self._prepared_pks.add(pk)
         return g
 
     def _ensure_rtree(self) -> bool:
         if self._rtree_loaded:
             return self._rtree_ids is not None
-        self._rtree_loaded = True
-        if self._rtree_table is None:
-            return False
-        conn = self._backend._get_conn()
-        rows = conn.execute(
-            f'SELECT id, minx, maxx, miny, maxy FROM "{self._rtree_table}" ORDER BY id'
-        ).fetchall()
-        if not rows:
-            self._rtree_ids = np.empty(0, dtype=np.int64)
-            empty_f = np.empty(0, dtype=np.float32)
-            self._rtree_minx = empty_f
-            self._rtree_maxx = empty_f
-            self._rtree_miny = empty_f
-            self._rtree_maxy = empty_f
+        with self._lock:
+            if self._rtree_loaded:
+                return self._rtree_ids is not None
+            if self._rtree_table is None:
+                self._rtree_loaded = True
+                return False
+            conn = self._backend._get_conn()
+            rows = conn.execute(
+                f'SELECT id, minx, maxx, miny, maxy FROM "{self._rtree_table}" ORDER BY id'
+            ).fetchall()
+            if not rows:
+                empty_f = np.empty(0, dtype=np.float32)
+                self._rtree_minx = empty_f
+                self._rtree_maxx = empty_f
+                self._rtree_miny = empty_f
+                self._rtree_maxy = empty_f
+                self._rtree_ids = np.empty(0, dtype=np.int64)
+                self._rtree_loaded = True
+                return True
+            cols = list(zip(*rows))
+            self._rtree_minx = np.asarray(cols[1], dtype=np.float32)
+            self._rtree_maxx = np.asarray(cols[2], dtype=np.float32)
+            self._rtree_miny = np.asarray(cols[3], dtype=np.float32)
+            self._rtree_maxy = np.asarray(cols[4], dtype=np.float32)
+            self._rtree_ids = np.asarray(cols[0], dtype=np.int64)
+            self._rtree_loaded = True
             return True
-        cols = list(zip(*rows))
-        self._rtree_ids = np.asarray(cols[0], dtype=np.int64)
-        self._rtree_minx = np.asarray(cols[1], dtype=np.float32)
-        self._rtree_maxx = np.asarray(cols[2], dtype=np.float32)
-        self._rtree_miny = np.asarray(cols[3], dtype=np.float32)
-        self._rtree_maxy = np.asarray(cols[4], dtype=np.float32)
-        return True
 
     def _rtree_pks_wgs(self, lon0: float, lat0: float, lon1: float, lat1: float) -> Optional[List[int]]:
         if not self._ensure_rtree():
@@ -607,10 +653,17 @@ class _LazyDrivableAreaLayer(_LazyGpkgLayerBase):
     """Composite lazy layer matching ``pd.concat([road_segments, intersections, generic_drivable_areas, carpark_areas])``."""
 
     def __init__(self, backend: "_LazyGpkgMapBackend", sublayers: Tuple[_LazyGpkgLayer, ...]) -> None:
-        self._backend = backend
+        self._backend_ref: "weakref.ReferenceType[_LazyGpkgMapBackend]" = weakref.ref(backend)
         self._sublayers = sublayers
         self._last_hit_geom: Any = None
         self._gdf_cache: Optional[gpd.GeoDataFrame] = None
+
+    @property
+    def _backend(self) -> "_LazyGpkgMapBackend":
+        backend = self._backend_ref()
+        if backend is None:
+            raise RuntimeError("Lazy GPKG backend has been closed and reclaimed")
+        return backend
 
     def __len__(self) -> int:
         return sum(len(sub) for sub in self._sublayers)
@@ -742,6 +795,36 @@ class _LazyDrivableAreaLayer(_LazyGpkgLayerBase):
         return cast(npt.NDArray[np.float64], out)
 
 
+_PROJ_CREATE_LOCK = threading.Lock()
+
+
+def _utm_pipeline_for_crs(proj_crs: str) -> Optional[str]:
+    low_crs = proj_crs.strip().lower()
+    if low_crs.startswith("epsg:"):
+        try:
+            code = int(low_crs[5:])
+        except ValueError:
+            code = -1
+        if 32601 <= code <= 32660:
+            return f"+proj=utm +zone={code - 32600} +datum=WGS84 +units=m +no_defs"
+        if 32701 <= code <= 32760:
+            return f"+proj=utm +zone={code - 32700} +south +datum=WGS84 +units=m +no_defs"
+    return None
+
+
+def _make_transformers(proj_crs: str, utm_pipe: Optional[str]) -> Tuple[Any, Any]:
+    import pyproj
+
+    if utm_pipe is not None:
+        tr_fwd = pyproj.Transformer.from_pipeline(utm_pipe)
+        tr_inv = pyproj.Transformer.from_pipeline(f"+proj=pipeline +step +inv {utm_pipe}")
+        return tr_fwd, tr_inv
+    with _PROJ_CREATE_LOCK:
+        tr_fwd = pyproj.Transformer.from_crs("EPSG:4326", proj_crs, always_xy=True)
+        tr_inv = pyproj.Transformer.from_crs(proj_crs, "EPSG:4326", always_xy=True)
+        return tr_fwd, tr_inv
+
+
 class _LazyGpkgMapBackend:
     """Process-local, fork-safe and thread-safe lazy SQLite backend for one ``map.gpkg`` file."""
 
@@ -757,38 +840,99 @@ class _LazyGpkgMapBackend:
         tr_inv: Any,
         immutable: bool = False,
         affine_inv: Optional[Tuple[float, float, float, float, float, float, float, float, float, float, float, float]] = None,
+        utm_pipe: Optional[str] = None,
     ) -> None:
         self._path_on_disk = path_on_disk
         self._maps_db = maps_db
         self._location = location
         self._projection_system = projection_system
+        self._utm_pipe = utm_pipe
         self._tables = tables
         self._geom_cols = geom_cols
-        self._tr_fwd = tr_fwd
-        self._tr_inv = tr_inv
         self._immutable = immutable
         # (ux0, uy0, ux1, uy1, a0, a1, a2, b0, b1, b2, pad_lon, pad_lat)
         self._affine_inv = affine_inv
         self._tls = threading.local()
+        self._conn_lock = threading.Lock()
+        self._open_conns: List[sqlite3.Connection] = []
+        self._conn_gen: int = 0
+        self._layers_lock = threading.RLock()
+        # Strong dict keeps hot R-tree & decoded geometry caches alive across repeated queries;
+        # layers hold only a weakref back to backend so zero reference cycle exists.
         self._layers: Dict[str, _LazyGpkgLayerBase] = {}
 
+        # Seed creating thread's thread-local pyproj transformers (PROJ contexts are not thread-safe).
+        self._seed_thread_transformers(tr_fwd, tr_inv)
+
+    def _seed_thread_transformers(self, tr_fwd: Any, tr_inv: Any) -> Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]:
         def _transform_xy(xy: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
             if len(xy) == 0:
                 return xy
             xs, ys = tr_fwd.transform(xy[:, 0], xy[:, 1])
             return np.column_stack((xs, ys))
 
-        self._tf_xy = _transform_xy
+        self._tls.proj_state = (tr_fwd, tr_inv, _transform_xy)
+        return _transform_xy
+
+    def _get_proj_state(self) -> Tuple[Any, Any, Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]]:
+        st = getattr(self._tls, "proj_state", None)
+        if st is not None:
+            return cast(Tuple[Any, Any, Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]], st)
+        tr_fwd, tr_inv = _make_transformers(self._projection_system, self._utm_pipe)
+        tf_xy = self._seed_thread_transformers(tr_fwd, tr_inv)
+        return tr_fwd, tr_inv, tf_xy
 
     def _get_conn(self) -> sqlite3.Connection:
         pid = os.getpid()
+        gen = self._conn_gen
         state = getattr(self._tls, "conn_state", None)
-        if state is not None and state[0] == pid:
-            return cast(sqlite3.Connection, state[1])
-        uri = f"file:{self._path_on_disk}?mode=ro&immutable=1" if self._immutable else f"file:{self._path_on_disk}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-        self._tls.conn_state = (pid, conn)
+        if state is not None and state[0] == pid and state[1] == gen:
+            return cast(sqlite3.Connection, state[2])
+        # Strictly owned by the calling thread; check_same_thread=False only allows close() /
+        # clear_lazy_gpkg_caches() to release OS file handles across threads (prevents WinError 32).
+        conn = connect_sqlite_ro(self._path_on_disk, immutable=self._immutable, check_same_thread=False)
+        with self._conn_lock:
+            cur_gen = self._conn_gen
+            if cur_gen != gen:
+                # close() raced with connect; bind to current generation so future close() still tracks it.
+                gen = cur_gen
+            self._open_conns.append(conn)
+        self._tls.conn_state = (pid, gen, conn)
         return conn
+
+    def _close_conns(self) -> None:
+        """Close all tracked SQLite connections across threads and invalidate TLS handles."""
+        with self._conn_lock:
+            self._conn_gen += 1
+            conns = self._open_conns
+            self._open_conns = []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close all tracked SQLite connections and clear cached layer wrappers."""
+        self._close_conns()
+        with self._layers_lock:
+            self._layers.clear()
+
+    def _reset_after_fork_child(self) -> None:
+        self._conn_lock = threading.Lock()
+        self._open_conns = []
+        self._conn_gen += 1
+        self._tls = threading.local()
+        self._layers_lock = threading.RLock()
+        for layer in list(self._layers.values()):
+            if isinstance(layer, _LazyGpkgLayer):
+                layer._lock = threading.RLock()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _load_full_gdf(self, layer_name: str) -> gpd.GeoDataFrame:
         return cast(gpd.GeoDataFrame, self._maps_db.load_vector_layer(self._location, layer_name))
@@ -803,26 +947,30 @@ class _LazyGpkgMapBackend:
         layer = self._layers.get(layer_name)
         if layer is not None:
             return layer
-        if layer_name == "drivable_area":
-            subs: List[_LazyGpkgLayer] = []
-            for sub_name in _DRIVABLE_SUBLAYERS:
-                sub_l = self.get_layer(sub_name)
-                if not isinstance(sub_l, _LazyGpkgLayer):
-                    return None
-                subs.append(sub_l)
-            layer = _LazyDrivableAreaLayer(self, tuple(subs))
+        with self._layers_lock:
+            layer = self._layers.get(layer_name)
+            if layer is not None:
+                return layer
+            if layer_name == "drivable_area":
+                subs: List[_LazyGpkgLayer] = []
+                for sub_name in _DRIVABLE_SUBLAYERS:
+                    sub_l = self.get_layer(sub_name)
+                    if not isinstance(sub_l, _LazyGpkgLayer):
+                        return None
+                    subs.append(sub_l)
+                layer = _LazyDrivableAreaLayer(self, tuple(subs))
+                self._layers[layer_name] = layer
+                return layer
+
+            info = self._geom_cols.get(layer_name)
+            if info is None or info[1] != 4326:
+                return None
+            geom_col, _ = info
+            rtree_name = f"rtree_{layer_name}_{geom_col}"
+            rtree_table = rtree_name if rtree_name in self._tables else None
+            layer = _LazyGpkgLayer(self, layer_name, geom_col, rtree_table)
             self._layers[layer_name] = layer
             return layer
-
-        info = self._geom_cols.get(layer_name)
-        if info is None or info[1] != 4326:
-            return None
-        geom_col, _ = info
-        rtree_name = f"rtree_{layer_name}_{geom_col}"
-        rtree_table = rtree_name if rtree_name in self._tables else None
-        layer = _LazyGpkgLayer(self, layer_name, geom_col, rtree_table)
-        self._layers[layer_name] = layer
-        return layer
 
     def utm_point_to_wgs_bbox(self, x: float, y: float) -> Tuple[float, float, float, float]:
         aff = self._affine_inv
@@ -832,7 +980,8 @@ class _LazyGpkgMapBackend:
             plon = aff[10]
             plat = aff[11]
             return (lon - plon, lat - plat, lon + plon, lat + plat)
-        lon, lat = self._tr_inv.transform(x, y)
+        _, tr_inv, _ = self._get_proj_state()
+        lon, lat = tr_inv.transform(x, y)
         # Pad by 2.5e-5 deg (~2-3 m) to safely cover SQLite R-tree float32 bounds rounding.
         eps = 2.5e-5
         return (lon - eps, lat - eps, lon + eps, lat + eps)
@@ -857,7 +1006,8 @@ class _LazyGpkgMapBackend:
                 max(l00, l10, l01, l11) + plon,
                 max(t00, t10, t01, t11) + plat,
             )
-        lons, lats = self._tr_inv.transform((x0, x1, x0, x1), (y0, y0, y1, y1))
+        _, tr_inv, _ = self._get_proj_state()
+        lons, lats = tr_inv.transform((x0, x1, x0, x1), (y0, y0, y1, y1))
         span = max(abs(x1 - x0), abs(y1 - y0))
         # Covers float32 R-tree rounding + UTM-to-WGS84 box edge curvature sagitta.
         eps = max(3.0e-5, 2.0e-7 * span)
@@ -870,7 +1020,8 @@ class _LazyGpkgMapBackend:
         g_wgs = shapely.from_wkb(wkb)
         if shapely.has_z(g_wgs):
             return None
-        return shapely.transform(g_wgs, self._tf_xy)
+        _, _, tf_xy = self._get_proj_state()
+        return shapely.transform(g_wgs, tf_xy)
 
     def decode_blobs_batch(self, blobs: Sequence[bytes]) -> Optional[List[Any]]:
         if len(blobs) == 1:
@@ -885,16 +1036,50 @@ class _LazyGpkgMapBackend:
         geoms_wgs = shapely.from_wkb(wkbs)
         if bool(np.any(shapely.has_z(geoms_wgs))):
             return None
-        geoms_utm = shapely.transform(geoms_wgs, self._tf_xy)
+        _, _, tf_xy = self._get_proj_state()
+        geoms_utm = shapely.transform(geoms_wgs, tf_xy)
         return list(geoms_utm)
 
 
+_BACKEND_CACHE_LOCK = threading.RLock()
 _LAZY_BACKEND_CACHE: Dict[Tuple[int, str], Tuple[Any, _LazyGpkgMapBackend]] = {}
+_ALL_OPEN_BACKENDS: "weakref.WeakSet[_LazyGpkgMapBackend]" = weakref.WeakSet()
 
 
 def clear_lazy_gpkg_caches() -> None:
-    """Clear process-local lazy GPKG backends (called by ``clear_map_caches``)."""
+    """Clear process-local lazy GPKG backends and close all open SQLite handles."""
+    with _BACKEND_CACHE_LOCK:
+        _LAZY_BACKEND_CACHE.clear()
+        backends = list(_ALL_OPEN_BACKENDS)
+    for backend in backends:
+        backend.close()
+
+
+def _at_fork_before() -> None:
+    _BACKEND_CACHE_LOCK.acquire()
+    for backend in list(_ALL_OPEN_BACKENDS):
+        backend._close_conns()
+
+
+def _at_fork_after_in_parent() -> None:
+    _BACKEND_CACHE_LOCK.release()
+
+
+def _at_fork_after_in_child() -> None:
+    global _BACKEND_CACHE_LOCK, _PROJ_CREATE_LOCK
+    _BACKEND_CACHE_LOCK = threading.RLock()
+    _PROJ_CREATE_LOCK = threading.Lock()
     _LAZY_BACKEND_CACHE.clear()
+    for backend in list(_ALL_OPEN_BACKENDS):
+        backend._reset_after_fork_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_at_fork_before,
+        after_in_parent=_at_fork_after_in_parent,
+        after_in_child=_at_fork_after_in_child,
+    )
 
 
 def get_lazy_gpkg_backend(
@@ -909,21 +1094,21 @@ def get_lazy_gpkg_backend(
     if ident is None:
         return None
     key = (os.getpid(), path_on_disk)
-    entry = _LAZY_BACKEND_CACHE.get(key)
-    if entry is not None:
-        if entry[0] == ident:
-            return entry[1]
-        _LAZY_BACKEND_CACHE.pop(key, None)
+    with _BACKEND_CACHE_LOCK:
+        entry = _LAZY_BACKEND_CACHE.get(key)
+        if entry is not None:
+            if entry[0] == ident:
+                return entry[1]
+            old_backend = entry[1]
+            _LAZY_BACKEND_CACHE.pop(key, None)
+            old_backend.close()
 
     try:
-        import pyproj
-
         # Use SQLite immutable=1 only when no WAL/journal sidecar exists; avoids POSIX fcntl lock contention
         # across many concurrent read-only workers sharing the same map.gpkg inode.
         has_sidecar = (ident[5] is not None) or (ident[6] is not None)
         immutable = not has_sidecar
-        uri = f"file:{path_on_disk}?mode=ro&immutable=1" if immutable else f"file:{path_on_disk}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = connect_sqlite_ro(path_on_disk, immutable=immutable)
         try:
             tables = {
                 str(r[0])
@@ -955,43 +1140,22 @@ def get_lazy_gpkg_backend(
         finally:
             conn.close()
 
-        fwd_key = ("epsg:4326", proj_crs)
-        tr_fwd = transformer_cache.get(fwd_key)
-        inv_key = (proj_crs, "epsg:4326")
-        tr_inv = transformer_cache.get(inv_key)
-        if tr_fwd is None or tr_inv is None:
-            # Fast-path standard WGS84 UTM EPSG codes via proj pipeline (0-ULP identical to from_crs,
-            # avoids proj.db SQLite lock contention across 96 concurrent workers).
-            utm_pipe: Optional[str] = None
-            low_crs = proj_crs.strip().lower()
-            if low_crs.startswith("epsg:"):
-                try:
-                    code = int(low_crs[5:])
-                except ValueError:
-                    code = -1
-                if 32601 <= code <= 32660:
-                    utm_pipe = f"+proj=utm +zone={code - 32600} +datum=WGS84 +units=m +no_defs"
-                elif 32701 <= code <= 32760:
-                    utm_pipe = f"+proj=utm +zone={code - 32700} +south +datum=WGS84 +units=m +no_defs"
-            if tr_fwd is None:
-                tr_fwd = (
-                    pyproj.Transformer.from_pipeline(utm_pipe)
-                    if utm_pipe is not None
-                    else pyproj.Transformer.from_crs("EPSG:4326", proj_crs, always_xy=True)
-                )
-                transformer_cache[fwd_key] = tr_fwd
-            if tr_inv is None:
-                tr_inv = (
-                    pyproj.Transformer.from_pipeline(f"+proj=pipeline +step +inv {utm_pipe}")
-                    if utm_pipe is not None
-                    else pyproj.Transformer.from_crs(proj_crs, "EPSG:4326", always_xy=True)
-                )
-                transformer_cache[inv_key] = tr_inv
+        utm_pipe = _utm_pipeline_for_crs(proj_crs)
+        tr_fwd, tr_inv = _make_transformers(proj_crs, utm_pipe)
+        with _PROJ_CREATE_LOCK:
+            transformer_cache.setdefault(("epsg:4326", proj_crs), tr_fwd)
+            transformer_cache.setdefault((proj_crs, "epsg:4326"), tr_inv)
 
         affine_inv = None
         if wgs_ext is not None:
             lon_min, lat_min, lon_max, lat_max = wgs_ext
-            if lon_max > lon_min and lat_max > lat_min and (lon_max - lon_min) < 2.0 and (lat_max - lat_min) < 2.0:
+            if (
+                lon_max > lon_min
+                and lat_max > lat_min
+                and (lon_max - lon_min) < 2.0
+                and (lat_max - lat_min) < 2.0
+                and max(abs(lat_min), abs(lat_max)) <= 75.0
+            ):
                 margin_lon = 0.05 * (lon_max - lon_min) + 0.005
                 margin_lat = 0.05 * (lat_max - lat_min) + 0.005
                 lons_g = np.linspace(lon_min - margin_lon, lon_max + margin_lon, 9)
@@ -1004,25 +1168,35 @@ def get_lazy_gpkg_backend(
                     mat = np.column_stack((xs_f, ys_f, np.ones_like(xs_f)))
                     c_lon, _, _, _ = np.linalg.lstsq(mat, ll_f, rcond=None)
                     c_lat, _, _, _ = np.linalg.lstsq(mat, la_f, rcond=None)
-                    err_lon = float(np.max(np.abs(mat @ c_lon - ll_f)))
-                    err_lat = float(np.max(np.abs(mat @ c_lat - la_f)))
-                    # Safe inner UTM domain + conservative pad (3x max grid error + float32 R-tree eps).
-                    pad_lon = 3.0 * err_lon + 3.0e-5
-                    pad_lat = 3.0 * err_lat + 3.0e-5
-                    affine_inv = (
-                        float(np.min(xs_f)),
-                        float(np.min(ys_f)),
-                        float(np.max(xs_f)),
-                        float(np.max(ys_f)),
-                        float(c_lon[0]),
-                        float(c_lon[1]),
-                        float(c_lon[2]),
-                        float(c_lat[0]),
-                        float(c_lat[1]),
-                        float(c_lat[2]),
-                        pad_lon,
-                        pad_lat,
-                    )
+                    ux0, uy0 = float(np.min(xs_f)), float(np.min(ys_f))
+                    ux1, uy1 = float(np.max(xs_f)), float(np.max(ys_f))
+                    # Validate affine error directly over the full UTM domain box including all 4 corners.
+                    ux_g, uy_g = np.meshgrid(np.linspace(ux0, ux1, 9), np.linspace(uy0, uy1, 9))
+                    ux_v = ux_g.ravel()
+                    uy_v = uy_g.ravel()
+                    true_lon, true_lat = tr_inv.transform(ux_v, uy_v)
+                    if bool(np.all(np.isfinite(true_lon)) and np.all(np.isfinite(true_lat))):
+                        pred_lon = c_lon[0] * ux_v + c_lon[1] * uy_v + c_lon[2]
+                        pred_lat = c_lat[0] * ux_v + c_lat[1] * uy_v + c_lat[2]
+                        err_lon = float(np.max(np.abs(pred_lon - true_lon)))
+                        err_lat = float(np.max(np.abs(pred_lat - true_lat)))
+                        if err_lon <= 0.05 and err_lat <= 0.05:
+                            pad_lon = 4.0 * err_lon + 3.0e-5
+                            pad_lat = 4.0 * err_lat + 3.0e-5
+                            affine_inv = (
+                                ux0,
+                                uy0,
+                                ux1,
+                                uy1,
+                                float(c_lon[0]),
+                                float(c_lon[1]),
+                                float(c_lon[2]),
+                                float(c_lat[0]),
+                                float(c_lat[1]),
+                                float(c_lat[2]),
+                                pad_lon,
+                                pad_lat,
+                            )
 
         backend = _LazyGpkgMapBackend(
             path_on_disk=path_on_disk,
@@ -1035,8 +1209,15 @@ def get_lazy_gpkg_backend(
             tr_inv=tr_inv,
             immutable=immutable,
             affine_inv=affine_inv,
+            utm_pipe=utm_pipe,
         )
-        _LAZY_BACKEND_CACHE[key] = (ident, backend)
+        with _BACKEND_CACHE_LOCK:
+            existing = _LAZY_BACKEND_CACHE.get(key)
+            if existing is not None and existing[0] == ident:
+                backend.close()
+                return existing[1]
+            _LAZY_BACKEND_CACHE[key] = (ident, backend)
+            _ALL_OPEN_BACKENDS.add(backend)
         return backend
     except Exception:
         return None

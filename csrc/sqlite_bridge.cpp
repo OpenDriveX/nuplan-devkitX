@@ -293,18 +293,49 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
     if (!cur_id.has_wal && !cur_id.has_journal) {
         // Open with immutable=1 when no WAL/journal sidecar exists to eliminate POSIX fcntl
         // kernel lock contention across many concurrent read-only workers sharing the same DB.
+        std::string_view raw_path{log_file};
+        std::string norm_path;
+        norm_path.reserve(raw_path.size() + 8);
+#ifdef _WIN32
+        if (raw_path.size() >= 8 &&
+            (raw_path.substr(0, 8) == "\\\\?\\UNC\\" || raw_path.substr(0, 8) == "\\\\?\\unc\\")) {
+            norm_path = "//";
+            raw_path.remove_prefix(8);
+        } else if (raw_path.size() >= 4 && raw_path.substr(0, 4) == "\\\\?\\") {
+            raw_path.remove_prefix(4);
+        }
+        for (char c : raw_path) {
+            norm_path.push_back(c == '\\' ? '/' : c);
+        }
+#else
+        // Collapse POSIX leading multiple slashes (e.g. "//tmp/a.db" -> "/tmp/a.db") so SQLite
+        // never misinterprets the first path component as a URI authority.
+        while (raw_path.size() >= 2 && raw_path[0] == '/' && raw_path[1] == '/') {
+            raw_path.remove_prefix(1);
+        }
+        norm_path.assign(raw_path.data(), raw_path.size());
+#endif
         std::string uri;
-        uri.reserve(std::strlen(log_file) + 32);
+        uri.reserve(norm_path.size() + 36);
         uri += "file:";
-        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(log_file); *p != 0; ++p) {
-            if (*p == '%') {
+#ifdef _WIN32
+        if (norm_path.size() >= 2 && norm_path[0] == '/' && norm_path[1] == '/') {
+            // UNC share: //server/share/path -> file://server/share/path
+            // (leading // is already in norm_path)
+        } else if (norm_path.size() >= 2 && norm_path[1] == ':') {
+            // Drive path: C:/dir/a.db -> file:///C:/dir/a.db
+            uri += "///";
+        }
+#endif
+        for (unsigned char ch : norm_path) {
+            if (ch == '%') {
                 uri += "%25";
-            } else if (*p == '?') {
+            } else if (ch == '?') {
                 uri += "%3F";
-            } else if (*p == '#') {
+            } else if (ch == '#') {
                 uri += "%23";
             } else {
-                uri.push_back(static_cast<char>(*p));
+                uri.push_back(static_cast<char>(ch));
             }
         }
         uri += "?mode=ro&immutable=1";
@@ -2227,7 +2258,7 @@ PyObject* fetch_traffic_light_status_raw(
     // 60k+ std::string/std::vector entries across 600k rows when a worker only visits 1-2 scenarios from a DB.
     if (!entry->tl_loaded && entry->tl_direct_scans < 2 && n_toks > 0) {
         struct TlReq {
-            PyObject* tok_str;
+            std::vector<PyObject*> tok_strs;
             std::string blob;
             int64_t ts;
             bool has_ts;
@@ -2253,11 +2284,15 @@ PyObject* fetch_traffic_light_status_raw(
                 Py_DECREF(fast_tokens);
                 return nullptr;
             }
-            if (target_map.find(blob) != target_map.end()) continue;
+            auto existing_it = target_map.find(blob);
+            if (existing_it != target_map.end()) {
+                reqs[existing_it->second].tok_strs.push_back(t_str);
+                continue;
+            }
             auto lp_it = entry->lp_ts_by_token.find(blob);
             const size_t ridx = reqs.size();
             reqs.push_back(TlReq{
-                .tok_str = t_str,
+                .tok_strs = {t_str},
                 .blob = std::move(blob),
                 .ts = (lp_it != entry->lp_ts_by_token.end()) ? lp_it->second : 0,
                 .has_ts = (lp_it != entry->lp_ts_by_token.end()),
@@ -2313,11 +2348,18 @@ PyObject* fetch_traffic_light_status_raw(
         for (const auto& req : reqs) {
             if (!req.has_ts || req.rows.empty()) {
                 PyObject* empty_tup = PyTuple_New(0);
-                if (!empty_tup || PyDict_SetItem(res_dict, req.tok_str, empty_tup) != 0) {
-                    Py_XDECREF(empty_tup);
+                if (!empty_tup) {
                     Py_DECREF(res_dict);
                     Py_DECREF(fast_tokens);
                     return nullptr;
+                }
+                for (PyObject* t_str : req.tok_strs) {
+                    if (PyDict_SetItem(res_dict, t_str, empty_tup) != 0) {
+                        Py_DECREF(empty_tup);
+                        Py_DECREF(res_dict);
+                        Py_DECREF(fast_tokens);
+                        return nullptr;
+                    }
                 }
                 Py_DECREF(empty_tup);
                 continue;
@@ -2357,11 +2399,13 @@ PyObject* fetch_traffic_light_status_raw(
                 PyTuple_SET_ITEM(tup, static_cast<Py_ssize_t>(j), d);
             }
             Py_DECREF(ts_obj);
-            if (PyDict_SetItem(res_dict, req.tok_str, tup) != 0) {
-                Py_DECREF(tup);
-                Py_DECREF(res_dict);
-                Py_DECREF(fast_tokens);
-                return nullptr;
+            for (PyObject* t_str : req.tok_strs) {
+                if (PyDict_SetItem(res_dict, t_str, tup) != 0) {
+                    Py_DECREF(tup);
+                    Py_DECREF(res_dict);
+                    Py_DECREF(fast_tokens);
+                    return nullptr;
+                }
             }
             Py_DECREF(tup);
         }

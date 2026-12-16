@@ -206,7 +206,13 @@ class NuPlanMap(AbstractMap):
         """Inherited from superclass."""
         if is_fast_enabled():
             surfaces = self._get_fast_vector_map_layer(layer)
-            if surfaces is not None and (isinstance(surfaces, _LazyGpkgLayerBase) or len(surfaces) > 0):
+            if isinstance(surfaces, _LazyGpkgLayerBase):
+                res = surfaces.nearest_fid_dist_xy(float(point.x), float(point.y))
+                if res is not None:
+                    return res
+                if len(surfaces) > 0:
+                    return fast_distance_to_nearest_map_object(point, surfaces.to_gdf())
+            elif surfaces is not None and len(surfaces) > 0:
                 return fast_distance_to_nearest_map_object(point, surfaces)
 
         surfaces = self._get_vector_map_layer(layer)

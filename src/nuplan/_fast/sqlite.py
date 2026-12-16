@@ -92,6 +92,81 @@ def _file_identity(path: str) -> Optional[_FileIdent]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hdr_fp, wal_id, jrn_id, shm_fp)
 
 
+def build_sqlite_ro_uri(
+    path_on_disk: str,
+    *,
+    immutable: bool = False,
+    _is_windows: Optional[bool] = None,
+) -> str:
+    """Build a cross-platform SQLite ``file:`` URI for read-only opening.
+
+    Safely percent-encodes ``%``, ``?``, ``#``, and other reserved characters, collapses POSIX
+    leading ``//`` so SQLite never misinterprets the first directory as a URI authority, and
+    handles Windows drive paths, ``\\\\?\\`` extended-length paths, and UNC shares.
+    """
+    is_win = (os.name == "nt") if _is_windows is None else _is_windows
+    query = "mode=ro&immutable=1" if immutable else "mode=ro"
+    if is_win:
+        p = path_on_disk
+        if p.startswith("\\\\?\\UNC\\") or p.startswith("\\\\?\\unc\\"):
+            p = "\\\\" + p[8:]
+        elif p.startswith("\\\\?\\"):
+            p = p[4:]
+        if _is_windows is None:
+            p = os.path.abspath(p)
+        p_slash = p.replace("\\", "/")
+        if p_slash.startswith("//"):
+            # UNC share: //server/share/path -> file://server/share/path
+            rest = p_slash.lstrip("/")
+            slash_idx = rest.find("/")
+            if slash_idx > 0:
+                host = quote(rest[:slash_idx], safe="-._~:")
+                tail = quote(rest[slash_idx:], safe="/")
+                return f"file://{host}{tail}?{query}"
+            return f"file:///{quote(rest, safe='/')}?{query}"
+        if not p_slash.startswith("/"):
+            p_slash = "/" + p_slash
+        encoded = quote(p_slash, safe="/:")
+        return f"file://{encoded}?{query}"
+
+    p = path_on_disk if _is_windows is not None else os.path.abspath(path_on_disk)
+    if p.startswith("//"):
+        p = "/" + p.lstrip("/")
+    encoded = quote(p, safe="/")
+    return f"file:{encoded}?{query}"
+
+
+def connect_sqlite_ro(
+    path_on_disk: str,
+    *,
+    immutable: bool = False,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
+    """Open a SQLite database read-only with cross-platform URI encoding and safe fallbacks."""
+    abs_path = os.path.abspath(path_on_disk)
+    if immutable:
+        try:
+            return sqlite3.connect(
+                build_sqlite_ro_uri(abs_path, immutable=True),
+                uri=True,
+                check_same_thread=check_same_thread,
+            )
+        except sqlite3.OperationalError:
+            pass
+    try:
+        conn = sqlite3.connect(
+            build_sqlite_ro_uri(abs_path, immutable=False),
+            uri=True,
+            check_same_thread=check_same_thread,
+        )
+        conn.execute("PRAGMA query_only=ON;")
+        return conn
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(abs_path, check_same_thread=check_same_thread)
+        conn.execute("PRAGMA query_only=ON;")
+        return conn
+
+
 class _ThreadConnPool:
     """Per-thread bounded LRU SQLite read-only connection pool that closes FDs on thread exit."""
 
@@ -254,18 +329,7 @@ def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
         # only allows cross-thread teardown in clear_ro_connection_caches() / GC without error.
         # Use immutable=1 when no -wal/-journal sidecar exists (validated on every call via _file_identity)
         # to eliminate POSIX fcntl kernel lock contention across many concurrent read-only workers.
-        if not has_sidecar:
-            uri = f"file:{quote(abs_path, safe='/')}?mode=ro&immutable=1"
-            try:
-                conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            except sqlite3.OperationalError:
-                uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-                conn.execute("PRAGMA query_only=ON;")
-        else:
-            uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            conn.execute("PRAGMA query_only=ON;")
+        conn = connect_sqlite_ro(abs_path, immutable=not has_sidecar, check_same_thread=False)
         conn.execute("PRAGMA cache_size=-8192;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         if not has_sidecar:

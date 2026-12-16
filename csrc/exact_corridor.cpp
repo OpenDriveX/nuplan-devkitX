@@ -631,10 +631,23 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
     if (!(hw >= 0.0) || !std::isfinite(start_p) || !std::isfinite(end_p)) {
         return PyLong_FromLong(-1);
     }
-    ExactGeomSet gs;
-    if (!extract_py_geom_exact(geom_obj, gs)) {
-        return PyLong_FromLong(-1);
+    ExactGeomSet gs_owned;
+    const ExactGeomPathHits* hits_ptr = nullptr;
+    const ExactGeomSet* gs_ptr = nullptr;
+    if (PyCapsule_IsValid(geom_obj, kExactGeomPathHitsName)) {
+        hits_ptr = static_cast<const ExactGeomPathHits*>(
+            PyCapsule_GetPointer(geom_obj, kExactGeomPathHitsName));
+        if (hits_ptr == nullptr) {
+            return PyLong_FromLong(-1);
+        }
+        gs_ptr = &hits_ptr->gs;
+    } else {
+        if (!extract_py_geom_exact(geom_obj, gs_owned)) {
+            return PyLong_FromLong(-1);
+        }
+        gs_ptr = &gs_owned;
     }
+    const ExactGeomSet& gs = *gs_ptr;
 
     ScopedBuffer prog_buf, xy_buf;
     if (!prog_buf.acquire(prog_obj) || !xy_buf.acquire(xy_obj)) {
@@ -667,8 +680,15 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
         return PyLong_FromLong(-1);
     }
 
+    const bool use_hits = (hits_ptr != nullptr && hits_ptr->pre_ptr == pre_ptr);
+    auto check_intersects = [&]() noexcept -> bool {
+        return use_hits
+            ? geom_path_hits_intersects_slice_view(*hits_ptr, q_view)
+            : geomset_intersects_slice_view(gs, q_view);
+    };
+
     if (exact_mode != 0) {
-        return PyLong_FromLong(geomset_intersects_slice_view(gs, q_view) ? 1 : 0);
+        return PyLong_FromLong(check_intersects() ? 1 : 0);
     }
 
     // algo_exact: GEOS flat-cap round-join buffer is strictly inscribed in analytical round-join sectors
@@ -679,7 +699,7 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
         gs.maxy + kAlgoDisjointTol < q_view.miny || gs.miny - kAlgoDisjointTol > q_view.maxy) {
         return PyLong_FromLong(0);
     }
-    if (geomset_intersects_slice_view(gs, q_view)) {
+    if (check_intersects()) {
         // Interior hit fast-path for algo_exact: GEOS flat-cap round-join buffer strictly contains
         // every straight segment's shrunk core rectangle (hl - kShrink, hw - kShrink), unaffected by
         // circular arc tessellation (quad_segs=16). If gs intersects any shrunk segment core, GEOS
@@ -698,6 +718,18 @@ PyObject* py_corridor_path_intersects_geom_c(PyObject* /*self*/, PyObject* args)
             if (hits_shrunk_obb(q_view.extra_segs[i])) return PyLong_FromLong(1);
         }
         const PrecomputedPathSegments& pre_h = *q_view.base;
+        if (use_hits) {
+            if (q_view.seg_lo < q_view.seg_hi && !hits_ptr->hit_segs.empty()) {
+                auto it = std::lower_bound(hits_ptr->hit_segs.begin(), hits_ptr->hit_segs.end(), q_view.seg_lo);
+                for (; it != hits_ptr->hit_segs.end() && *it < q_view.seg_hi; ++it) {
+                    const Py_ssize_t k = *it;
+                    if (pre_h.seg_valid[k] && hits_shrunk_obb(pre_h.seg_obbs[k])) {
+                        return PyLong_FromLong(1);
+                    }
+                }
+            }
+            return PyLong_FromLong(-1);
+        }
         if (q_view.seg_lo < q_view.seg_hi) {
             const Py_ssize_t b0 = q_view.seg_lo / kBlockSegs;
             const Py_ssize_t b1 = (q_view.seg_hi - 1) / kBlockSegs;

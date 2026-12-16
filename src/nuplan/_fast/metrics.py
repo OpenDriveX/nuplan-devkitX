@@ -838,6 +838,17 @@ _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 
 
+class _BigIntMarker:
+    """Sentinel type key for arbitrary-precision Python ints outside signed int64."""
+
+
+def _sample_type_key(val: Any) -> type:
+    tv = type(val)
+    if tv is int and (val < _INT64_MIN or val > _INT64_MAX):
+        return _BigIntMarker
+    return tv
+
+
 def _resolve_concat_column_dtype(type_samples: Dict[type, Any], has_missing: bool) -> Any:
     """Resolve the exact pandas dtype produced by ``pd.concat`` of 1-row DataFrames for these value types."""
     key_types = tuple(sorted(type_samples.keys(), key=lambda t: (t.__module__, t.__qualname__)))
@@ -875,7 +886,7 @@ class _ColumnarMetricBuffer:
             for k, v in dataframe.items():
                 val = v[0] if type(v) is list else v
                 cols[k] = [val]
-                type_samples[k] = {type(val): val}
+                type_samples[k] = {_sample_type_key(val): val}
             self.n_rows = 1
             return
 
@@ -889,7 +900,7 @@ class _ColumnarMetricBuffer:
                 for k, v in dataframe.items():
                     val = v[0] if type(v) is list else v
                     cols[k].append(val)
-                    tv = type(val)
+                    tv = _sample_type_key(val)
                     ts = type_samples[k]
                     if tv not in ts:
                         ts[tv] = val
@@ -906,11 +917,11 @@ class _ColumnarMetricBuffer:
                 col_list = [math.nan] * n
                 col_list.append(val)
                 cols[k] = col_list
-                type_samples[k] = {type(val): val}
+                type_samples[k] = {_sample_type_key(val): val}
                 has_missing.add(k)
             else:
                 col_list.append(val)
-                tv = type(val)
+                tv = _sample_type_key(val)
                 ts = type_samples[k]
                 if tv not in ts:
                     ts[tv] = val
@@ -947,23 +958,14 @@ class _ColumnarMetricBuffer:
                 continue
 
             # Mixed types or missing-column NaNs: match upstream pd.concat dtype exactly
-            if type(None) in samples or list in samples:
-                target_dtype = _resolve_concat_column_dtype(samples, missing)
-            else:
-                target_dtype = _resolve_concat_column_dtype(samples, missing)
+            target_dtype = _resolve_concat_column_dtype(samples, missing)
 
-            if target_dtype == np.dtype(object):
+            if target_dtype == np.dtype(object) or _BigIntMarker in samples:
                 arr = np.empty(n, dtype=object)
                 arr[:] = vals
                 series_map[k] = pd.Series(arr, dtype=object)
             elif target_dtype == np.dtype("int64") and int in samples:
-                # Guard against arbitrary-precision Python ints overflowing int64
-                if all(isinstance(v, (bool, np.bool_, np.integer)) or (_INT64_MIN <= v <= _INT64_MAX) for v in vals):
-                    series_map[k] = np.asarray(vals, dtype=np.int64)
-                else:
-                    arr = np.empty(n, dtype=object)
-                    arr[:] = vals
-                    series_map[k] = pd.Series(arr, dtype=object)
+                series_map[k] = np.asarray(vals, dtype=np.int64)
             elif target_dtype == np.dtype("float64"):
                 series_map[k] = np.asarray(vals, dtype=np.float64)
             else:

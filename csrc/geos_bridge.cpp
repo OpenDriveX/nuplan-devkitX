@@ -1084,7 +1084,7 @@ inline void* make_point_geos(void* ctx, double x, double y) noexcept {
     return nullptr;
 }
 
-inline double point_aabb_dist_sq(double x, double y, double x0, double y0, double x1, double y1) noexcept {
+[[maybe_unused]] inline double point_aabb_dist_sq(double x, double y, double x0, double y0, double x1, double y1) noexcept {
     const double dx = (x < x0) ? (x0 - x) : ((x > x1) ? (x - x1) : 0.0);
     const double dy = (y < y0) ? (y0 - y) : ((y > y1) ? (y - y1) : 0.0);
     return dx * dx + dy * dy;

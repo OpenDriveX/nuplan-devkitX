@@ -178,10 +178,10 @@ struct AccelProfile {
 };
 
 // Dormand-Prince RK5(4) tableau constants (Hairer-Norsett-Wanner Table 5.2)
-constexpr double kC2 = 1.0 / 5.0;
-constexpr double kC3 = 3.0 / 10.0;
-constexpr double kC4 = 4.0 / 5.0;
-constexpr double kC5 = 8.0 / 9.0;
+[[maybe_unused]] constexpr double kC2 = 1.0 / 5.0;
+[[maybe_unused]] constexpr double kC3 = 3.0 / 10.0;
+[[maybe_unused]] constexpr double kC4 = 4.0 / 5.0;
+[[maybe_unused]] constexpr double kC5 = 8.0 / 9.0;
 
 inline constexpr double kA21 = rat(1.0, 5.0);
 inline constexpr double kA31 = rat(3.0, 40.0), kA32 = rat(9.0, 40.0);
