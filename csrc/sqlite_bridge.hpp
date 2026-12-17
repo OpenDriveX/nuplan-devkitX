@@ -115,4 +115,44 @@ PyObject* sample_ego_states_rows_raw(
     PyObject* sample_indexes_seq,
     int future);
 
+// Fast C++20 single-DB scenario discovery matching get_scenarios_from_db SQL semantics exactly.
+// Returns list of (token_bytes, timestamp_or_None, map_name_or_None, scenario_type_or_None),
+// or Py_None to fall back to Python SQL.
+PyObject* discover_scenarios_from_db_raw(
+    const char* log_file,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras);
+
+// GIL-free multi-threaded C++20 batch scenario discovery across local DB files.
+// Returns list of per-DB results in exact input order; each element is either
+// list[(token_hex_str, timestamp_or_None, map_name_or_None, scenario_type_or_None)]
+// or None if that DB failed and should fall back to Python.
+PyObject* discover_scenarios_batch_raw(
+    PyObject* db_paths_seq,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras,
+    int num_threads);
+
+// GIL-free multi-threaded C++20 batch scenario discovery returning a dict grouped by scenario_type
+// (replacing NULL with default_scenario_name) in exact DB & within-DB order:
+//   dict[scenario_type, list[(db_idx, token_hex_str, timestamp_or_None, map_name_or_None)]]
+// When equisample_per_type > 0, applies exact deterministic equisampling (lst[::max(n//k,1)][:k])
+// in C++ before allocating Python tuples. Returns Py_None if any DB failed.
+PyObject* discover_scenarios_grouped_raw(
+    PyObject* db_paths_seq,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras,
+    int num_threads,
+    const char* default_scenario_name,
+    Py_ssize_t equisample_per_type);
+
 }  // namespace nuplan_fast

@@ -7,6 +7,7 @@ import numpy as np
 from nuplan._fast.config import is_fast_enabled, is_math_exact_mode
 from nuplan._fast.exact_math import exact_quaternion_yaw
 from nuplan._fast.sqlite import (
+    discover_scenarios_from_db_fast,
     sample_ego_states_rows_fast,
     sample_lidarpc_tokens_in_window_fast,
     sample_lidarpcs_rows_fast,
@@ -881,6 +882,19 @@ def get_scenarios_from_db(
             This can be None if there are no matching rows in scenario_types table.
             If there are multiple matches, then one is selected from the set of allowable filter clauses at random.
     """
+    if is_fast_enabled():
+        fast_rows = discover_scenarios_from_db_fast(
+            log_file,
+            filter_tokens,
+            filter_types,
+            filter_map_names,
+            include_invalid_mission_goals,
+            include_cameras,
+        )
+        if fast_rows is not None:
+            yield from fast_rows  # type: ignore[misc]
+            return
+
     filter_clauses = []
     args: List[Union[str, bytearray]] = []
     if filter_types is not None:

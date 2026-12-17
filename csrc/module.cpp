@@ -279,6 +279,99 @@ NB_MODULE(_fast_sim_cpp, m) {
         nb::arg("sample_indexes"),
         nb::arg("future"),
         "Cached per-DB C++20 binary-search ego_pose index sampling.");
+    m.def(
+        "discover_scenarios_from_db_c",
+        [](const std::string& log_file,
+           nb::handle filter_tokens_bytes,
+           nb::handle filter_types,
+           nb::handle filter_map_names,
+           bool include_invalid_mission_goals,
+           bool include_cameras) -> nb::object {
+            PyObject* res = discover_scenarios_from_db_raw(
+                log_file.c_str(),
+                filter_tokens_bytes.ptr(),
+                filter_types.ptr(),
+                filter_map_names.ptr(),
+                include_invalid_mission_goals ? 1 : 0,
+                include_cameras ? 1 : 0);
+            if (!res) [[unlikely]] {
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(res);
+        },
+        nb::arg("log_file"),
+        nb::arg("filter_tokens_bytes").none(),
+        nb::arg("filter_types").none(),
+        nb::arg("filter_map_names").none(),
+        nb::arg("include_invalid_mission_goals"),
+        nb::arg("include_cameras"),
+        "Fast single-DB C++20 SQLite scenario discovery with exact SQLite semantics.");
+    m.def(
+        "discover_scenarios_batch_c",
+        [](nb::handle db_paths,
+           nb::handle filter_tokens_bytes,
+           nb::handle filter_types,
+           nb::handle filter_map_names,
+           bool include_invalid_mission_goals,
+           bool include_cameras,
+           int num_threads) -> nb::object {
+            PyObject* res = discover_scenarios_batch_raw(
+                db_paths.ptr(),
+                filter_tokens_bytes.ptr(),
+                filter_types.ptr(),
+                filter_map_names.ptr(),
+                include_invalid_mission_goals ? 1 : 0,
+                include_cameras ? 1 : 0,
+                num_threads);
+            if (!res) [[unlikely]] {
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(res);
+        },
+        nb::arg("db_paths"),
+        nb::arg("filter_tokens_bytes").none(),
+        nb::arg("filter_types").none(),
+        nb::arg("filter_map_names").none(),
+        nb::arg("include_invalid_mission_goals"),
+        nb::arg("include_cameras"),
+        nb::arg("num_threads"),
+        "GIL-free multi-threaded C++20 batch scenario discovery across local SQLite DB files.");
+    m.def(
+        "discover_scenarios_grouped_c",
+        [](nb::handle db_paths,
+           nb::handle filter_tokens_bytes,
+           nb::handle filter_types,
+           nb::handle filter_map_names,
+           bool include_invalid_mission_goals,
+           bool include_cameras,
+           int num_threads,
+           const std::string& default_scenario_name,
+           Py_ssize_t equisample_per_type) -> nb::object {
+            PyObject* res = discover_scenarios_grouped_raw(
+                db_paths.ptr(),
+                filter_tokens_bytes.ptr(),
+                filter_types.ptr(),
+                filter_map_names.ptr(),
+                include_invalid_mission_goals ? 1 : 0,
+                include_cameras ? 1 : 0,
+                num_threads,
+                default_scenario_name.c_str(),
+                equisample_per_type);
+            if (!res) [[unlikely]] {
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(res);
+        },
+        nb::arg("db_paths"),
+        nb::arg("filter_tokens_bytes").none(),
+        nb::arg("filter_types").none(),
+        nb::arg("filter_map_names").none(),
+        nb::arg("include_invalid_mission_goals"),
+        nb::arg("include_cameras"),
+        nb::arg("num_threads"),
+        nb::arg("default_scenario_name"),
+        nb::arg("equisample_per_type") = 0,
+        "GIL-free multi-threaded C++20 grouped scenario discovery with optional C++-side equisampling.");
 
     // -----------------------------------------------------------------------
     // Native typed nanobind + GIL-released pure C++20 compute kernels

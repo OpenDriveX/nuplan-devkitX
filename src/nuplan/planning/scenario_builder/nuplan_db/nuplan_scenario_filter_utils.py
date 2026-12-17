@@ -13,6 +13,8 @@ from typing import Callable, Dict, List, Optional, Set, Union, cast
 
 import numpy as np
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.sqlite import discover_scenarios_batch_fast
 from nuplan.common.actor_state.state_representation import Point2D
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
 from nuplan.common.utils.s3_utils import check_s3_path_exists, expand_s3_dir
@@ -20,7 +22,9 @@ from nuplan.database.nuplan_db.nuplan_scenario_queries import get_scenarios_from
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
     DEFAULT_SCENARIO_NAME,
+    ScenarioExtractionInfo,
     ScenarioMapping,
+    absolute_path_to_log_name,
     download_file_if_necessary,
 )
 from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import get_neighbor_vector_map
@@ -160,6 +164,16 @@ def discover_log_dbs(load_path: Union[List[str], str]) -> List[str]:
     return db_filenames
 
 
+def _validate_extraction_info(extraction_info: Optional[ScenarioExtractionInfo]) -> None:
+    """Validate subsample_ratio identically to ``NuPlanScenario.__init__``."""
+    if extraction_info is not None:
+        skip_rows = 1.0 / extraction_info.subsample_ratio
+        if abs(int(skip_rows) - skip_rows) > 1e-3:
+            raise ValueError(
+                f"Subsample ratio is not valid. Must resolve to an integer number of skipping rows, instead received {extraction_info.subsample_ratio}, which would skip {skip_rows} rows."
+            )
+
+
 def get_scenarios_from_db_file(params: GetScenariosFromDbFileParams) -> ScenarioDict:
     """
     Gets all of the scenarios present in a single sqlite db file that match the provided filter parameters.
@@ -169,6 +183,10 @@ def get_scenarios_from_db_file(params: GetScenariosFromDbFileParams) -> Scenario
     local_log_file_absolute_path = download_file_if_necessary(
         params.data_root, params.log_file_absolute_path, params.verbose
     )
+
+    use_fast_ctor = is_fast_enabled() and download_file_if_necessary is _ORIG_DOWNLOAD_FILE_IF_NECESSARY
+    log_name = absolute_path_to_log_name(local_log_file_absolute_path) if use_fast_ctor else ""
+    extraction_cache: Dict[str, Optional[ScenarioExtractionInfo]] = {}
 
     scenario_dict: ScenarioDict = {}
     for row in get_scenarios_from_db(
@@ -187,25 +205,53 @@ def get_scenarios_from_db_file(params: GetScenariosFromDbFileParams) -> Scenario
         if scenario_type not in scenario_dict:
             scenario_dict[scenario_type] = []
 
-        extraction_info = (
-            None if params.expand_scenarios else params.scenario_mapping.get_extraction_info(scenario_type)
-        )
+        if use_fast_ctor:
+            if scenario_type in extraction_cache:
+                extraction_info = extraction_cache[scenario_type]
+            else:
+                extraction_info = (
+                    None if params.expand_scenarios else params.scenario_mapping.get_extraction_info(scenario_type)
+                )
+                _validate_extraction_info(extraction_info)
+                extraction_cache[scenario_type] = extraction_info
 
-        scenario_dict[scenario_type].append(
-            NuPlanScenario(
-                data_root=params.data_root,
-                log_file_load_path=params.log_file_absolute_path,
-                initial_lidar_token=row["token"].hex(),
-                initial_lidar_timestamp=row["timestamp"],
-                scenario_type=scenario_type,
-                map_root=params.map_root,
-                map_version=params.map_version,
-                map_name=row["map_name"],
-                scenario_extraction_info=extraction_info,
-                ego_vehicle_parameters=params.vehicle_parameters,
-                sensor_root=params.sensor_root,
+            scenario_dict[scenario_type].append(
+                NuPlanScenario._from_discovered(
+                    data_root=params.data_root,
+                    log_file_load_path=params.log_file_absolute_path,
+                    resolved_log_file=local_log_file_absolute_path,
+                    log_name=log_name,
+                    initial_lidar_token=row["token"].hex(),
+                    initial_lidar_timestamp=row["timestamp"],
+                    scenario_type=scenario_type,
+                    map_root=params.map_root,
+                    map_version=params.map_version,
+                    map_name=row["map_name"],
+                    scenario_extraction_info=extraction_info,
+                    ego_vehicle_parameters=params.vehicle_parameters,
+                    sensor_root=params.sensor_root,
+                )
             )
-        )
+        else:
+            extraction_info = (
+                None if params.expand_scenarios else params.scenario_mapping.get_extraction_info(scenario_type)
+            )
+
+            scenario_dict[scenario_type].append(
+                NuPlanScenario(
+                    data_root=params.data_root,
+                    log_file_load_path=params.log_file_absolute_path,
+                    initial_lidar_token=row["token"].hex(),
+                    initial_lidar_timestamp=row["timestamp"],
+                    scenario_type=scenario_type,
+                    map_root=params.map_root,
+                    map_version=params.map_version,
+                    map_name=row["map_name"],
+                    scenario_extraction_info=extraction_info,
+                    ego_vehicle_parameters=params.vehicle_parameters,
+                    sensor_root=params.sensor_root,
+                )
+            )
 
     return scenario_dict
 
@@ -664,6 +710,78 @@ def get_scenarios_from_log_file(parameters: List[GetScenariosFromDbFileParams]) 
     :return: The extracted scenarios.
     """
     output_dict: ScenarioDict = {}
+    if is_fast_enabled() and len(parameters) >= 2 and _can_use_fast_discovery_hooks():
+        first = parameters[0]
+        if all(
+            p.filter_tokens == first.filter_tokens
+            and p.filter_types == first.filter_types
+            and p.filter_map_names == first.filter_map_names
+            and p.remove_invalid_goals == first.remove_invalid_goals
+            and p.include_cameras == first.include_cameras
+            and os.path.isfile(p.log_file_absolute_path)
+            for p in parameters
+        ):
+            abs_paths = [os.path.abspath(p.log_file_absolute_path) for p in parameters]
+            batch_rows = discover_scenarios_batch_fast(
+                abs_paths,
+                first.filter_tokens,
+                first.filter_types,
+                first.filter_map_names,
+                not first.remove_invalid_goals,
+                first.include_cameras,
+                num_threads=1,
+            )
+            if batch_rows is not None:
+                extraction_cache: Dict[tuple[int, bool, str], Optional[ScenarioExtractionInfo]] = {}
+                for parameter, rows in zip(parameters, batch_rows):
+                    if rows is None:
+                        this_dict = get_scenarios_from_db_file(parameter)
+                        for key, vals in this_dict.items():
+                            if key not in output_dict:
+                                output_dict[key] = vals
+                            else:
+                                output_dict[key] += vals
+                        continue
+                    if not rows:
+                        continue
+                    local_path = parameter.log_file_absolute_path
+                    log_name = absolute_path_to_log_name(local_path)
+                    sm_id = id(parameter.scenario_mapping)
+                    expand = parameter.expand_scenarios
+                    for tok_hex, ts, map_name, scen_type in rows:
+                        scenario_type = DEFAULT_SCENARIO_NAME if scen_type is None else scen_type
+                        cache_key = (sm_id, expand, scenario_type)
+                        if cache_key in extraction_cache:
+                            extraction_info = extraction_cache[cache_key]
+                        else:
+                            extraction_info = (
+                                None if expand else parameter.scenario_mapping.get_extraction_info(scenario_type)
+                            )
+                            _validate_extraction_info(extraction_info)
+                            extraction_cache[cache_key] = extraction_info
+
+                        scen = NuPlanScenario._from_discovered(
+                            data_root=parameter.data_root,
+                            log_file_load_path=local_path,
+                            resolved_log_file=local_path,
+                            log_name=log_name,
+                            initial_lidar_token=tok_hex,
+                            initial_lidar_timestamp=ts,  # type: ignore[arg-type]
+                            scenario_type=scenario_type,
+                            map_root=parameter.map_root,
+                            map_version=parameter.map_version,
+                            map_name=map_name,  # type: ignore[arg-type]
+                            scenario_extraction_info=extraction_info,
+                            ego_vehicle_parameters=parameter.vehicle_parameters,
+                            sensor_root=parameter.sensor_root,
+                        )
+                        lst = output_dict.get(scenario_type)
+                        if lst is None:
+                            output_dict[scenario_type] = [scen]
+                        else:
+                            lst.append(scen)
+                return [output_dict]
+
     for parameter in parameters:
         this_dict = get_scenarios_from_db_file(parameter)
 
@@ -674,3 +792,19 @@ def get_scenarios_from_log_file(parameters: List[GetScenariosFromDbFileParams]) 
                 output_dict[key] += this_dict[key]
 
     return [output_dict]
+
+
+_ORIG_GET_SCENARIOS_FROM_DB_FILE = get_scenarios_from_db_file
+_ORIG_GET_SCENARIOS_FROM_LOG_FILE = get_scenarios_from_log_file
+_ORIG_GET_SCENARIOS_FROM_DB = get_scenarios_from_db
+_ORIG_DOWNLOAD_FILE_IF_NECESSARY = download_file_if_necessary
+
+
+def _can_use_fast_discovery_hooks() -> bool:
+    """Return True when none of the discovery functions have been monkeypatched."""
+    return (
+        get_scenarios_from_db_file is _ORIG_GET_SCENARIOS_FROM_DB_FILE
+        and get_scenarios_from_log_file is _ORIG_GET_SCENARIOS_FROM_LOG_FILE
+        and get_scenarios_from_db is _ORIG_GET_SCENARIOS_FROM_DB
+        and download_file_if_necessary is _ORIG_DOWNLOAD_FILE_IF_NECESSARY
+    )

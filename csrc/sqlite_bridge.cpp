@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nuplan_fast {
@@ -258,41 +261,11 @@ struct HexUnicodeCache {
 
 HexUnicodeCache g_hex_cache;
 
-CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
-    FileIdentity cur_id{};
-    if (!stat_file_identity(log_file, cur_id)) {
-        return nullptr;
-    }
-    std::string key(log_file);
-    auto it = tl_db_pool.conns.find(key);
-    if (it != tl_db_pool.conns.end()) {
-        if (it->second.ident == cur_id && it->second.db != nullptr) [[likely]] {
-            it->second.last_use = ++tl_db_pool.clock;
-            return &it->second;
-        }
-        if (it->second.db) {
-            sqlite3_close_v2(it->second.db);
-        }
-        tl_db_pool.conns.erase(it);
-    }
-    // Genuine LRU eviction of a single oldest entry instead of wiping the whole pool.
-    if (tl_db_pool.conns.size() >= kDbPoolMax) {
-        auto oldest = tl_db_pool.conns.begin();
-        for (auto cand = std::next(oldest); cand != tl_db_pool.conns.end(); ++cand) {
-            if (cand->second.last_use < oldest->second.last_use) {
-                oldest = cand;
-            }
-        }
-        if (oldest->second.db) {
-            sqlite3_close_v2(oldest->second.db);
-        }
-        tl_db_pool.conns.erase(oldest);
-    }
+// Cross-platform read-only SQLite open helper with safe URI escaping and optional immutable=1.
+sqlite3* open_ro_sqlite_handle(const char* log_file, bool has_sidecar, bool enable_mmap) noexcept {
     sqlite3* db = nullptr;
     int rc = SQLITE_ERROR;
-    if (!cur_id.has_wal && !cur_id.has_journal) {
-        // Open with immutable=1 when no WAL/journal sidecar exists to eliminate POSIX fcntl
-        // kernel lock contention across many concurrent read-only workers sharing the same DB.
+    if (!has_sidecar) {
         std::string_view raw_path{log_file};
         std::string norm_path;
         norm_path.reserve(raw_path.size() + 8);
@@ -308,8 +281,6 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
             norm_path.push_back(c == '\\' ? '/' : c);
         }
 #else
-        // Collapse POSIX leading multiple slashes (e.g. "//tmp/a.db" -> "/tmp/a.db") so SQLite
-        // never misinterprets the first path component as a URI authority.
         while (raw_path.size() >= 2 && raw_path[0] == '/' && raw_path[1] == '/') {
             raw_path.remove_prefix(1);
         }
@@ -320,16 +291,12 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
         uri += "file:";
 #ifdef _WIN32
         if (norm_path.size() >= 2 && norm_path[0] == '/' && norm_path[1] == '/') {
-            // Windows UNC share: //server/share/path -> file:////server/share/path
-            // Empty URI authority ("file://") + UNC prefix ("//server/share/...") avoids
-            // SQLite rejecting non-empty authorities when SQLITE_ALLOW_URI_AUTHORITY is unset.
             std::size_t first_non_slash = norm_path.find_first_not_of('/');
             if (first_non_slash != std::string::npos && first_non_slash > 2) {
                 norm_path.erase(0, first_non_slash - 2);
             }
             uri += "//";
         } else if (norm_path.size() >= 2 && norm_path[1] == ':') {
-            // Drive path: C:/dir/a.db -> file:///C:/dir/a.db
             uri += "///";
         }
 #endif
@@ -360,10 +327,51 @@ CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
         if (db) sqlite3_close_v2(db);
         return nullptr;
     }
-    if (!cur_id.has_wal && !cur_id.has_journal) {
+    if (!has_sidecar && enable_mmap) {
         sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;", nullptr, nullptr, nullptr);
-    } else {
+    } else if (enable_mmap) {
         sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
+    }
+    // Note: when enable_mmap==false (one-shot discovery handles), SQLITE_OPEN_READONLY,
+    // SQLITE_TEMP_STORE=3, default cache_size=-2000, and default mmap_size=0 already apply,
+    // avoiding 4 redundant PRAGMA parses per database open.
+    return db;
+}
+
+CachedRoDb* get_ro_db_entry(const char* log_file) noexcept {
+    FileIdentity cur_id{};
+    if (!stat_file_identity(log_file, cur_id)) {
+        return nullptr;
+    }
+    std::string key(log_file);
+    auto it = tl_db_pool.conns.find(key);
+    if (it != tl_db_pool.conns.end()) {
+        if (it->second.ident == cur_id && it->second.db != nullptr) [[likely]] {
+            it->second.last_use = ++tl_db_pool.clock;
+            return &it->second;
+        }
+        if (it->second.db) {
+            sqlite3_close_v2(it->second.db);
+        }
+        tl_db_pool.conns.erase(it);
+    }
+    // Genuine LRU eviction of a single oldest entry instead of wiping the whole pool.
+    if (tl_db_pool.conns.size() >= kDbPoolMax) {
+        auto oldest = tl_db_pool.conns.begin();
+        for (auto cand = std::next(oldest); cand != tl_db_pool.conns.end(); ++cand) {
+            if (cand->second.last_use < oldest->second.last_use) {
+                oldest = cand;
+            }
+        }
+        if (oldest->second.db) {
+            sqlite3_close_v2(oldest->second.db);
+        }
+        tl_db_pool.conns.erase(oldest);
+    }
+    const bool has_sidecar = cur_id.has_wal || cur_id.has_journal;
+    sqlite3* db = open_ro_sqlite_handle(log_file, has_sidecar, /*enable_mmap=*/true);
+    if (!db) {
+        return nullptr;
     }
     CachedRoDb entry{};
     entry.db = db;
@@ -2916,6 +2924,1071 @@ PyObject* sample_ego_states_rows_raw(
         Py_DECREF(tup);
     }
     return out;
+}
+
+namespace {
+
+struct ScenarioDiscoveryFilter {
+    bool has_filter_tokens{false};
+    std::vector<std::string> filter_tokens_unique;
+    bool has_filter_types{false};
+    std::unordered_set<std::string, TransparentBytesHash, TransparentBytesEq> filter_types;
+    bool has_filter_map_names{false};
+    std::unordered_set<std::string, TransparentBytesHash, TransparentBytesEq> filter_map_names;
+    bool include_invalid_mission_goals{true};
+    bool include_cameras{false};
+};
+
+struct DiscoveredScenarioRow {
+    std::string token_bytes;
+    bool has_timestamp{false};
+    int64_t timestamp{0};
+    bool has_map_name{false};
+    std::string map_name;
+    bool has_scenario_type{false};
+    std::string scenario_type;
+};
+
+struct MapVersionVal {
+    bool has_value{false};
+    std::string value;
+};
+
+struct SceneGoalVal {
+    bool has_goal{false};
+    std::string goal_token;
+};
+
+struct CandidateLpRow {
+    std::string token;
+    bool has_timestamp{false};
+    int64_t timestamp{0};
+    MapVersionVal map_ver{};
+    std::string scene_token;
+    bool has_ego_pose_token{false};
+    std::string ego_pose_token;
+};
+
+[[nodiscard]] bool parse_discovery_filter(
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    bool include_invalid_mission_goals,
+    bool include_cameras,
+    ScenarioDiscoveryFilter& out) {
+    out = ScenarioDiscoveryFilter{};
+    out.include_invalid_mission_goals = include_invalid_mission_goals;
+    out.include_cameras = include_cameras;
+
+    if (filter_tokens_bytes_seq != nullptr && filter_tokens_bytes_seq != Py_None) {
+        out.has_filter_tokens = true;
+        PyObject* fast = PySequence_Fast(filter_tokens_bytes_seq, "filter_tokens must be a sequence");
+        if (!fast) return false;
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+        PyObject** items = PySequence_Fast_ITEMS(fast);
+        std::unordered_set<std::string, TransparentBytesHash, TransparentBytesEq> seen;
+        seen.reserve(static_cast<size_t>(n));
+        out.filter_tokens_unique.reserve(static_cast<size_t>(n));
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            Py_buffer view{};
+            if (PyObject_GetBuffer(items[i], &view, PyBUF_SIMPLE) != 0) {
+                Py_DECREF(fast);
+                return false;
+            }
+            std::string tok(static_cast<const char*>(view.buf), static_cast<size_t>(view.len));
+            PyBuffer_Release(&view);
+            if (seen.insert(tok).second) {
+                out.filter_tokens_unique.push_back(std::move(tok));
+            }
+        }
+        Py_DECREF(fast);
+        // Sort ascending by raw BLOB bytes so SQLite PRIMARY KEY probes walk the B-tree sequentially.
+        std::sort(out.filter_tokens_unique.begin(), out.filter_tokens_unique.end());
+    }
+
+    if (filter_types_seq != nullptr && filter_types_seq != Py_None) {
+        out.has_filter_types = true;
+        PyObject* fast = PySequence_Fast(filter_types_seq, "filter_types must be a sequence");
+        if (!fast) return false;
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+        PyObject** items = PySequence_Fast_ITEMS(fast);
+        out.filter_types.reserve(static_cast<size_t>(n));
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyUnicode_Check(items[i])) {
+                Py_DECREF(fast);
+                PyErr_SetString(PyExc_TypeError, "filter_types elements must be str");
+                return false;
+            }
+            Py_ssize_t len = 0;
+            const char* s = PyUnicode_AsUTF8AndSize(items[i], &len);
+            if (!s) {
+                Py_DECREF(fast);
+                return false;
+            }
+            out.filter_types.emplace(s, static_cast<size_t>(len));
+        }
+        Py_DECREF(fast);
+    }
+
+    if (filter_map_names_seq != nullptr && filter_map_names_seq != Py_None) {
+        out.has_filter_map_names = true;
+        PyObject* fast = PySequence_Fast(filter_map_names_seq, "filter_map_names must be a sequence");
+        if (!fast) return false;
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+        PyObject** items = PySequence_Fast_ITEMS(fast);
+        out.filter_map_names.reserve(static_cast<size_t>(n));
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyUnicode_Check(items[i])) {
+                Py_DECREF(fast);
+                PyErr_SetString(PyExc_TypeError, "filter_map_names elements must be str");
+                return false;
+            }
+            Py_ssize_t len = 0;
+            const char* s = PyUnicode_AsUTF8AndSize(items[i], &len);
+            if (!s) {
+                Py_DECREF(fast);
+                return false;
+            }
+            out.filter_map_names.emplace(s, static_cast<size_t>(len));
+        }
+        Py_DECREF(fast);
+    }
+    return true;
+}
+
+[[nodiscard]] bool discover_scenarios_single_db_impl(
+    const char* db_path,
+    const ScenarioDiscoveryFilter& flt,
+    std::vector<DiscoveredScenarioRow>& out_rows) {
+    out_rows.clear();
+
+    struct stat st{};
+    if (stat(db_path, &st) != 0) {
+        return false;
+    }
+    bool has_sidecar = false;
+    {
+        std::string wal_p(db_path);
+        wal_p += "-wal";
+        struct stat wst{};
+        if (stat(wal_p.c_str(), &wst) == 0) {
+            has_sidecar = true;
+        } else {
+            std::string jrn_p(db_path);
+            jrn_p += "-journal";
+            struct stat jst{};
+            if (stat(jrn_p.c_str(), &jst) == 0) {
+                has_sidecar = true;
+            }
+        }
+    }
+
+    sqlite3* db = open_ro_sqlite_handle(db_path, has_sidecar, /*enable_mmap=*/false);
+    if (!db) {
+        return false;
+    }
+    struct DbCloser {
+        sqlite3* handle;
+        ~DbCloser() {
+            if (handle) sqlite3_close_v2(handle);
+        }
+    } closer{db};
+
+    if ((flt.has_filter_tokens && flt.filter_tokens_unique.empty()) ||
+        (flt.has_filter_types && flt.filter_types.empty()) ||
+        (flt.has_filter_map_names && flt.filter_map_names.empty())) {
+        return true;
+    }
+
+    // 1. Load log table (typically 1 row) and apply filter_map_names immediately.
+    std::unordered_map<std::string, MapVersionVal, TransparentBytesHash, TransparentBytesEq> log_to_map;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT token, map_version FROM log", -1, &stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        int rc = kSqliteOk;
+        while ((rc = sqlite3_step(stmt)) == kSqliteRow) {
+            if (sqlite3_column_type(stmt, 0) != kSqliteBlob) continue;
+            const void* tok_p = sqlite3_column_blob(stmt, 0);
+            const int tok_n = sqlite3_column_bytes(stmt, 0);
+            if (!tok_p || tok_n <= 0) continue;
+
+            MapVersionVal mv{};
+            if (sqlite3_column_type(stmt, 1) != kSqliteNull) {
+                const unsigned char* mp = sqlite3_column_text(stmt, 1);
+                const int mn = sqlite3_column_bytes(stmt, 1);
+                mv.has_value = true;
+                if (mp && mn > 0) {
+                    mv.value.assign(reinterpret_cast<const char*>(mp), static_cast<size_t>(mn));
+                }
+            }
+            if (flt.has_filter_map_names) {
+                if (!mv.has_value || flt.filter_map_names.find(std::string_view(mv.value)) == flt.filter_map_names.end()) {
+                    continue;
+                }
+            }
+            log_to_map.emplace(
+                std::string(static_cast<const char*>(tok_p), static_cast<size_t>(tok_n)),
+                std::move(mv));
+        }
+        sqlite3_finalize(stmt);
+        if (rc != kSqliteDone) return false;
+        if (log_to_map.empty()) return true;
+    }
+
+    // 2. Load lidar table (typically 1 row) -> lidar_token -> map_version.
+    std::unordered_map<std::string, MapVersionVal, TransparentBytesHash, TransparentBytesEq> lidar_to_map;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT token, log_token FROM lidar", -1, &stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        int rc = kSqliteOk;
+        while ((rc = sqlite3_step(stmt)) == kSqliteRow) {
+            if (sqlite3_column_type(stmt, 0) != kSqliteBlob || sqlite3_column_type(stmt, 1) != kSqliteBlob) continue;
+            const void* lt_p = sqlite3_column_blob(stmt, 0);
+            const int lt_n = sqlite3_column_bytes(stmt, 0);
+            const void* log_p = sqlite3_column_blob(stmt, 1);
+            const int log_n = sqlite3_column_bytes(stmt, 1);
+            if (!lt_p || lt_n <= 0 || !log_p || log_n <= 0) continue;
+            auto it = log_to_map.find(std::string_view(static_cast<const char*>(log_p), static_cast<size_t>(log_n)));
+            if (it != log_to_map.end()) {
+                lidar_to_map.emplace(
+                    std::string(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)),
+                    it->second);
+            }
+        }
+        sqlite3_finalize(stmt);
+        if (rc != kSqliteDone) return false;
+        if (lidar_to_map.empty()) return true;
+    }
+
+    // Helper: lazily load valid_scenes (exact SQLite ORDER BY name ASC, 0-based [2, cnt - 2)).
+    std::unordered_map<std::string, SceneGoalVal, TransparentBytesHash, TransparentBytesEq> valid_scenes;
+    auto load_valid_scenes = [&]() -> int {
+        // returns 1 if non-empty, 0 if valid empty, -1 on SQLite error
+        std::vector<std::pair<std::string, SceneGoalVal>> ordered;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT token, goal_ego_pose_token FROM scene ORDER BY name ASC", -1, &stmt, nullptr) != kSqliteOk) {
+            return -1;
+        }
+        int rc = kSqliteOk;
+        while ((rc = sqlite3_step(stmt)) == kSqliteRow) {
+            std::string sc_tok;
+            if (sqlite3_column_type(stmt, 0) == kSqliteBlob) {
+                const void* sp = sqlite3_column_blob(stmt, 0);
+                const int sn = sqlite3_column_bytes(stmt, 0);
+                if (sp && sn > 0) sc_tok.assign(static_cast<const char*>(sp), static_cast<size_t>(sn));
+            }
+            SceneGoalVal gv{};
+            if (sqlite3_column_type(stmt, 1) == kSqliteBlob) {
+                const void* gp = sqlite3_column_blob(stmt, 1);
+                const int gn = sqlite3_column_bytes(stmt, 1);
+                if (gp && gn > 0) {
+                    gv.has_goal = true;
+                    gv.goal_token.assign(static_cast<const char*>(gp), static_cast<size_t>(gn));
+                }
+            }
+            ordered.emplace_back(std::move(sc_tok), std::move(gv));
+        }
+        sqlite3_finalize(stmt);
+        if (rc != kSqliteDone) return -1;
+        const size_t cnt = ordered.size();
+        if (cnt < 5) return 0;  // 1-based row_num >= 3 AND row_num < cnt - 1 -> empty for cnt <= 4
+        valid_scenes.reserve(cnt - 4);
+        for (size_t idx = 2; idx + 2 < cnt; ++idx) {
+            if (!ordered[idx].first.empty()) {
+                valid_scenes.emplace(std::move(ordered[idx].first), std::move(ordered[idx].second));
+            }
+        }
+        return valid_scenes.empty() ? 0 : 1;
+    };
+
+    // Helper: cached per-scene goal_ego_pose existence check via ego_pose PRIMARY KEY.
+    sqlite3_stmt* ep_check_stmt = nullptr;
+    struct StmtGuard {
+        sqlite3_stmt*& s;
+        ~StmtGuard() {
+            if (s) sqlite3_finalize(s);
+        }
+    } ep_guard{ep_check_stmt};
+    std::unordered_map<std::string, bool, TransparentBytesHash, TransparentBytesEq> scene_goal_ok;
+
+    auto is_scene_goal_valid = [&](std::string_view scene_tok, const SceneGoalVal& gv, bool& sql_ok) -> bool {
+        if (flt.include_invalid_mission_goals) return true;
+        auto cit = scene_goal_ok.find(scene_tok);
+        if (cit != scene_goal_ok.end()) return cit->second;
+        bool valid = false;
+        if (gv.has_goal) {
+            if (!ep_check_stmt) {
+                if (sqlite3_prepare_v2(db, "SELECT 1 FROM ego_pose WHERE token = ? LIMIT 1", -1, &ep_check_stmt, nullptr) != kSqliteOk) {
+                    sql_ok = false;
+                    return false;
+                }
+            }
+            sqlite3_reset(ep_check_stmt);
+            sqlite3_bind_blob(ep_check_stmt, 1, gv.goal_token.data(), static_cast<int>(gv.goal_token.size()), SQLITE_STATIC);
+            const int rc = sqlite3_step(ep_check_stmt);
+            if (rc == kSqliteRow) {
+                valid = true;
+            } else if (rc != kSqliteDone) {
+                sql_ok = false;
+                return false;
+            }
+        }
+        scene_goal_ok.emplace(std::string(scene_tok), valid);
+        return valid;
+    };
+
+    // Helper: lazily load image ego_pose_token set when include_cameras=True.
+    std::unordered_set<std::string, TransparentBytesHash, TransparentBytesEq> img_ego_poses;
+    auto load_image_ego_poses = [&]() -> bool {
+        if (!flt.include_cameras) return true;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT ego_pose_token FROM image WHERE ego_pose_token IS NOT NULL", -1, &stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        int rc = kSqliteOk;
+        while ((rc = sqlite3_step(stmt)) == kSqliteRow) {
+            if (sqlite3_column_type(stmt, 0) != kSqliteBlob) continue;
+            const void* p = sqlite3_column_blob(stmt, 0);
+            const int n = sqlite3_column_bytes(stmt, 0);
+            if (p && n > 0) {
+                img_ego_poses.emplace(static_cast<const char*>(p), static_cast<size_t>(n));
+            }
+        }
+        sqlite3_finalize(stmt);
+        return rc == kSqliteDone;
+    };
+
+    if (flt.has_filter_tokens) {
+        // PATH A: Probe lidar_pc PRIMARY KEY first! Short-circuits non-matching DBs in <0.05 ms.
+        sqlite3_stmt* lp_stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT timestamp, lidar_token, scene_token, ego_pose_token FROM lidar_pc WHERE token = ?",
+                -1, &lp_stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        std::vector<CandidateLpRow> cands;
+        for (const std::string& tok : flt.filter_tokens_unique) {
+            sqlite3_reset(lp_stmt);
+            sqlite3_bind_blob(lp_stmt, 1, tok.data(), static_cast<int>(tok.size()), SQLITE_STATIC);
+            const int rc = sqlite3_step(lp_stmt);
+            if (rc == kSqliteRow) {
+                if (sqlite3_column_type(lp_stmt, 1) != kSqliteBlob || sqlite3_column_type(lp_stmt, 2) != kSqliteBlob) {
+                    continue;
+                }
+                const void* lt_p = sqlite3_column_blob(lp_stmt, 1);
+                const int lt_n = sqlite3_column_bytes(lp_stmt, 1);
+                const void* sc_p = sqlite3_column_blob(lp_stmt, 2);
+                const int sc_n = sqlite3_column_bytes(lp_stmt, 2);
+                if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) continue;
+                auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
+                if (lit == lidar_to_map.end()) continue;
+
+                CandidateLpRow row{};
+                row.token = tok;
+                if (sqlite3_column_type(lp_stmt, 0) != kSqliteNull) {
+                    row.has_timestamp = true;
+                    row.timestamp = sqlite3_column_int64(lp_stmt, 0);
+                }
+                row.map_ver = lit->second;
+                row.scene_token.assign(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n));
+                if (sqlite3_column_type(lp_stmt, 3) == kSqliteBlob) {
+                    const void* ep_p = sqlite3_column_blob(lp_stmt, 3);
+                    const int ep_n = sqlite3_column_bytes(lp_stmt, 3);
+                    if (ep_p && ep_n > 0) {
+                        row.has_ego_pose_token = true;
+                        row.ego_pose_token.assign(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n));
+                    }
+                }
+                cands.push_back(std::move(row));
+            } else if (rc != kSqliteDone) {
+                sqlite3_finalize(lp_stmt);
+                return false;
+            }
+        }
+        sqlite3_finalize(lp_stmt);
+        if (cands.empty()) return true;
+
+        const int vs_rc = load_valid_scenes();
+        if (vs_rc < 0) return false;
+        if (vs_rc == 0) return true;
+
+        if (!load_image_ego_poses()) return false;
+
+        std::vector<CandidateLpRow> filtered;
+        filtered.reserve(cands.size());
+        std::unordered_set<std::string_view, TransparentBytesHash, TransparentBytesEq> cand_toks;
+        cand_toks.reserve(cands.size());
+        for (auto& c : cands) {
+            auto sit = valid_scenes.find(std::string_view(c.scene_token));
+            if (sit == valid_scenes.end()) continue;
+            bool sql_ok = true;
+            if (!is_scene_goal_valid(c.scene_token, sit->second, sql_ok)) {
+                if (!sql_ok) return false;
+                continue;
+            }
+            if (flt.include_cameras) {
+                if (!c.has_ego_pose_token || img_ego_poses.find(std::string_view(c.ego_pose_token)) == img_ego_poses.end()) {
+                    continue;
+                }
+            }
+            filtered.push_back(std::move(c));
+        }
+        if (filtered.empty()) return true;
+        for (const auto& c : filtered) {
+            cand_toks.insert(std::string_view(c.token));
+        }
+
+        // Scan scenario_tag once for surviving candidate tokens
+        std::unordered_map<std::string, std::string, TransparentBytesHash, TransparentBytesEq> max_type;
+        {
+            sqlite3_stmt* st_stmt = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT lidar_pc_token, type FROM scenario_tag", -1, &st_stmt, nullptr) != kSqliteOk) {
+                return false;
+            }
+            int rc = kSqliteOk;
+            while ((rc = sqlite3_step(st_stmt)) == kSqliteRow) {
+                if (sqlite3_column_type(st_stmt, 0) != kSqliteBlob || sqlite3_column_type(st_stmt, 1) == kSqliteNull) {
+                    continue;
+                }
+                const void* tp = sqlite3_column_blob(st_stmt, 0);
+                const int tn = sqlite3_column_bytes(st_stmt, 0);
+                if (!tp || tn <= 0) continue;
+                std::string_view tv(static_cast<const char*>(tp), static_cast<size_t>(tn));
+                if (cand_toks.find(tv) == cand_toks.end()) continue;
+
+                const unsigned char* ty_p = sqlite3_column_text(st_stmt, 1);
+                const int ty_n = sqlite3_column_bytes(st_stmt, 1);
+                std::string_view ty_v(ty_p ? reinterpret_cast<const char*>(ty_p) : "", static_cast<size_t>(ty_n > 0 ? ty_n : 0));
+                if (flt.has_filter_types && flt.filter_types.find(ty_v) == flt.filter_types.end()) {
+                    continue;
+                }
+                auto mit = max_type.find(tv);
+                if (mit == max_type.end()) {
+                    max_type.emplace(std::string(tv), std::string(ty_v));
+                } else if (ty_v > std::string_view(mit->second)) {
+                    mit->second.assign(ty_v.data(), ty_v.size());
+                }
+            }
+            sqlite3_finalize(st_stmt);
+            if (rc != kSqliteDone) return false;
+        }
+
+        out_rows.reserve(filtered.size());
+        for (auto& c : filtered) {
+            auto mit = max_type.find(std::string_view(c.token));
+            if (flt.has_filter_types && mit == max_type.end()) {
+                continue;
+            }
+            DiscoveredScenarioRow out{};
+            out.token_bytes = std::move(c.token);
+            out.has_timestamp = c.has_timestamp;
+            out.timestamp = c.timestamp;
+            out.has_map_name = c.map_ver.has_value;
+            out.map_name = std::move(c.map_ver.value);
+            if (mit != max_type.end()) {
+                out.has_scenario_type = true;
+                out.scenario_type = mit->second;
+            }
+            out_rows.push_back(std::move(out));
+        }
+    } else if (flt.has_filter_types) {
+        // PATH B (Test14-random): Scan tiny scenario_tag first, aggregate MAX(type), then PK-probe lidar_pc!
+        const int vs_rc = load_valid_scenes();
+        if (vs_rc < 0) return false;
+        if (vs_rc == 0) return true;
+
+        std::unordered_map<std::string, std::string, TransparentBytesHash, TransparentBytesEq> max_type;
+        {
+            sqlite3_stmt* st_stmt = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT lidar_pc_token, type FROM scenario_tag", -1, &st_stmt, nullptr) != kSqliteOk) {
+                return false;
+            }
+            int rc = kSqliteOk;
+            while ((rc = sqlite3_step(st_stmt)) == kSqliteRow) {
+                if (sqlite3_column_type(st_stmt, 0) != kSqliteBlob || sqlite3_column_type(st_stmt, 1) == kSqliteNull) {
+                    continue;
+                }
+                const unsigned char* ty_p = sqlite3_column_text(st_stmt, 1);
+                const int ty_n = sqlite3_column_bytes(st_stmt, 1);
+                std::string_view ty_v(ty_p ? reinterpret_cast<const char*>(ty_p) : "", static_cast<size_t>(ty_n > 0 ? ty_n : 0));
+                if (flt.filter_types.find(ty_v) == flt.filter_types.end()) {
+                    continue;
+                }
+                const void* tp = sqlite3_column_blob(st_stmt, 0);
+                const int tn = sqlite3_column_bytes(st_stmt, 0);
+                if (!tp || tn <= 0) continue;
+                std::string_view tv(static_cast<const char*>(tp), static_cast<size_t>(tn));
+                auto mit = max_type.find(tv);
+                if (mit == max_type.end()) {
+                    max_type.emplace(std::string(tv), std::string(ty_v));
+                } else if (ty_v > std::string_view(mit->second)) {
+                    mit->second.assign(ty_v.data(), ty_v.size());
+                }
+            }
+            sqlite3_finalize(st_stmt);
+            if (rc != kSqliteDone) return false;
+            if (max_type.empty()) return true;
+        }
+
+        if (!load_image_ego_poses()) return false;
+
+        // Sort matching tokens by raw BLOB bytes so lidar_pc PK probes traverse leaf pages sequentially.
+        std::vector<const std::pair<const std::string, std::string>*> ordered_matches;
+        ordered_matches.reserve(max_type.size());
+        for (const auto& kv : max_type) {
+            ordered_matches.push_back(&kv);
+        }
+        std::sort(
+            ordered_matches.begin(),
+            ordered_matches.end(),
+            [](const auto* a, const auto* b) noexcept { return a->first < b->first; });
+
+        sqlite3_stmt* lp_stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT timestamp, lidar_token, scene_token, ego_pose_token FROM lidar_pc WHERE token = ?",
+                -1, &lp_stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        out_rows.reserve(ordered_matches.size());
+        for (const auto* kv_ptr : ordered_matches) {
+            const std::string& tok = kv_ptr->first;
+            const std::string& scen_type = kv_ptr->second;
+            sqlite3_reset(lp_stmt);
+            sqlite3_bind_blob(lp_stmt, 1, tok.data(), static_cast<int>(tok.size()), SQLITE_STATIC);
+            const int rc = sqlite3_step(lp_stmt);
+            if (rc == kSqliteRow) {
+                if (sqlite3_column_type(lp_stmt, 1) != kSqliteBlob || sqlite3_column_type(lp_stmt, 2) != kSqliteBlob) {
+                    continue;
+                }
+                const void* lt_p = sqlite3_column_blob(lp_stmt, 1);
+                const int lt_n = sqlite3_column_bytes(lp_stmt, 1);
+                const void* sc_p = sqlite3_column_blob(lp_stmt, 2);
+                const int sc_n = sqlite3_column_bytes(lp_stmt, 2);
+                if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) continue;
+
+                auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
+                if (lit == lidar_to_map.end()) continue;
+
+                std::string_view sc_sv(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n));
+                auto sit = valid_scenes.find(sc_sv);
+                if (sit == valid_scenes.end()) continue;
+
+                bool sql_ok = true;
+                if (!is_scene_goal_valid(sc_sv, sit->second, sql_ok)) {
+                    if (!sql_ok) {
+                        sqlite3_finalize(lp_stmt);
+                        return false;
+                    }
+                    continue;
+                }
+                if (flt.include_cameras) {
+                    if (sqlite3_column_type(lp_stmt, 3) != kSqliteBlob) continue;
+                    const void* ep_p = sqlite3_column_blob(lp_stmt, 3);
+                    const int ep_n = sqlite3_column_bytes(lp_stmt, 3);
+                    if (!ep_p || ep_n <= 0) continue;
+                    if (img_ego_poses.find(std::string_view(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n))) == img_ego_poses.end()) {
+                        continue;
+                    }
+                }
+                DiscoveredScenarioRow out{};
+                out.token_bytes = tok;
+                if (sqlite3_column_type(lp_stmt, 0) != kSqliteNull) {
+                    out.has_timestamp = true;
+                    out.timestamp = sqlite3_column_int64(lp_stmt, 0);
+                }
+                out.has_map_name = lit->second.has_value;
+                out.map_name = lit->second.value;
+                out.has_scenario_type = true;
+                out.scenario_type = scen_type;
+                out_rows.push_back(std::move(out));
+            } else if (rc != kSqliteDone) {
+                sqlite3_finalize(lp_stmt);
+                return false;
+            }
+        }
+        sqlite3_finalize(lp_stmt);
+    } else {
+        // PATH C: Unfiltered full scan (still replaces CTE + per-row ego_pose join with O(|scene|) PK probes!)
+        const int vs_rc = load_valid_scenes();
+        if (vs_rc < 0) return false;
+        if (vs_rc == 0) return true;
+
+        if (!flt.include_invalid_mission_goals) {
+            for (auto it = valid_scenes.begin(); it != valid_scenes.end();) {
+                bool sql_ok = true;
+                if (!is_scene_goal_valid(it->first, it->second, sql_ok)) {
+                    if (!sql_ok) return false;
+                    it = valid_scenes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (valid_scenes.empty()) return true;
+        }
+
+        std::unordered_map<std::string, std::string, TransparentBytesHash, TransparentBytesEq> max_type;
+        {
+            sqlite3_stmt* st_stmt = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT lidar_pc_token, type FROM scenario_tag", -1, &st_stmt, nullptr) != kSqliteOk) {
+                return false;
+            }
+            int rc = kSqliteOk;
+            while ((rc = sqlite3_step(st_stmt)) == kSqliteRow) {
+                if (sqlite3_column_type(st_stmt, 0) != kSqliteBlob || sqlite3_column_type(st_stmt, 1) == kSqliteNull) {
+                    continue;
+                }
+                const void* tp = sqlite3_column_blob(st_stmt, 0);
+                const int tn = sqlite3_column_bytes(st_stmt, 0);
+                if (!tp || tn <= 0) continue;
+                const unsigned char* ty_p = sqlite3_column_text(st_stmt, 1);
+                const int ty_n = sqlite3_column_bytes(st_stmt, 1);
+                std::string_view ty_v(ty_p ? reinterpret_cast<const char*>(ty_p) : "", static_cast<size_t>(ty_n > 0 ? ty_n : 0));
+                std::string_view tv(static_cast<const char*>(tp), static_cast<size_t>(tn));
+                auto mit = max_type.find(tv);
+                if (mit == max_type.end()) {
+                    max_type.emplace(std::string(tv), std::string(ty_v));
+                } else if (ty_v > std::string_view(mit->second)) {
+                    mit->second.assign(ty_v.data(), ty_v.size());
+                }
+            }
+            sqlite3_finalize(st_stmt);
+            if (rc != kSqliteDone) return false;
+        }
+
+        if (!load_image_ego_poses()) return false;
+
+        sqlite3_stmt* lp_stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT token, timestamp, lidar_token, scene_token, ego_pose_token FROM lidar_pc",
+                -1, &lp_stmt, nullptr) != kSqliteOk) {
+            return false;
+        }
+        int rc = kSqliteOk;
+        while ((rc = sqlite3_step(lp_stmt)) == kSqliteRow) {
+            if (sqlite3_column_type(lp_stmt, 0) != kSqliteBlob ||
+                sqlite3_column_type(lp_stmt, 2) != kSqliteBlob ||
+                sqlite3_column_type(lp_stmt, 3) != kSqliteBlob) {
+                continue;
+            }
+            const void* lt_p = sqlite3_column_blob(lp_stmt, 2);
+            const int lt_n = sqlite3_column_bytes(lp_stmt, 2);
+            const void* sc_p = sqlite3_column_blob(lp_stmt, 3);
+            const int sc_n = sqlite3_column_bytes(lp_stmt, 3);
+            if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) continue;
+
+            auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
+            if (lit == lidar_to_map.end()) continue;
+
+            if (valid_scenes.find(std::string_view(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n))) == valid_scenes.end()) {
+                continue;
+            }
+            if (flt.include_cameras) {
+                if (sqlite3_column_type(lp_stmt, 4) != kSqliteBlob) continue;
+                const void* ep_p = sqlite3_column_blob(lp_stmt, 4);
+                const int ep_n = sqlite3_column_bytes(lp_stmt, 4);
+                if (!ep_p || ep_n <= 0) continue;
+                if (img_ego_poses.find(std::string_view(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n))) == img_ego_poses.end()) {
+                    continue;
+                }
+            }
+            const void* tok_p = sqlite3_column_blob(lp_stmt, 0);
+            const int tok_n = sqlite3_column_bytes(lp_stmt, 0);
+            if (!tok_p || tok_n <= 0) continue;
+
+            DiscoveredScenarioRow out{};
+            out.token_bytes.assign(static_cast<const char*>(tok_p), static_cast<size_t>(tok_n));
+            if (sqlite3_column_type(lp_stmt, 1) != kSqliteNull) {
+                out.has_timestamp = true;
+                out.timestamp = sqlite3_column_int64(lp_stmt, 1);
+            }
+            out.has_map_name = lit->second.has_value;
+            out.map_name = lit->second.value;
+            auto mit = max_type.find(std::string_view(out.token_bytes));
+            if (mit != max_type.end()) {
+                out.has_scenario_type = true;
+                out.scenario_type = mit->second;
+            }
+            out_rows.push_back(std::move(out));
+        }
+        sqlite3_finalize(lp_stmt);
+        if (rc != kSqliteDone) return false;
+    }
+
+    std::sort(out_rows.begin(), out_rows.end(), [](const DiscoveredScenarioRow& a, const DiscoveredScenarioRow& b) {
+        if (a.has_timestamp != b.has_timestamp) return !a.has_timestamp;
+        if (a.has_timestamp && a.timestamp != b.timestamp) return a.timestamp < b.timestamp;
+        return a.token_bytes < b.token_bytes;
+    });
+    return true;
+}
+
+[[nodiscard]] inline PyObject* bytes_to_hex_pyunicode(std::string_view raw) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const size_t n = raw.size();
+    if (n <= 64) {
+        char buf[128];
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char b = static_cast<unsigned char>(raw[i]);
+            buf[2 * i] = kHex[b >> 4];
+            buf[2 * i + 1] = kHex[b & 0x0F];
+        }
+        return PyUnicode_FromStringAndSize(buf, static_cast<Py_ssize_t>(2 * n));
+    }
+    std::string hex(2 * n, '\0');
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char b = static_cast<unsigned char>(raw[i]);
+        hex[2 * i] = kHex[b >> 4];
+        hex[2 * i + 1] = kHex[b & 0x0F];
+    }
+    return PyUnicode_FromStringAndSize(hex.data(), static_cast<Py_ssize_t>(hex.size()));
+}
+
+[[nodiscard]] PyObject* rows_to_py_list(const std::vector<DiscoveredScenarioRow>& rows, bool hex_tokens) {
+    PyObject* out = PyList_New(static_cast<Py_ssize_t>(rows.size()));
+    if (!out) return nullptr;
+    std::unordered_map<std::string_view, PyObject*, TransparentBytesHash, TransparentBytesEq> str_intern;
+    auto get_interned = [&](std::string_view sv) -> PyObject* {
+        auto it = str_intern.find(sv);
+        if (it != str_intern.end()) {
+            Py_INCREF(it->second);
+            return it->second;
+        }
+        PyObject* s = PyUnicode_FromStringAndSize(sv.data(), static_cast<Py_ssize_t>(sv.size()));
+        if (!s) return nullptr;
+        str_intern.emplace(sv, s);
+        Py_INCREF(s);  // caller's reference; str_intern holds one until cleanup
+        return s;
+    };
+    auto cleanup_intern = [&]() {
+        for (auto& kv : str_intern) {
+            Py_DECREF(kv.second);
+        }
+    };
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        PyObject* tup = PyTuple_New(4);
+        if (!tup) {
+            cleanup_intern();
+            Py_DECREF(out);
+            return nullptr;
+        }
+        PyObject* tok_obj = hex_tokens
+            ? bytes_to_hex_pyunicode(r.token_bytes)
+            : PyBytes_FromStringAndSize(r.token_bytes.data(), static_cast<Py_ssize_t>(r.token_bytes.size()));
+        PyObject* ts_obj = r.has_timestamp ? PyLong_FromLongLong(r.timestamp) : Py_NewRef(Py_None);
+        PyObject* map_obj = r.has_map_name ? get_interned(r.map_name) : Py_NewRef(Py_None);
+        PyObject* type_obj = r.has_scenario_type ? get_interned(r.scenario_type) : Py_NewRef(Py_None);
+        if (!tok_obj || !ts_obj || !map_obj || !type_obj) {
+            Py_XDECREF(tok_obj);
+            Py_XDECREF(ts_obj);
+            Py_XDECREF(map_obj);
+            Py_XDECREF(type_obj);
+            Py_DECREF(tup);
+            cleanup_intern();
+            Py_DECREF(out);
+            return nullptr;
+        }
+        PyTuple_SET_ITEM(tup, 0, tok_obj);
+        PyTuple_SET_ITEM(tup, 1, ts_obj);
+        PyTuple_SET_ITEM(tup, 2, map_obj);
+        PyTuple_SET_ITEM(tup, 3, type_obj);
+        PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i), tup);
+    }
+    cleanup_intern();
+    return out;
+}
+
+[[nodiscard]] bool parse_db_paths_seq(PyObject* db_paths_seq, std::vector<std::string>& out_paths) {
+    out_paths.clear();
+    PyObject* fast_paths = PySequence_Fast(db_paths_seq, "db_paths must be a sequence");
+    if (!fast_paths) return false;
+    const Py_ssize_t n_dbs = PySequence_Fast_GET_SIZE(fast_paths);
+    PyObject** path_items = PySequence_Fast_ITEMS(fast_paths);
+    out_paths.reserve(static_cast<size_t>(n_dbs));
+    for (Py_ssize_t i = 0; i < n_dbs; ++i) {
+        if (!PyUnicode_Check(path_items[i])) {
+            Py_DECREF(fast_paths);
+            PyErr_SetString(PyExc_TypeError, "db_paths elements must be str");
+            return false;
+        }
+        Py_ssize_t len = 0;
+        const char* s = PyUnicode_AsUTF8AndSize(path_items[i], &len);
+        if (!s) {
+            Py_DECREF(fast_paths);
+            return false;
+        }
+        out_paths.emplace_back(s, static_cast<size_t>(len));
+    }
+    Py_DECREF(fast_paths);
+    return true;
+}
+
+void run_discovery_batch_parallel(
+    const std::vector<std::string>& db_paths,
+    const ScenarioDiscoveryFilter& flt,
+    int num_threads,
+    std::vector<std::vector<DiscoveredScenarioRow>>& all_rows,
+    std::vector<uint8_t>& all_ok) {
+    const size_t count = db_paths.size();
+    all_rows.assign(count, {});
+    all_ok.assign(count, 0);
+    if (count == 0) return;
+
+    const size_t n_workers = std::min(count, static_cast<size_t>(std::max(1, num_threads)));
+    Py_BEGIN_ALLOW_THREADS
+    if (n_workers <= 1) {
+        for (size_t i = 0; i < count; ++i) {
+            try {
+                all_ok[i] = discover_scenarios_single_db_impl(db_paths[i].c_str(), flt, all_rows[i]) ? 1 : 0;
+            } catch (...) {
+                all_ok[i] = 0;
+            }
+        }
+    } else {
+        std::atomic<size_t> next_idx{0};
+        std::vector<std::thread> threads;
+        threads.reserve(n_workers);
+        for (size_t t = 0; t < n_workers; ++t) {
+            threads.emplace_back([&]() {
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= count) break;
+                    try {
+                        all_ok[i] = discover_scenarios_single_db_impl(db_paths[i].c_str(), flt, all_rows[i]) ? 1 : 0;
+                    } catch (...) {
+                        all_ok[i] = 0;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+    }
+    Py_END_ALLOW_THREADS
+}
+
+}  // namespace
+
+PyObject* discover_scenarios_from_db_raw(
+    const char* log_file,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras) {
+    ScenarioDiscoveryFilter flt{};
+    if (!parse_discovery_filter(
+            filter_tokens_bytes_seq, filter_types_seq, filter_map_names_seq,
+            include_invalid_mission_goals != 0, include_cameras != 0, flt)) {
+        return nullptr;
+    }
+    std::vector<DiscoveredScenarioRow> rows;
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = discover_scenarios_single_db_impl(log_file, flt, rows);
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        Py_RETURN_NONE;
+    }
+    return rows_to_py_list(rows, /*hex_tokens=*/false);
+}
+
+PyObject* discover_scenarios_batch_raw(
+    PyObject* db_paths_seq,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras,
+    int num_threads) {
+    ScenarioDiscoveryFilter flt{};
+    if (!parse_discovery_filter(
+            filter_tokens_bytes_seq, filter_types_seq, filter_map_names_seq,
+            include_invalid_mission_goals != 0, include_cameras != 0, flt)) {
+        return nullptr;
+    }
+    std::vector<std::string> db_paths;
+    if (!parse_db_paths_seq(db_paths_seq, db_paths)) return nullptr;
+    if (db_paths.empty()) {
+        return PyList_New(0);
+    }
+
+    std::vector<std::vector<DiscoveredScenarioRow>> all_rows;
+    std::vector<uint8_t> all_ok;
+    run_discovery_batch_parallel(db_paths, flt, num_threads, all_rows, all_ok);
+
+    const size_t count = db_paths.size();
+    PyObject* out = PyList_New(static_cast<Py_ssize_t>(count));
+    if (!out) return nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        PyObject* item = all_ok[i] ? rows_to_py_list(all_rows[i], /*hex_tokens=*/true) : Py_NewRef(Py_None);
+        if (!item) {
+            Py_DECREF(out);
+            return nullptr;
+        }
+        PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i), item);
+    }
+    return out;
+}
+
+PyObject* discover_scenarios_grouped_raw(
+    PyObject* db_paths_seq,
+    PyObject* filter_tokens_bytes_seq,
+    PyObject* filter_types_seq,
+    PyObject* filter_map_names_seq,
+    int include_invalid_mission_goals,
+    int include_cameras,
+    int num_threads,
+    const char* default_scenario_name,
+    Py_ssize_t equisample_per_type) {
+    ScenarioDiscoveryFilter flt{};
+    if (!parse_discovery_filter(
+            filter_tokens_bytes_seq, filter_types_seq, filter_map_names_seq,
+            include_invalid_mission_goals != 0, include_cameras != 0, flt)) {
+        return nullptr;
+    }
+    std::vector<std::string> db_paths;
+    if (!parse_db_paths_seq(db_paths_seq, db_paths)) return nullptr;
+    if (db_paths.empty()) {
+        return PyDict_New();
+    }
+
+    std::vector<std::vector<DiscoveredScenarioRow>> all_rows;
+    std::vector<uint8_t> all_ok;
+    run_discovery_batch_parallel(db_paths, flt, num_threads, all_rows, all_ok);
+
+    const size_t count = db_paths.size();
+    for (size_t i = 0; i < count; ++i) {
+        if (!all_ok[i]) {
+            Py_RETURN_NONE;
+        }
+    }
+
+    // Group pointers by scenario_type in exact DB order & exact within-DB order.
+    const std::string_view default_name(default_scenario_name ? default_scenario_name : "unknown");
+    struct GroupBucket {
+        std::string key;
+        std::vector<std::pair<size_t, const DiscoveredScenarioRow*>> entries;
+    };
+    std::vector<GroupBucket> ordered_groups;
+    std::unordered_map<std::string_view, size_t, TransparentBytesHash, TransparentBytesEq> group_index;
+
+    for (size_t db_idx = 0; db_idx < count; ++db_idx) {
+        for (const auto& r : all_rows[db_idx]) {
+            const std::string_view st = r.has_scenario_type ? std::string_view(r.scenario_type) : default_name;
+            auto it = group_index.find(st);
+            if (it == group_index.end()) {
+                const size_t gid = ordered_groups.size();
+                ordered_groups.push_back(GroupBucket{std::string(st), {}});
+                // Re-anchor key string_view to stable string after push_back via separate lookup or store in vector:
+                // Use std::string in unordered_map directly to avoid vector reallocation invalidating string_view!
+                group_index.clear();
+                for (size_t g = 0; g < ordered_groups.size(); ++g) {
+                    group_index.emplace(std::string_view(ordered_groups[g].key), g);
+                }
+                ordered_groups[gid].entries.emplace_back(db_idx, &r);
+            } else {
+                ordered_groups[it->second].entries.emplace_back(db_idx, &r);
+            }
+        }
+    }
+
+    PyObject* out_dict = PyDict_New();
+    if (!out_dict) return nullptr;
+
+    // Intern map_name strings across the entire output dict (typically 1-4 unique city names).
+    std::unordered_map<std::string_view, PyObject*, TransparentBytesHash, TransparentBytesEq> map_intern;
+    auto get_map_obj = [&](const DiscoveredScenarioRow& r) -> PyObject* {
+        if (!r.has_map_name) return Py_NewRef(Py_None);
+        std::string_view sv(r.map_name);
+        auto it = map_intern.find(sv);
+        if (it != map_intern.end()) {
+            Py_INCREF(it->second);
+            return it->second;
+        }
+        PyObject* s = PyUnicode_FromStringAndSize(sv.data(), static_cast<Py_ssize_t>(sv.size()));
+        if (!s) return nullptr;
+        map_intern.emplace(sv, s);
+        Py_INCREF(s);
+        return s;
+    };
+    auto cleanup_maps = [&]() {
+        for (auto& kv : map_intern) {
+            Py_DECREF(kv.second);
+        }
+    };
+
+    for (const auto& bucket : ordered_groups) {
+        const size_t total = bucket.entries.size();
+        size_t step = 1;
+        size_t out_n = total;
+        if (equisample_per_type > 0) {
+            const size_t cap = static_cast<size_t>(equisample_per_type);
+            step = std::max<size_t>(total / cap, 1);
+            // Match Python: lst[::step][:cap]
+            const size_t sliced = (total == 0) ? 0 : ((total - 1) / step + 1);
+            out_n = std::min(sliced, cap);
+        }
+
+        PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(out_n));
+        if (!py_list) {
+            cleanup_maps();
+            Py_DECREF(out_dict);
+            return nullptr;
+        }
+        for (size_t j = 0; j < out_n; ++j) {
+            const auto& [db_idx, row_ptr] = bucket.entries[j * step];
+            PyObject* tup = PyTuple_New(4);
+            if (!tup) {
+                Py_DECREF(py_list);
+                cleanup_maps();
+                Py_DECREF(out_dict);
+                return nullptr;
+            }
+            PyObject* idx_obj = PyLong_FromSize_t(db_idx);
+            PyObject* tok_obj = bytes_to_hex_pyunicode(row_ptr->token_bytes);
+            PyObject* ts_obj = row_ptr->has_timestamp ? PyLong_FromLongLong(row_ptr->timestamp) : Py_NewRef(Py_None);
+            PyObject* map_obj = get_map_obj(*row_ptr);
+            if (!idx_obj || !tok_obj || !ts_obj || !map_obj) {
+                Py_XDECREF(idx_obj);
+                Py_XDECREF(tok_obj);
+                Py_XDECREF(ts_obj);
+                Py_XDECREF(map_obj);
+                Py_DECREF(tup);
+                Py_DECREF(py_list);
+                cleanup_maps();
+                Py_DECREF(out_dict);
+                return nullptr;
+            }
+            PyTuple_SET_ITEM(tup, 0, idx_obj);
+            PyTuple_SET_ITEM(tup, 1, tok_obj);
+            PyTuple_SET_ITEM(tup, 2, ts_obj);
+            PyTuple_SET_ITEM(tup, 3, map_obj);
+            PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(j), tup);
+        }
+
+        PyObject* key_obj = PyUnicode_FromStringAndSize(
+            bucket.key.data(), static_cast<Py_ssize_t>(bucket.key.size()));
+        if (!key_obj || PyDict_SetItem(out_dict, key_obj, py_list) != 0) {
+            Py_XDECREF(key_obj);
+            Py_DECREF(py_list);
+            cleanup_maps();
+            Py_DECREF(out_dict);
+            return nullptr;
+        }
+        Py_DECREF(key_obj);
+        Py_DECREF(py_list);
+    }
+    cleanup_maps();
+    return out_dict;
 }
 
 }  // namespace nuplan_fast

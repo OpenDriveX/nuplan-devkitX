@@ -1193,6 +1193,147 @@ def sample_ego_states_rows_fast(
     return fn(os.path.abspath(log_file), initial_token, channel, sample_indexes, bool(future))
 
 
+_SCENARIO_ROW_COLUMNS: Tuple[str, str, str, str] = ("token", "timestamp", "map_name", "scenario_type")
+_SCENARIO_ROW_INDEX: Dict[str, int] = {
+    "token": 0,
+    "timestamp": 1,
+    "map_name": 2,
+    "scenario_type": 3,
+}
+
+
+class _ScenarioRow:
+    """Lightweight ``sqlite3.Row``-compatible record for scenario discovery rows."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, values: Tuple[bytes, Optional[int], Optional[str], Optional[str]]) -> None:
+        self._values = values
+
+    def keys(self) -> List[str]:
+        return list(_SCENARIO_ROW_COLUMNS)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            idx = _SCENARIO_ROW_INDEX.get(key)
+            if idx is None:
+                idx = _SCENARIO_ROW_INDEX.get(key.lower())
+                if idx is None:
+                    raise IndexError(f"No item with that key: {key!r}")
+            return self._values[idx]
+        return self._values[key]
+
+    def __len__(self) -> int:
+        return 4
+
+    def __iter__(self) -> Any:
+        return iter(self._values)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, _ScenarioRow):
+            return self._values == other._values
+        if isinstance(other, sqlite3.Row):
+            return list(other.keys()) == list(_SCENARIO_ROW_COLUMNS) and tuple(other) == self._values
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_ScenarioRow({self._values!r})"
+
+
+def discover_scenarios_from_db_fast(
+    log_file: str,
+    filter_tokens: Optional[List[str]],
+    filter_types: Optional[List[str]],
+    filter_map_names: Optional[List[str]],
+    include_invalid_mission_goals: bool = True,
+    include_cameras: bool = False,
+) -> Optional[List[_ScenarioRow]]:
+    """Fast C++20 single-DB scenario discovery matching ``get_scenarios_from_db`` SQL semantics."""
+    # Validate hex tokens before C++ dispatch so invalid hex raises ValueError identically to upstream SQL.
+    token_bytes = [bytes.fromhex(t) for t in filter_tokens] if filter_tokens is not None else None
+    if not _is_local_db_file(log_file):
+        return None
+    cpp = get_fast_sim_cpp()
+    fn = getattr(cpp, "discover_scenarios_from_db_c", None) if cpp is not None else None
+    if fn is None:
+        return None
+    raw_rows = fn(
+        os.path.abspath(log_file),
+        token_bytes,
+        filter_types,
+        filter_map_names,
+        bool(include_invalid_mission_goals),
+        bool(include_cameras),
+    )
+    if raw_rows is None:
+        return None
+    return [_ScenarioRow(r) for r in raw_rows]
+
+
+def discover_scenarios_batch_fast(
+    db_paths: List[str],
+    filter_tokens: Optional[List[str]],
+    filter_types: Optional[List[str]],
+    filter_map_names: Optional[List[str]],
+    include_invalid_mission_goals: bool = True,
+    include_cameras: bool = False,
+    num_threads: int = 1,
+) -> Optional[List[Optional[List[Tuple[str, Optional[int], Optional[str], Optional[str]]]]]]:
+    """GIL-free multi-threaded C++20 batch scenario discovery across local SQLite DB files.
+
+    Returns a list aligned 1:1 with ``db_paths``; each element is either
+    ``list[(token_hex, timestamp, map_name, scenario_type)]`` or ``None`` if that DB should fall back.
+    """
+    token_bytes = [bytes.fromhex(t) for t in filter_tokens] if filter_tokens is not None else None
+    cpp = get_fast_sim_cpp()
+    fn = getattr(cpp, "discover_scenarios_batch_c", None) if cpp is not None else None
+    if fn is None:
+        return None
+    return fn(
+        db_paths,
+        token_bytes,
+        filter_types,
+        filter_map_names,
+        bool(include_invalid_mission_goals),
+        bool(include_cameras),
+        max(1, int(num_threads)),
+    )
+
+
+def discover_scenarios_grouped_fast(
+    db_paths: List[str],
+    filter_tokens: Optional[List[str]],
+    filter_types: Optional[List[str]],
+    filter_map_names: Optional[List[str]],
+    include_invalid_mission_goals: bool = True,
+    include_cameras: bool = False,
+    num_threads: int = 1,
+    default_scenario_name: str = "unknown",
+    equisample_per_type: int = 0,
+) -> Optional[Dict[str, List[Tuple[int, str, Optional[int], Optional[str]]]]]:
+    """GIL-free multi-threaded C++20 grouped scenario discovery with optional C++-side equisampling.
+
+    Returns ``dict[scenario_type, list[(db_idx, token_hex, timestamp, map_name)]]`` preserving exact
+    DB-file order and within-DB order, or ``None`` to fall back.
+    """
+    token_bytes = [bytes.fromhex(t) for t in filter_tokens] if filter_tokens is not None else None
+    cpp = get_fast_sim_cpp()
+    fn = getattr(cpp, "discover_scenarios_grouped_c", None) if cpp is not None else None
+    if fn is None:
+        return None
+    return fn(
+        db_paths,
+        token_bytes,
+        filter_types,
+        filter_map_names,
+        bool(include_invalid_mission_goals),
+        bool(include_cameras),
+        max(1, int(num_threads)),
+        default_scenario_name,
+        int(equisample_per_type),
+    )
+
+
 def get_tracked_objects_raw_for_lidarpc_tokens_from_db(
     log_file: str, tokens: List[str]
 ) -> Dict[str, List[Tuple[Any, ...]]]:

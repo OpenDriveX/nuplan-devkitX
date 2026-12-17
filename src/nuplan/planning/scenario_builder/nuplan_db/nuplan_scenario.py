@@ -154,6 +154,57 @@ class NuPlanScenario(AbstractScenario):
         self._fast_mission_goal_mode: Optional[bool] = None
         self._fast_route_roadblock_ids_cache: Optional[List[str]] = None
 
+    @classmethod
+    def _from_discovered(
+        cls,
+        data_root: str,
+        log_file_load_path: str,
+        resolved_log_file: str,
+        log_name: str,
+        initial_lidar_token: str,
+        initial_lidar_timestamp: int,
+        scenario_type: str,
+        map_root: str,
+        map_version: str,
+        map_name: str,
+        scenario_extraction_info: Optional[ScenarioExtractionInfo],
+        ego_vehicle_parameters: VehicleParameters,
+        sensor_root: Optional[str] = None,
+    ) -> NuPlanScenario:
+        """Fast internal constructor when ``log_file``, ``log_name``, and ``scenario_extraction_info`` are already validated."""
+        obj = cls.__new__(cls)
+        obj._local_store = None
+        obj._remote_store = None
+        obj._data_root = data_root
+        obj._log_file_load_path = log_file_load_path
+        obj._initial_lidar_token = initial_lidar_token
+        obj._initial_lidar_timestamp = initial_lidar_timestamp
+        obj._scenario_type = scenario_type
+        obj._map_root = map_root
+        obj._map_version = map_version
+        obj._map_name = map_name
+        obj._scenario_extraction_info = scenario_extraction_info
+        obj._ego_vehicle_parameters = ego_vehicle_parameters
+        obj._sensor_root = sensor_root
+        obj._database_row_interval = 0.05
+        obj._log_file = resolved_log_file
+        obj._log_name = log_name
+        obj._fast_tl_by_token = None
+        obj._fast_ts_by_token = None
+        obj._fast_ego_by_token = None
+        obj._fast_ego_cache_mode = None
+        obj._fast_to_rows_by_token = None
+        obj._fast_to_1tbl_meta = None
+        obj._fast_to_filt_by_token = None
+        obj._fast_to_filt_cats = None
+        obj._fast_to_full_calls = 0
+        obj._fast_to_parsed_by_token = {}
+        obj._fast_mission_goal_loaded = False
+        obj._fast_mission_goal_cache = None
+        obj._fast_mission_goal_mode = None
+        obj._fast_route_roadblock_ids_cache = None
+        return obj
+
     def __reduce__(self) -> Tuple[Type[NuPlanScenario], Tuple[Any, ...]]:
         """
         Hints on how to reconstruct the object when pickling.

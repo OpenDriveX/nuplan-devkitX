@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
-from typing import Any, List, Optional, Tuple, Type, Union, cast
+from typing import Any, Dict, List, Optional, Tuple, Type, Union, cast
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.sqlite import discover_scenarios_grouped_fast
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters, get_pacifica_parameters
 from nuplan.common.maps.abstract_map_factory import AbstractMapFactory
 from nuplan.common.maps.nuplan_map.map_factory import NuPlanMapFactory, get_maps_db
@@ -14,6 +17,8 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_filter_utils imp
     FilterWrapper,
     GetScenariosFromDbFileParams,
     ScenarioDict,
+    _can_use_fast_discovery_hooks,
+    _validate_extraction_info,
     discover_log_dbs,
     filter_ego_has_route,
     filter_ego_starts,
@@ -26,11 +31,21 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_filter_utils imp
     get_scenarios_from_log_file,
     scenario_dict_to_list,
 )
-from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping, absolute_path_to_log_name
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
+    DEFAULT_SCENARIO_NAME,
+    ScenarioExtractionInfo,
+    ScenarioMapping,
+    absolute_path_to_log_name,
+)
 from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
 from nuplan.planning.utils.multithreading.worker_utils import WorkerPool, worker_map
 
 logger = logging.getLogger(__name__)
+
+_ORIG_WORKER_MAP = worker_map
+_ORIG_GET_SCENARIOS_FROM_LOG_FILE = get_scenarios_from_log_file
+_ORIG_FILTER_NUM_SCENARIOS_PER_TYPE = filter_num_scenarios_per_type
+_LOCAL_WORKER_CLASS_NAMES = frozenset({"Sequential", "SingleMachineParallelExecutor", "RayDistributed"})
 
 
 class NuPlanScenarioBuilder(AbstractScenarioBuilder):
@@ -125,6 +140,138 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
 
         return output_dict
 
+    def _discover_scenarios_in_process_fast(
+        self,
+        scenario_filter: ScenarioFilter,
+        worker: WorkerPool,
+        *,
+        apply_num_per_type_early: bool,
+    ) -> Optional[Tuple[ScenarioDict, bool]]:
+        """Run GIL-free C++20 parallel batch discovery in-process to avoid multi-process IPC pickling.
+
+        When ``apply_num_per_type_early`` is True and ``num_scenarios_per_type`` is set, applies
+        ``filter_num_scenarios_per_type`` to raw discovered tuples before instantiating ``NuPlanScenario``
+        objects, preserving exact output order, RNG draws, and validation errors.
+        """
+        if not (
+            is_fast_enabled()
+            and worker_map is _ORIG_WORKER_MAP
+            and get_scenarios_from_log_file is _ORIG_GET_SCENARIOS_FROM_LOG_FILE
+            and _can_use_fast_discovery_hooks()
+            and getattr(getattr(worker, "config", None), "number_of_nodes", 0) == 1
+            and type(worker).__name__ in _LOCAL_WORKER_CLASS_NAMES
+        ):
+            return None
+
+        allowable_log_names = set(scenario_filter.log_names) if scenario_filter.log_names is not None else None
+        log_files = [
+            log_file
+            for log_file in self._db_files
+            if (allowable_log_names is None) or (absolute_path_to_log_name(log_file) in allowable_log_names)
+        ]
+        if len(log_files) == 0:
+            logger.warning(
+                "No log files found! This may mean that you need to set your environment, "
+                "or that all of your log files got filtered out on this worker."
+            )
+            return {}, False
+
+        if not all(os.path.isfile(lf) for lf in log_files):
+            return None
+
+        abs_log_files = [os.path.abspath(lf) for lf in log_files]
+        # Cap C++ discovery threads at 24 (and at most 1 thread per 2 DBs when >= 8 DBs) to avoid
+        # cross-socket malloc/VFS lock contention while saturating multi-file NVMe/page-cache I/O.
+        n_files = len(abs_log_files)
+        worker_threads = max(1, int(worker.number_of_threads))
+        io_cap = min(24, max(1, n_files // 2)) if n_files >= 8 else n_files
+        n_threads = min(worker_threads, io_cap)
+
+        can_equisample_in_cpp = (
+            apply_num_per_type_early
+            and not scenario_filter.shuffle
+            and isinstance(scenario_filter.num_scenarios_per_type, int)
+            and scenario_filter.num_scenarios_per_type > 0
+            and filter_num_scenarios_per_type is _ORIG_FILTER_NUM_SCENARIOS_PER_TYPE
+        )
+        equisample_k = int(scenario_filter.num_scenarios_per_type) if can_equisample_in_cpp else 0  # type: ignore[arg-type]
+
+        raw_dict = discover_scenarios_grouped_fast(
+            abs_log_files,
+            scenario_filter.scenario_tokens,
+            scenario_filter.scenario_types,
+            scenario_filter.map_names,
+            include_invalid_mission_goals=not scenario_filter.remove_invalid_goals,
+            include_cameras=self._include_cameras,
+            num_threads=n_threads,
+            default_scenario_name=DEFAULT_SCENARIO_NAME,
+            equisample_per_type=equisample_k,
+        )
+        if raw_dict is None:
+            return None
+
+        # Validate extraction_info / subsample_ratio once per unique discovered scenario type
+        # before any early filtering so invalid subsample ratios raise identically to upstream.
+        expand = scenario_filter.expand_scenarios
+        extraction_by_type: Dict[str, Optional[ScenarioExtractionInfo]] = {}
+        for st in raw_dict:
+            info = None if expand else self._scenario_mapping.get_extraction_info(st)
+            _validate_extraction_info(info)
+            extraction_by_type[st] = info
+
+        applied_num_per_type = can_equisample_in_cpp
+        if (
+            not applied_num_per_type
+            and apply_num_per_type_early
+            and scenario_filter.num_scenarios_per_type is not None
+            and filter_num_scenarios_per_type is _ORIG_FILTER_NUM_SCENARIOS_PER_TYPE
+        ):
+            raw_dict = filter_num_scenarios_per_type(
+                raw_dict,  # type: ignore[arg-type]
+                scenario_filter.num_scenarios_per_type,
+                randomize=scenario_filter.shuffle,
+            )  # type: ignore[assignment]
+            applied_num_per_type = True
+
+        log_name_cache: Dict[int, str] = {}
+        scenario_dict: ScenarioDict = {}
+        from_disc = NuPlanScenario._from_discovered
+        data_root = self._data_root
+        map_root = self._map_root
+        map_version = self._map_version
+        ego_params = self._vehicle_parameters
+        sensor_root = self._sensor_root
+
+        for st, entries in raw_dict.items():
+            ext_info = extraction_by_type[st]
+            scen_list: List[NuPlanScenario] = []
+            for db_idx, tok_hex, ts, map_name in entries:
+                lf = log_files[db_idx]
+                ln = log_name_cache.get(db_idx)
+                if ln is None:
+                    ln = absolute_path_to_log_name(lf)
+                    log_name_cache[db_idx] = ln
+                scen_list.append(
+                    from_disc(
+                        data_root=data_root,
+                        log_file_load_path=lf,
+                        resolved_log_file=lf,
+                        log_name=ln,
+                        initial_lidar_token=tok_hex,
+                        initial_lidar_timestamp=ts,
+                        scenario_type=st,
+                        map_root=map_root,
+                        map_version=map_version,
+                        map_name=map_name,
+                        scenario_extraction_info=ext_info,
+                        ego_vehicle_parameters=ego_params,
+                        sensor_root=sensor_root,
+                    )
+                )
+            scenario_dict[st] = scen_list
+
+        return scenario_dict, applied_num_per_type
+
     def _create_scenarios(self, scenario_filter: ScenarioFilter, worker: WorkerPool) -> ScenarioDict:
         """
         Creates a scenario dictionary with scenario type as key and list of scenarios for each type.
@@ -132,6 +279,12 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
         :param worker: Worker pool for concurrent scenario processing.
         :return: Constructed scenario dictionary.
         """
+        fast_res = self._discover_scenarios_in_process_fast(
+            scenario_filter, worker, apply_num_per_type_early=False
+        )
+        if fast_res is not None:
+            return fast_res[0]
+
         allowable_log_names = set(scenario_filter.log_names) if scenario_filter.log_names is not None else None
         map_parameters = [
             GetScenariosFromDbFileParams(
@@ -252,11 +405,26 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
     def get_scenarios(self, scenario_filter: ScenarioFilter, worker: WorkerPool) -> List[AbstractScenario]:
         """Implemented. See interface."""
         # Create scenario dictionary and series of filters to apply
-        scenario_dict = self._create_scenarios(scenario_filter, worker)
+        applied_num_per_type = False
+        fast_res: Optional[Tuple[ScenarioDict, bool]] = None
+        if (
+            type(self)._create_scenarios is NuPlanScenarioBuilder._create_scenarios
+            and type(self)._create_filter_wrappers is NuPlanScenarioBuilder._create_filter_wrappers
+        ):
+            fast_res = self._discover_scenarios_in_process_fast(
+                scenario_filter, worker, apply_num_per_type_early=True
+            )
+        if fast_res is not None:
+            scenario_dict, applied_num_per_type = fast_res
+        else:
+            scenario_dict = self._create_scenarios(scenario_filter, worker)
+
         filter_wrappers = self._create_filter_wrappers(scenario_filter, worker)
 
         # Apply filtering strategy sequentially to the scenario dictionary
         for filter_wrapper in filter_wrappers:
+            if applied_num_per_type and filter_wrapper.name == 'num_scenarios_per_type':
+                continue
             scenario_dict = filter_wrapper.run(scenario_dict)
 
         return scenario_dict_to_list(scenario_dict, shuffle=scenario_filter.shuffle)  # type: ignore
