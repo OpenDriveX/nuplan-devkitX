@@ -30,6 +30,20 @@ from nuplan._fast.config import (
     math_mode,
     normalize_math_mode,
 )
+from nuplan._fast.hardware import (
+    BLAS_SINGLE_THREAD_ENV,
+    HardwareProfile,
+    WorkerPlan,
+    allocate_city_workers,
+    apply_single_thread_blas_env,
+    city_grouped_chunks,
+    compute_conservative_workers,
+    detect_hardware_profile,
+    extract_city_key,
+    group_by_city,
+    recommend_worker_plan,
+    select_mp_start_method,
+)
 from nuplan._fast.yaml_loader import enable_fast_yaml_loader, fast_yaml_safe_load
 
 if is_fast_enabled():
@@ -46,14 +60,24 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BLAS_SINGLE_THREAD_ENV",
+    "HardwareProfile",
     "MATH_MODE_ALGO_EXACT",
     "MATH_MODE_BIT_EXACT",
     "MATH_MODE_EXACT",
     "MATH_MODE_MATH_EXACT",
+    "WorkerPlan",
+    "allocate_city_workers",
+    "apply_single_thread_blas_env",
+    "city_grouped_chunks",
+    "compute_conservative_workers",
+    "detect_hardware_profile",
     "enable_fast_yaml_loader",
+    "extract_city_key",
     "fast_yaml_safe_load",
     "get_fast_sim_cpp",
     "get_math_mode",
+    "group_by_city",
     "is_algo_exact_mode",
     "is_bit_exact_mode",
     "is_exact_math_mode",
@@ -63,4 +87,6 @@ __all__ = [
     "is_metric_summary_skipped",
     "math_mode",
     "normalize_math_mode",
+    "recommend_worker_plan",
+    "select_mp_start_method",
 ]

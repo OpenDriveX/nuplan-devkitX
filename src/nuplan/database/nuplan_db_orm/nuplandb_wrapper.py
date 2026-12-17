@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 from tqdm import tqdm
 
+from nuplan._fast.hardware import compute_conservative_workers
 from nuplan.common.utils.s3_utils import check_s3_path_exists, expand_s3_dir
 from nuplan.database.maps_db.gpkg_mapsdb import GPKGMapsDB
 from nuplan.database.nuplan_db_orm.nuplandb import NuPlanDB
@@ -70,7 +71,7 @@ def load_log_db_mapping(
     data_root: str,
     db_files: Optional[Union[List[str], str]],
     maps_db: GPKGMapsDB,
-    max_workers: Optional[int] = None,
+    max_workers: Optional[Union[int, str]] = None,
     verbose: bool = True,
 ) -> Dict[str, NuPlanDB]:
     """
@@ -83,7 +84,7 @@ def load_log_db_mapping(
                      If None, all database filenames found under `data_root` will be used.
     :param maps_db: Instantiated map database object to be passed to each log database.
     :param max_workers: Maximum number of workers to use when loading the databases concurrently.
-                        Only used when the number of databases to load is larger than this parameter.
+                        Positive integer pins manually; None or 'auto' uses a conservative IO ceiling.
     :param verbose: Whether to print progress and details during the database loading process.
     :return: Mapping from log name to loaded log database object.
     """
@@ -92,8 +93,11 @@ def load_log_db_mapping(
     db_filenames = discover_log_dbs(load_path)
 
     # Decide number of workers to use for creating the databases.
-    num_workers = min(len(db_filenames), MAX_DB_LOADING_THREADS)
-    num_workers = num_workers if max_workers is None else min(num_workers, max_workers)
+    worker_limit = min(
+        MAX_DB_LOADING_THREADS,
+        compute_conservative_workers(max_workers=max_workers, use_process_pool=False, workload="io"),
+    )
+    num_workers = max(1, min(len(db_filenames), worker_limit))
 
     # Use multi-threading for creating all databases as loading/downloading are primarily IO-bound tasks.
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
@@ -118,7 +122,7 @@ class NuPlanDBWrapper:
         map_root: str,
         db_files: Optional[Union[List[str], str]],
         map_version: str,
-        max_workers: Optional[int] = None,
+        max_workers: Optional[Union[int, str]] = None,
         verbose: bool = True,
     ):
         """

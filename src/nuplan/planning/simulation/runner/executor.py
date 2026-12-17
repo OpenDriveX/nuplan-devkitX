@@ -4,11 +4,13 @@ import time
 import traceback
 from typing import Dict, List, Optional, Tuple, Union
 
+from nuplan._fast.hardware import city_grouped_chunks, extract_city_key
 from nuplan.planning.simulation.callback.metric_callback import MetricCallback
 from nuplan.planning.simulation.callback.simulation_log_callback import SimulationLogCallback
 from nuplan.planning.simulation.runner.abstract_runner import AbstractRunner
 from nuplan.planning.simulation.runner.runner_report import RunnerReport
 from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
+from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
 from nuplan.planning.utils.multithreading.worker_pool import Task, WorkerPool
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,24 @@ def run_simulation(sim_runner: AbstractRunner, exit_on_failure: bool = False) ->
         return report
 
 
+def _run_simulation_batch(batch_runners: List[AbstractRunner], exit_on_failure: bool = False) -> List[RunnerReport]:
+    """Execute a homogeneous single-city batch of runners sequentially inside one worker process."""
+    return [run_simulation(sim_runner, exit_on_failure=exit_on_failure) for sim_runner in batch_runners]
+
+
+def _should_use_city_grouped_batches(runners: List[AbstractRunner], worker: WorkerPool) -> bool:
+    if (
+        not isinstance(worker, SingleMachineParallelExecutor)
+        or not worker.use_process_pool
+        or not worker.city_grouped
+        or worker.number_of_threads <= 1
+        or len(runners) <= 1
+    ):
+        return False
+    cities = {city for runner in runners if (city := extract_city_key(runner)) is not None}
+    return len(cities) > 1
+
+
 def execute_runners(
     runners: List[AbstractRunner],
     worker: WorkerPool,
@@ -80,9 +100,24 @@ def execute_runners(
     # Start simulations
     number_of_sims = len(runners)
     logger.info(f"Starting {number_of_sims} simulations using {worker.__class__.__name__}!")
-    reports: List[RunnerReport] = worker.map(
-        Task(fn=run_simulation, num_gpus=num_gpus, num_cpus=num_cpus), runners, exit_on_failure, verbose=verbose
-    )
+    if _should_use_city_grouped_batches(runners, worker):
+        chunks = city_grouped_chunks(runners, worker.number_of_threads)
+        chunk_runners = [[runner for _, runner in chunk] for chunk in chunks]
+        chunk_reports: List[List[RunnerReport]] = worker.map(
+            Task(fn=_run_simulation_batch, num_gpus=num_gpus, num_cpus=num_cpus),
+            chunk_runners,
+            exit_on_failure,
+            verbose=verbose,
+        )
+        ordered_reports: List[Optional[RunnerReport]] = [None] * number_of_sims
+        for chunk, batch_reports in zip(chunks, chunk_reports):
+            for (orig_idx, _), report in zip(chunk, batch_reports):
+                ordered_reports[orig_idx] = report
+        reports = [report for report in ordered_reports if report is not None]
+    else:
+        reports = worker.map(
+            Task(fn=run_simulation, num_gpus=num_gpus, num_cpus=num_cpus), runners, exit_on_failure, verbose=verbose
+        )
     # Store the results in a dictionary so we can easily store error tracebacks in the next step, if needed
     results: Dict[Tuple[str, str, str], RunnerReport] = {
         (report.scenario_name, report.planner_name, report.log_name): report for report in reports

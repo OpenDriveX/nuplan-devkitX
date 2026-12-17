@@ -77,7 +77,9 @@ class MetricFileCallback(AbstractMainCallback):
                     return path.read_bytes()
 
                 if len(valid_files) >= 16:
-                    n_io = min(8, os.cpu_count() or 4, len(valid_files))
+                    from nuplan._fast.hardware import compute_conservative_workers
+
+                    n_io = min(8, compute_conservative_workers(use_process_pool=False, workload="io"), len(valid_files))
                     with concurrent.futures.ThreadPoolExecutor(max_workers=n_io) as io_pool:
                         for raw in io_pool.map(
                             _read_local_bytes, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))
@@ -119,7 +121,9 @@ class MetricFileCallback(AbstractMainCallback):
                     save_path = self._metric_file_output_path / (metric_name + '.parquet')
                     df.to_parquet(safe_path_to_string(save_path))
 
-                n_wr = min(8, os.cpu_count() or 4, len(finalized))
+                from nuplan._fast.hardware import compute_conservative_workers
+
+                n_wr = min(8, compute_conservative_workers(use_process_pool=False, workload="io"), len(finalized))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
                     list(wr_pool.map(_write_parquet, finalized.items()))
             else:

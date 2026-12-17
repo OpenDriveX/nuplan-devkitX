@@ -82,6 +82,28 @@ class WorkerResources:
         """
         return cpu_count(logical=True)  # type: ignore
 
+    @staticmethod
+    def conservative_worker_count(
+        max_workers: Optional[Union[int, str]] = None,
+        *,
+        use_process_pool: Union[bool, str] = "auto",
+        workload: str = "cpu",
+    ) -> int:
+        """
+        Return the hardware-adaptive conservative worker ceiling while honoring any manual override.
+        :param max_workers: explicit positive integer override, 'auto', or None.
+        :param use_process_pool: bool or 'auto' backend selection for RAM budgeting.
+        :param workload: 'cpu' (simulation/metrics) or 'io' (database/file loading).
+        :return: recommended conservative worker count (>= 1).
+        """
+        from nuplan._fast.hardware import compute_conservative_workers
+
+        return compute_conservative_workers(
+            max_workers=max_workers,
+            use_process_pool=use_process_pool,
+            workload=workload,
+        )
+
 
 class WorkerPool(abc.ABC):
     """

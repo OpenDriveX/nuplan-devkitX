@@ -44,7 +44,7 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
         db_files: Optional[Union[List[str], str]],
         map_version: str,
         include_cameras: bool = False,
-        max_workers: Optional[int] = None,
+        max_workers: Optional[Union[int, str]] = None,
         verbose: bool = True,
         scenario_mapping: Optional[ScenarioMapping] = None,
         vehicle_parameters: Optional[VehicleParameters] = None,

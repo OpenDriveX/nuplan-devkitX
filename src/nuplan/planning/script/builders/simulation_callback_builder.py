@@ -30,9 +30,15 @@ def build_callbacks_worker(cfg: DictConfig) -> Optional[WorkerPool]:
     if cfg.number_of_cpus_allocated_per_simulation not in [None, 1]:
         raise ValueError("Expected `number_of_cpus_allocated_per_simulation` to be set to 1 with Sequential worker.")
 
+    raw_max_cb = cfg.max_callback_workers
+    if raw_max_cb is None or (isinstance(raw_max_cb, str) and raw_max_cb.strip().lower() == "auto"):
+        max_callback_workers = WorkerResources.conservative_worker_count(use_process_pool=True)
+    else:
+        max_callback_workers = int(raw_max_cb)
+
     max_workers = min(
         WorkerResources.current_node_cpu_count() - (cfg.number_of_cpus_allocated_per_simulation or 1),
-        cfg.max_callback_workers,
+        max_callback_workers,
     )
     callbacks_worker_pool = SingleMachineParallelExecutor(use_process_pool=True, max_workers=max_workers)
     return callbacks_worker_pool
