@@ -37,13 +37,15 @@ class MetricStatisticsDataFrame:
         return hash(self.metric_statistic_name) + id(self.metric_statistics_dataframe)
 
     @classmethod
-    def load_parquet(cls, parquet_path: Path) -> MetricStatisticsDataFrame:
+    def load_parquet(cls, parquet_path: Path, columns: Optional[List[str]] = None) -> MetricStatisticsDataFrame:
         """
         Load a parquet file to this class.
         The path can be local or s3.
         :param parquet_path: A path to a parquet file.
+        :param columns: Optional subset of columns to project during parquet reading.
         """
-        data_frame = pandas.read_parquet(path=safe_path_to_string(parquet_path))
+        path_str = safe_path_to_string(parquet_path)
+        data_frame = pandas.read_parquet(path=path_str, columns=columns) if columns is not None else pandas.read_parquet(path=path_str)
         try:
             # Check if any rows.
             if not len(data_frame):
@@ -79,6 +81,17 @@ class MetricStatisticsDataFrame:
             return self.metric_statistics_dataframe
 
         df = self.metric_statistics_dataframe
+        # Fast path: single-planner dataset queried for its sole planner avoids boolean mask + copy.
+        if (
+            not scenario_names
+            and not scenario_types
+            and not log_names
+            and planner_names
+            and len(planner_names) == 1
+        ):
+            pnames = self.planner_names
+            if len(pnames) == 1 and pnames[0] == planner_names[0]:
+                return df
         mask: Optional[npt.NDArray[np.bool_]] = None
         if scenario_names:
             m = df['scenario_name'].isin(scenario_names).to_numpy(dtype=np.bool_, copy=False)

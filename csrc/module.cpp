@@ -6,6 +6,10 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 
+#include <algorithm>
+#include <climits>
+#include <memory>
+
 #include "algo_exact_corridor.hpp"
 #include "algo_exact_sim.hpp"
 #include "exact_geom.hpp"
@@ -384,6 +388,148 @@ NB_MODULE(_fast_sim_cpp, m) {
         nb::arg("db_groups"),
         nb::arg("num_threads") = 1,
         "GIL-free multi-threaded C++20 bulk mission-goal prefetch across local SQLite DB files.");
+    m.def(
+        "pack_numeric_list_col_c",
+        [](nb::handle col_obj) -> nb::object {
+            PyObject* col = col_obj.ptr();
+            if (!PyList_CheckExact(col)) {
+                return nb::none();
+            }
+            const Py_ssize_t n = PyList_GET_SIZE(col);
+            if (n <= 0) {
+                return nb::none();
+            }
+
+            auto offsets = std::make_unique<int32_t[]>(static_cast<size_t>(n) + 1);
+            offsets[0] = 0;
+            bool has_null = false;
+            std::unique_ptr<bool[]> null_mask;
+            int64_t total = 0;
+            int mode = 0;  // 0=unknown, 1=int64, 2=float64
+
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                PyObject* elem = PyList_GET_ITEM(col, i);
+                if (elem == Py_None) {
+                    if (!has_null) {
+                        has_null = true;
+                        null_mask = std::make_unique<bool[]>(static_cast<size_t>(n));
+                        std::fill_n(null_mask.get(), static_cast<size_t>(n), false);
+                    }
+                    null_mask[static_cast<size_t>(i)] = true;
+                    offsets[static_cast<size_t>(i) + 1] = static_cast<int32_t>(total);
+                    continue;
+                }
+                if (!PyList_CheckExact(elem)) {
+                    return nb::none();
+                }
+                const Py_ssize_t m = PyList_GET_SIZE(elem);
+                total += m;
+                if (total > INT32_MAX) {
+                    return nb::none();
+                }
+                offsets[static_cast<size_t>(i) + 1] = static_cast<int32_t>(total);
+                if (mode == 0 && m > 0) {
+                    PyObject* first = PyList_GET_ITEM(elem, 0);
+                    if (PyLong_CheckExact(first)) {
+                        mode = 1;
+                    } else if (PyFloat_CheckExact(first)) {
+                        mode = 2;
+                    } else {
+                        return nb::none();
+                    }
+                }
+            }
+            if (mode == 0) {
+                return nb::none();
+            }
+
+            const size_t tot_sz = static_cast<size_t>(total);
+            std::unique_ptr<int64_t[]> i64_vals;
+            std::unique_ptr<double[]> f64_vals;
+            if (mode == 1) {
+                i64_vals = std::make_unique<int64_t[]>(tot_sz);
+            } else {
+                f64_vals = std::make_unique<double[]>(tot_sz);
+            }
+
+            size_t pos = 0;
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                PyObject* elem = PyList_GET_ITEM(col, i);
+                if (elem == Py_None) continue;
+                const Py_ssize_t m = PyList_GET_SIZE(elem);
+                for (Py_ssize_t j = 0; j < m; ++j) {
+                    PyObject* item = PyList_GET_ITEM(elem, j);
+                    if (mode == 1) {
+                        if (PyLong_CheckExact(item)) [[likely]] {
+                            int overflow = 0;
+                            const long long v = PyLong_AsLongLongAndOverflow(item, &overflow);
+                            if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
+                                PyErr_Clear();
+                                return nb::none();
+                            }
+                            i64_vals[pos++] = static_cast<int64_t>(v);
+                        } else if (PyFloat_CheckExact(item)) {
+                            // Promote cleanly from int64 to float64 when mixed int+float occur
+                            f64_vals = std::make_unique<double[]>(tot_sz);
+                            for (size_t k = 0; k < pos; ++k) {
+                                const int64_t iv = i64_vals[k];
+                                if (iv > (1LL << 53) || iv < -(1LL << 53)) {
+                                    return nb::none();
+                                }
+                                f64_vals[k] = static_cast<double>(iv);
+                            }
+                            i64_vals.reset();
+                            mode = 2;
+                            f64_vals[pos++] = PyFloat_AS_DOUBLE(item);
+                        } else {
+                            return nb::none();
+                        }
+                    } else {
+                        if (PyFloat_CheckExact(item)) [[likely]] {
+                            f64_vals[pos++] = PyFloat_AS_DOUBLE(item);
+                        } else if (PyLong_CheckExact(item)) {
+                            const double dv = PyLong_AsDouble(item);
+                            if (dv == -1.0 && PyErr_Occurred()) {
+                                PyErr_Clear();
+                                return nb::none();
+                            }
+                            f64_vals[pos++] = dv;
+                        } else {
+                            return nb::none();
+                        }
+                    }
+                }
+            }
+
+            int32_t* off_raw = offsets.release();
+            nb::capsule off_owner(off_raw, [](void* p) noexcept { delete[] static_cast<int32_t*>(p); });
+            size_t off_shape[1] = {static_cast<size_t>(n) + 1};
+            nb::object off_arr = nb::cast(
+                nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>(off_raw, 1, off_shape, off_owner));
+
+            size_t val_shape[1] = {tot_sz};
+            nb::object val_arr;
+            if (mode == 1) {
+                int64_t* v_raw = i64_vals.release();
+                nb::capsule v_owner(v_raw, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+                val_arr = nb::cast(nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>(v_raw, 1, val_shape, v_owner));
+            } else {
+                double* v_raw = f64_vals.release();
+                nb::capsule v_owner(v_raw, [](void* p) noexcept { delete[] static_cast<double*>(p); });
+                val_arr = nb::cast(nb::ndarray<nb::numpy, double, nb::ndim<1>>(v_raw, 1, val_shape, v_owner));
+            }
+
+            nb::object mask_obj = nb::none();
+            if (has_null) {
+                bool* m_raw = null_mask.release();
+                nb::capsule m_owner(m_raw, [](void* p) noexcept { delete[] static_cast<bool*>(p); });
+                size_t m_shape[1] = {static_cast<size_t>(n)};
+                mask_obj = nb::cast(nb::ndarray<nb::numpy, bool, nb::ndim<1>>(m_raw, 1, m_shape, m_owner));
+            }
+            return nb::make_tuple(off_arr, val_arr, mask_obj);
+        },
+        nb::arg("col_list"),
+        "Pack a Python list[list[int|float]|None] into contiguous Arrow-ready (offsets, values, null_mask) arrays.");
 
     // -----------------------------------------------------------------------
     // Native typed nanobind + GIL-released pure C++20 compute kernels

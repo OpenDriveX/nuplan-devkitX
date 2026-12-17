@@ -866,16 +866,87 @@ def _resolve_concat_column_dtype(type_samples: Dict[type, Any], has_missing: boo
     return dtype
 
 
+_SIMPLE_FLOAT_SET = frozenset({float, np.float64})
+_SIMPLE_INT_SET = frozenset({int, np.int64})
+_SIMPLE_BOOL_SET = frozenset({bool, np.bool_})
+_SIMPLE_FLOAT_INT_SET = frozenset({float, np.float64, int, np.int64})
+_SIMPLE_FLOAT_NONE_SET = frozenset({float, np.float64, type(None)})
+_SIMPLE_STR_NONE_SET = frozenset({str, type(None)})
+_SIMPLE_LIST_NONE_SET = frozenset({list, type(None)})
+_SIMPLE_NONE_SET = frozenset({type(None)})
+
+
 class _ColumnarMetricBuffer:
     """Zero-flush columnar accumulator for 1-row metric records."""
 
-    __slots__ = ("n_rows", "cols", "type_samples", "has_missing")
+    __slots__ = ("n_rows", "cols", "type_samples", "has_missing", "_col_specs", "_keys_view")
 
     def __init__(self) -> None:
         self.n_rows: int = 0
         self.cols: Dict[str, List[Any]] = {}
         self.type_samples: Dict[str, Dict[type, Any]] = {}
         self.has_missing: Set[str] = set()
+        self._col_specs: List[Tuple[str, List[Any], Dict[type, Any]]] = []
+        self._keys_view: Any = self.cols.keys()
+
+    def _rebuild_col_specs(self) -> None:
+        cols = self.cols
+        type_samples = self.type_samples
+        self._col_specs = [(k, cols[k], type_samples[k]) for k in cols]
+
+    def try_append_fast(self, dataframe: Dict[str, Any]) -> bool:
+        """Single-pass fast path for steady-state 1-row records with unchanged column schema."""
+        if self.n_rows == 0 or dataframe.keys() != self._keys_view:
+            return False
+
+        specs = self._col_specs
+        int_min = _INT64_MIN
+        int_max = _INT64_MAX
+        big_marker = _BigIntMarker
+        has_list = False
+        appended = 0
+        new_ts: Optional[List[Tuple[Dict[type, Any], type]]] = None
+
+        for k, col_list, ts in specs:
+            v = dataframe[k]
+            tv = type(v)
+            if tv is list:
+                if len(v) != 1:
+                    break
+                has_list = True
+                v = v[0]
+                tv = type(v)
+            elif (
+                tv is not str
+                and tv is not float
+                and tv is not int
+                and tv is not bool
+                and v is not None
+                and not isinstance(v, np.generic)
+            ):
+                break
+            if tv is int and (v < int_min or v > int_max):
+                tv = big_marker
+            col_list.append(v)
+            appended += 1
+            if tv not in ts:
+                ts[tv] = v
+                if new_ts is None:
+                    new_ts = [(ts, tv)]
+                else:
+                    new_ts.append((ts, tv))
+        else:
+            if has_list:
+                self.n_rows += 1
+                return True
+
+        # Roll back partial append cleanly so fallback path sees untouched buffer state.
+        for idx in range(appended):
+            specs[idx][1].pop()
+        if new_ts is not None:
+            for ts_dict, tkey in new_ts:
+                ts_dict.pop(tkey, None)
+        return False
 
     def append_row(self, dataframe: Dict[str, Any]) -> None:
         n = self.n_rows
@@ -887,28 +958,29 @@ class _ColumnarMetricBuffer:
                 val = v[0] if type(v) is list else v
                 cols[k] = [val]
                 type_samples[k] = {_sample_type_key(val): val}
+            self._rebuild_col_specs()
             self.n_rows = 1
             return
 
-        if len(dataframe) == len(cols):
-            all_known = True
-            for k in dataframe:
-                if k not in cols:
-                    all_known = False
-                    break
-            if all_known:
-                for k, v in dataframe.items():
-                    val = v[0] if type(v) is list else v
-                    cols[k].append(val)
-                    tv = _sample_type_key(val)
-                    ts = type_samples[k]
-                    if tv not in ts:
-                        ts[tv] = val
-                self.n_rows = n + 1
-                return
+        if dataframe.keys() == self._keys_view:
+            int_min = _INT64_MIN
+            int_max = _INT64_MAX
+            big_marker = _BigIntMarker
+            for k, col_list, ts in self._col_specs:
+                v = dataframe[k]
+                val = v[0] if type(v) is list else v
+                col_list.append(val)
+                tv = type(val)
+                if tv is int and (val < int_min or val > int_max):
+                    tv = big_marker
+                if tv not in ts:
+                    ts[tv] = val
+            self.n_rows = n + 1
+            return
 
         # General path: schema evolution (missing or newly added columns)
         seen_keys: Set[str] = set()
+        added_col = False
         for k, v in dataframe.items():
             seen_keys.add(k)
             val = v[0] if type(v) is list else v
@@ -919,6 +991,7 @@ class _ColumnarMetricBuffer:
                 cols[k] = col_list
                 type_samples[k] = {_sample_type_key(val): val}
                 has_missing.add(k)
+                added_col = True
             else:
                 col_list.append(val)
                 tv = _sample_type_key(val)
@@ -930,7 +1003,60 @@ class _ColumnarMetricBuffer:
                 if k not in seen_keys:
                     col_list.append(math.nan)
                     has_missing.add(k)
+        if added_col:
+            self._rebuild_col_specs()
         self.n_rows = n + 1
+
+    def to_pyarrow_table(self) -> Optional[Any]:
+        """Build a PyArrow Table directly from columnar buffers when dtypes match ``df.to_parquet`` exactly.
+
+        Returns ``None`` on missing-column or heterogeneous-type edge cases so callers fall back
+        transparently to ``to_dataframe().to_parquet(...)``.
+        """
+        if self.n_rows == 0 or self.has_missing:
+            return None
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return None
+
+        cpp = get_fast_sim_cpp()
+        pack_list_c = getattr(cpp, "pack_numeric_list_col_c", None) if cpp is not None else None
+        names: List[str] = []
+        arrays: List[Any] = []
+        n = self.n_rows
+
+        for k, vals in self.cols.items():
+            tkeys = self.type_samples[k].keys()
+            if tkeys <= _SIMPLE_NONE_SET:
+                arr = pa.nulls(n, type=pa.null())
+            elif tkeys <= _SIMPLE_STR_NONE_SET:
+                arr = pa.array(vals, type=pa.string())
+            elif tkeys <= _SIMPLE_INT_SET:
+                arr = pa.array(np.asarray(vals, dtype=np.int64), type=pa.int64())
+            elif tkeys <= _SIMPLE_BOOL_SET:
+                arr = pa.array(np.asarray(vals, dtype=bool), type=pa.bool_())
+            elif tkeys <= _SIMPLE_FLOAT_SET or tkeys <= _SIMPLE_FLOAT_NONE_SET or tkeys <= _SIMPLE_FLOAT_INT_SET:
+                arr = pa.array(np.asarray(vals, dtype=np.float64), type=pa.float64())
+            elif tkeys <= _SIMPLE_LIST_NONE_SET:
+                packed = pack_list_c(vals) if pack_list_c is not None else None
+                if packed is not None:
+                    offsets, flat_vals, null_mask = packed
+                    val_pa = pa.array(flat_vals)
+                    off_pa = pa.array(offsets, type=pa.int32())
+                    mask_pa = pa.array(null_mask, type=pa.bool_()) if null_mask is not None else None
+                    arr = pa.ListArray.from_arrays(off_pa, val_pa, mask=mask_pa)
+                else:
+                    try:
+                        arr = pa.array(vals)
+                    except Exception:
+                        return None
+            else:
+                return None
+            names.append(k)
+            arrays.append(arr)
+
+        return pa.Table.from_arrays(arrays, names=names)
 
     def to_dataframe(self) -> pd.DataFrame:
         n = self.n_rows
@@ -993,6 +1119,10 @@ class MetricFileFastAggregator:
         buffers = self._buffers
         for dataframe in records:
             metric_name = dataframe["metric_statistics_name"]
+            buf = buffers.get(metric_name)
+            if buf is not None and buf.try_append_fast(dataframe):
+                continue
+
             has_list = False
             can_fast = True
             for v in dataframe.values():
@@ -1005,7 +1135,6 @@ class MetricFileFastAggregator:
                     can_fast = False
                     break
             if can_fast and has_list:
-                buf = buffers.get(metric_name)
                 if buf is None:
                     buf = _ColumnarMetricBuffer()
                     buffers[metric_name] = buf
@@ -1021,3 +1150,33 @@ class MetricFileFastAggregator:
             name: (dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True))
             for name, dfs in self.metrics.items()
         }
+
+    def prepare_parquet_payloads(self) -> List[Tuple[str, Any, bool]]:
+        """Build write-ready payloads ``(metric_name, pa_table_or_df, is_pyarrow_table)``.
+
+        Clean buffers without prior flushes convert directly to PyArrow Tables on the calling
+        thread (avoiding GIL contention across writer threads); any edge-case or multi-frame
+        metric falls back to pandas DataFrame.
+        """
+        payloads: List[Tuple[str, Any, bool]] = []
+        seen: Set[str] = set()
+        for metric_name in list(self._buffers.keys()):
+            seen.add(metric_name)
+            buf = self._buffers.pop(metric_name)
+            prior = self.metrics.get(metric_name)
+            if not prior and buf.n_rows > 0:
+                pa_tbl = buf.to_pyarrow_table()
+                if pa_tbl is not None:
+                    payloads.append((metric_name, pa_tbl, True))
+                    continue
+            if buf.n_rows > 0:
+                self.metrics[metric_name].append(buf.to_dataframe())
+            dfs = self.metrics[metric_name]
+            df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
+            payloads.append((metric_name, df, False))
+
+        for metric_name, dfs in self.metrics.items():
+            if metric_name not in seen and dfs:
+                df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
+                payloads.append((metric_name, df, False))
+        return payloads

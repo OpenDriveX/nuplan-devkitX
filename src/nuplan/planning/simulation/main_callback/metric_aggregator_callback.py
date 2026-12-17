@@ -1,15 +1,43 @@
+import concurrent.futures
 import logging
 import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Tuple
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.utils.io_utils import list_files_in_directory
 from nuplan.common.utils.s3_utils import is_s3_path
 from nuplan.planning.metrics.aggregator.abstract_metric_aggregator import AbstractMetricAggregator
+from nuplan.planning.metrics.aggregator.weighted_average_metric_aggregator import WeightedAverageMetricAggregator
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
 from nuplan.planning.simulation.main_callback.abstract_main_callback import AbstractMainCallback
 
 logger = logging.getLogger(__name__)
+
+_WEIGHTED_AVG_PARQUET_COLUMNS: List[str] = [
+    "metric_statistics_name",
+    "scenario_name",
+    "scenario_type",
+    "log_name",
+    "planner_name",
+    "metric_score",
+]
+
+
+def _load_metric_parquet_safe(
+    file: Path, columns: Optional[List[str]]
+) -> Tuple[Path, Optional[MetricStatisticsDataFrame], Optional[Exception]]:
+    """Load one metric parquet file (with optional column projection and full-schema fallback)."""
+    if columns is not None:
+        try:
+            return file, MetricStatisticsDataFrame.load_parquet(file, columns=columns), None
+        except Exception:
+            # Fall back to full-column read if a custom/legacy parquet lacks an optional projected column.
+            pass
+    try:
+        return file, MetricStatisticsDataFrame.load_parquet(file), None
+    except (FileNotFoundError, Exception) as e:
+        return file, None, e
 
 
 class MetricAggregatorCallback(AbstractMainCallback):
@@ -24,35 +52,67 @@ class MetricAggregatorCallback(AbstractMainCallback):
         """Callback before end of the main function."""
         start_time = time.perf_counter()
 
+        s3_save_path = is_s3_path(self._metric_save_path)
         # Stop if no metric save path
-        if not is_s3_path(self._metric_save_path) and not self._metric_save_path.exists():
+        if not s3_save_path and not self._metric_save_path.exists():
             return
+
+        fast_mode = is_fast_enabled()
+        metrics: Optional[List[Path]] = None
 
         # Run a list of metric aggregators
         for metric_aggregator in self._metric_aggregators:
             # Load metric parquet files
             metric_dataframes = {}
 
-            if is_s3_path(self._metric_save_path):
-                metrics = [
-                    path for path in list_files_in_directory(self._metric_save_path) if path.suffix == ".parquet"
-                ]
-            else:
-                metrics = list(self._metric_save_path.rglob("*.parquet"))
+            if metrics is None or not fast_mode:
+                if s3_save_path:
+                    metrics = [
+                        path for path in list_files_in_directory(self._metric_save_path) if path.suffix == ".parquet"
+                    ]
+                else:
+                    metrics = list(self._metric_save_path.rglob("*.parquet"))
 
             if not metric_aggregator.challenge:
                 challenge_metrics = list(metrics)
             else:
                 challenge_metrics = [path for path in metrics if metric_aggregator.challenge in str(path)]
 
-            for file in challenge_metrics:
-                # Skip loading if the file cannot be loaded as parquet format
-                try:
-                    metric_statistic_dataframe = MetricStatisticsDataFrame.load_parquet(file)
-                    metric_statistic_name = metric_statistic_dataframe.metric_statistic_name
-                    metric_dataframes[metric_statistic_name] = metric_statistic_dataframe
-                except (FileNotFoundError, Exception) as e:
-                    logger.info(f"Cannot load the file: {file}, error: {e}")
+            projected_cols = (
+                _WEIGHTED_AVG_PARQUET_COLUMNS
+                if fast_mode and type(metric_aggregator) is WeightedAverageMetricAggregator
+                else None
+            )
+
+            if fast_mode and not s3_save_path and len(challenge_metrics) >= 2:
+                from nuplan._fast.hardware import compute_conservative_workers
+
+                n_rd = min(
+                    16,
+                    max(8, compute_conservative_workers(use_process_pool=False, workload="io")),
+                    len(challenge_metrics),
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_rd) as rd_pool:
+                    loaded = list(
+                        rd_pool.map(lambda p: _load_metric_parquet_safe(p, projected_cols), challenge_metrics)
+                    )
+                for file, metric_statistic_dataframe, err in loaded:
+                    if metric_statistic_dataframe is not None:
+                        metric_dataframes[metric_statistic_dataframe.metric_statistic_name] = (
+                            metric_statistic_dataframe
+                        )
+                    elif err is not None:
+                        logger.info(f"Cannot load the file: {file}, error: {err}")
+            else:
+                for file in challenge_metrics:
+                    # Skip loading if the file cannot be loaded as parquet format
+                    _, metric_statistic_dataframe, err = _load_metric_parquet_safe(file, projected_cols)
+                    if metric_statistic_dataframe is not None:
+                        metric_dataframes[metric_statistic_dataframe.metric_statistic_name] = (
+                            metric_statistic_dataframe
+                        )
+                    elif err is not None:
+                        logger.info(f"Cannot load the file: {file}, error: {err}")
 
             if metric_dataframes:
                 logger.info(f"Running metric aggregator: {metric_aggregator.name}")

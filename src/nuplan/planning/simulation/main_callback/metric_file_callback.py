@@ -5,7 +5,7 @@ import pathlib
 import pickle
 import time
 from collections import defaultdict
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 import pandas
 
@@ -113,20 +113,34 @@ class MetricFileCallback(AbstractMainCallback):
                         delete_file(scenario_metric_file)
 
         if fast_aggregator is not None:
-            finalized = fast_aggregator.finalize()
             out_s3 = is_s3_path(self._metric_file_output_path)
-            if not out_s3 and len(finalized) >= 2:
-                def _write_parquet(item: Tuple[str, pandas.DataFrame]) -> None:
-                    metric_name, df = item
-                    save_path = self._metric_file_output_path / (metric_name + '.parquet')
-                    df.to_parquet(safe_path_to_string(save_path))
+            if not out_s3:
+                payloads = fast_aggregator.prepare_parquet_payloads()
+                if payloads:
+                    import pyarrow.parquet as pq
 
-                from nuplan._fast.hardware import compute_conservative_workers
+                    def _write_payload(item: Tuple[str, Any, bool]) -> None:
+                        metric_name, payload, is_pa = item
+                        save_path = safe_path_to_string(self._metric_file_output_path / (metric_name + '.parquet'))
+                        if is_pa:
+                            pq.write_table(payload, save_path)
+                        else:
+                            payload.to_parquet(save_path)
 
-                n_wr = min(8, compute_conservative_workers(use_process_pool=False, workload="io"), len(finalized))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
-                    list(wr_pool.map(_write_parquet, finalized.items()))
+                    if len(payloads) >= 2:
+                        from nuplan._fast.hardware import compute_conservative_workers
+
+                        n_wr = min(
+                            24,
+                            max(8, compute_conservative_workers(use_process_pool=False, workload="io")),
+                            len(payloads),
+                        )
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
+                            list(wr_pool.map(_write_payload, payloads))
+                    else:
+                        _write_payload(payloads[0])
             else:
+                finalized = fast_aggregator.finalize()
                 for metric_statistics_name, concat_pandas in finalized.items():
                     save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
                     concat_pandas.to_parquet(safe_path_to_string(save_path))

@@ -103,8 +103,13 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
         :param scenario_metric_columns: Scenario metric column in the format of {scenario_names: {metric_column:
         value}}.
         """
-        excluded_columns = ['log_name', 'planner_name', 'aggregator_type', 'scenario_type', 'num_scenarios', 'score']
-        for scenario_name, columns in scenario_metric_columns.items():
+        excluded_columns = frozenset(
+            ('log_name', 'planner_name', 'aggregator_type', 'scenario_type', 'num_scenarios', 'score')
+        )
+        multiple_metrics = frozenset(self._multiple_metrics) if self._multiple_metrics else None
+        weight_cache: Dict[str, float] = {}
+        get_weight = self._get_metric_weight
+        for columns in scenario_metric_columns.values():
             metric_scores = 0.0
             sum_weights = 0.0
             multiple_factor = 1.0
@@ -112,17 +117,18 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
                 # Skip if column key is excluded or the value is None
                 if column_key in excluded_columns or column_value is None:
                     continue
-                if self._multiple_metrics and column_key in self._multiple_metrics:
+                if multiple_metrics is not None and column_key in multiple_metrics:
                     multiple_factor *= column_value
                 else:
-                    weight = self._get_metric_weight(metric_name=column_key)
-                    assert column_value is not None, f"Metric: {column_key} value should not be None!"
-                    assert weight is not None, f"Metric: {column_key} weight " f"should not be None!"
+                    weight = weight_cache.get(column_key)
+                    if weight is None:
+                        weight = get_weight(metric_name=column_key)
+                        assert weight is not None, f"Metric: {column_key} weight " f"should not be None!"
+                        weight_cache[column_key] = weight
                     sum_weights += weight
                     metric_scores += weight * column_value
             weighted_average_score = metric_scores / sum_weights if sum_weights else 0.0
-            final_score = multiple_factor * weighted_average_score
-            scenario_metric_columns[scenario_name]['score'] = final_score
+            columns['score'] = multiple_factor * weighted_average_score
 
     @staticmethod
     def _group_scenario_type_metric(
