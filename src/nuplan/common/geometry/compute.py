@@ -3,7 +3,6 @@ from typing import List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.interpolate import interp1d
 from shapely.geometry import Polygon
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
@@ -22,7 +21,7 @@ from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
 from nuplan.common.geometry.transform import translate_laterally, translate_longitudinally
 
 _TWO_PI = 2 * np.pi
-_INTERP1D_TYPE = interp1d
+_INTERP1D_TYPE = None
 
 
 def lateral_distance(reference: StateSE2, other: Point2D) -> float:
@@ -198,9 +197,14 @@ class AngularInterpolator:
         :param states: x values for interpolation
         :param angular_states: y values for interpolation
         """
+        global _INTERP1D_TYPE
+        if _INTERP1D_TYPE is None:
+            from scipy.interpolate import interp1d as _interp1d
+
+            _INTERP1D_TYPE = _interp1d
         _angular_states = np.unwrap(angular_states, axis=0)
 
-        self.interpolator = interp1d(states, _angular_states, axis=0)
+        self.interpolator = _INTERP1D_TYPE(states, _angular_states, axis=0)
         self._exact_x: Optional[npt.NDArray[np.float64]] = None
         self._exact_y: Optional[npt.NDArray[np.float64]] = None
         if isinstance(self.interpolator, _INTERP1D_TYPE):
@@ -222,6 +226,7 @@ class AngularInterpolator:
             and is_exact_math_mode()
             and self._exact_x is not None
             and self._exact_y is not None
+            and _INTERP1D_TYPE is not None
             and isinstance(self.interpolator, _INTERP1D_TYPE)
         ):
             xs = self._exact_x

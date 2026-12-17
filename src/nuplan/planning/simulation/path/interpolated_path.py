@@ -1,8 +1,7 @@
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
-import scipy.interpolate as sp_interp
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.trajectory import (
@@ -15,6 +14,17 @@ from nuplan._fast.trajectory import (
 from nuplan.common.actor_state.state_representation import ProgressStateSE2
 from nuplan.common.geometry.compute import AngularInterpolator
 from nuplan.planning.simulation.path.path import AbstractPath
+
+sp_interp: Any = None
+
+
+def _get_sp_interp() -> Any:
+    global sp_interp
+    if sp_interp is None:
+        import scipy.interpolate as _sp_interp
+
+        sp_interp = _sp_interp
+    return sp_interp
 
 
 class InterpolatedPath(AbstractPath):
@@ -60,7 +70,7 @@ class InterpolatedPath(AbstractPath):
 
         linear_states = np.array(linear_states, dtype='float64')  # type: ignore
         angular_states = np.array(angular_states, dtype='float64')  # type: ignore
-        self._function_interp_linear = sp_interp.interp1d(progress, linear_states, axis=0)
+        self._function_interp_linear = _get_sp_interp().interp1d(progress, linear_states, axis=0)
         self._angular_interpolator = AngularInterpolator(progress, angular_states)
 
     @property
@@ -158,7 +168,7 @@ class InterpolatedPath(AbstractPath):
             progress = [point.progress for point in self._path]
             linear_states = np.array([[point.progress, point.x, point.y] for point in self._path], dtype='float64')
             angular_states = np.array([[point.heading] for point in self._path], dtype='float64')
-            self._function_interp_linear = sp_interp.interp1d(progress, linear_states, axis=0)
+            self._function_interp_linear = _get_sp_interp().interp1d(progress, linear_states, axis=0)
             self._angular_interpolator = AngularInterpolator(progress, angular_states)
 
     def get_state_at_progress(self, progress: float) -> ProgressStateSE2:

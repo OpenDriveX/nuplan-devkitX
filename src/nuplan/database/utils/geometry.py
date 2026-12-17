@@ -2,8 +2,8 @@ import math
 
 import numpy as np
 import numpy.typing as npt
+
 from nuplan.common.geometry.quaternion import Quaternion
-from scipy.spatial import ConvexHull
 
 
 def quaternion_yaw(q: Quaternion) -> float:
@@ -135,6 +135,8 @@ def minimum_bounding_rectangle(points: npt.NDArray[np.float64]) -> npt.NDArray[n
     assert points.ndim == 2, "Points ndim should be 2."
     assert points.shape[1] == 2, "Points shape: n x 2 where n>= 3."
     assert points.shape[0] >= 3, "Points shape: n x 2 where n>= 3."
+
+    from scipy.spatial import ConvexHull
 
     pi2 = np.pi / 2.0
 

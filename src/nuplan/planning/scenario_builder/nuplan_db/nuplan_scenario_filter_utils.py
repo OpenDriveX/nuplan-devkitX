@@ -27,7 +27,6 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
     absolute_path_to_log_name,
     download_file_if_necessary,
 )
-from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import get_neighbor_vector_map
 from nuplan.planning.utils.multithreading.worker_utils import WorkerPool, worker_map
 
 logger = logging.getLogger(__name__)
@@ -651,6 +650,8 @@ def _ego_has_route(scenario: NuPlanScenario, map_radius: float) -> bool:
     to check for on-route lane segments.
     :return: True if there is at least one on-route lane segment in the VectorMap.
     """
+    from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import get_neighbor_vector_map
+
     ego_state = scenario.initial_ego_state
     ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
     _, _, _, _, lane_seg_roadblock_ids = get_neighbor_vector_map(scenario.map_api, ego_coords, map_radius)

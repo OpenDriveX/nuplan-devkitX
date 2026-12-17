@@ -372,6 +372,18 @@ NB_MODULE(_fast_sim_cpp, m) {
         nb::arg("default_scenario_name"),
         nb::arg("equisample_per_type") = 0,
         "GIL-free multi-threaded C++20 grouped scenario discovery with optional C++-side equisampling.");
+    m.def(
+        "fetch_mission_goals_batch_c",
+        [](nb::handle db_groups, int num_threads) -> nb::object {
+            PyObject* res = fetch_mission_goals_batch_raw(db_groups.ptr(), num_threads);
+            if (!res) [[unlikely]] {
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(res);
+        },
+        nb::arg("db_groups"),
+        nb::arg("num_threads") = 1,
+        "GIL-free multi-threaded C++20 bulk mission-goal prefetch across local SQLite DB files.");
 
     // -----------------------------------------------------------------------
     // Native typed nanobind + GIL-released pure C++20 compute kernels

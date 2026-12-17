@@ -67,6 +67,8 @@ from nuplan.planning.simulation.observation.observation_type import (
 )
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
+_ORIG_GET_MISSION_GOAL_FN = get_mission_goal_for_sensor_data_token_from_db
+
 
 class NuPlanScenario(AbstractScenario):
     """Scenario implementation for the nuPlan dataset that is used in training and simulation."""

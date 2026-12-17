@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
-import cv2
 import numpy as np
 import numpy.typing as npt
-import PIL.Image as PilImage
+
+if TYPE_CHECKING:
+    import PIL.Image as PilImage
 
 
 class Image:
@@ -61,6 +62,8 @@ class Image:
         is a convenience for to be used with cv2.imshow(). A non caching variation to save on memory if needed.
         :return: An image as a CV2 image.
         """
+        import cv2
+
         return cast(npt.NDArray[np.uint8], cv2.cvtColor(np.array(self._image, dtype=np.uint8), cv2.COLOR_RGB2BGR))
 
     @classmethod
@@ -70,4 +73,6 @@ class Image:
         :param blob: Data to load.
         :return: An Image object.
         """
+        import PIL.Image as PilImage
+
         return cls(PilImage.open(blob))

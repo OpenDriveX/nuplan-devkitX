@@ -3991,4 +3991,249 @@ PyObject* discover_scenarios_grouped_raw(
     return out_dict;
 }
 
+namespace {
+
+struct MissionGoalVal {
+    bool found{false};
+    double vals[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};  // x, y, qw, qx, qy, qz
+};
+
+[[nodiscard]] bool fetch_mission_goals_single_db_impl(
+    const char* db_path,
+    const std::vector<std::string>& tok_blobs,
+    std::vector<MissionGoalVal>& out_goals) {
+    out_goals.assign(tok_blobs.size(), MissionGoalVal{});
+    if (tok_blobs.empty()) return true;
+
+    struct stat st{};
+    if (stat(db_path, &st) != 0) {
+        return false;
+    }
+    bool has_sidecar = false;
+    {
+        std::string wal_p(db_path);
+        wal_p += "-wal";
+        struct stat wst{};
+        if (stat(wal_p.c_str(), &wst) == 0) {
+            has_sidecar = true;
+        } else {
+            std::string jrn_p(db_path);
+            jrn_p += "-journal";
+            struct stat jst{};
+            if (stat(jrn_p.c_str(), &jst) == 0) {
+                has_sidecar = true;
+            }
+        }
+    }
+
+    sqlite3* db = open_ro_sqlite_handle(db_path, has_sidecar, /*enable_mmap=*/false);
+    if (!db) return false;
+    struct DbCloser {
+        sqlite3* handle;
+        ~DbCloser() {
+            if (handle) sqlite3_close_v2(handle);
+        }
+    } closer{db};
+
+    sqlite3_stmt* stmt = nullptr;
+    constexpr const char* kSql =
+        "SELECT ep.x, ep.y, ep.qw, ep.qx, ep.qy, ep.qz "
+        "FROM lidar_pc AS lp "
+        "INNER JOIN scene AS s ON s.token = lp.scene_token "
+        "INNER JOIN ego_pose AS ep ON ep.token = s.goal_ego_pose_token "
+        "WHERE lp.token = ?";
+    if (sqlite3_prepare_v2(db, kSql, -1, &stmt, nullptr) != kSqliteOk || !stmt) {
+        return false;
+    }
+    struct StmtGuard {
+        sqlite3_stmt* s;
+        ~StmtGuard() {
+            if (s) sqlite3_finalize(s);
+        }
+    } sg{stmt};
+
+    for (size_t i = 0; i < tok_blobs.size(); ++i) {
+        const auto& b = tok_blobs[i];
+        sqlite3_reset(stmt);
+        sqlite3_bind_blob(stmt, 1, b.data(), static_cast<int>(b.size()), SQLITE_STATIC);
+        const int rc = sqlite3_step(stmt);
+        if (rc == kSqliteDone) {
+            out_goals[i].found = false;
+            continue;
+        }
+        if (rc != kSqliteRow) {
+            return false;
+        }
+        for (int c = 0; c < 6; ++c) {
+            const int ct = sqlite3_column_type(stmt, c);
+            if (ct != kSqliteFloat && ct != kSqliteInteger) {
+                return false;
+            }
+            out_goals[i].vals[c] = sqlite3_column_double(stmt, c);
+        }
+        // Ensure execute_one uniqueness semantics: if >1 row, fall back to Python.
+        if (sqlite3_step(stmt) != kSqliteDone) {
+            return false;
+        }
+        out_goals[i].found = true;
+    }
+    return true;
+}
+
+}  // namespace
+
+PyObject* fetch_mission_goals_batch_raw(PyObject* db_groups_seq, int num_threads) {
+    PyObject* fast_groups = PySequence_Fast(db_groups_seq, "db_groups must be a sequence");
+    if (!fast_groups) return nullptr;
+    const Py_ssize_t n_dbs = PySequence_Fast_GET_SIZE(fast_groups);
+    PyObject** grp_items = PySequence_Fast_ITEMS(fast_groups);
+
+    std::vector<std::string> db_paths;
+    std::vector<std::vector<std::string>> db_tokens;
+    db_paths.reserve(static_cast<size_t>(n_dbs));
+    db_tokens.reserve(static_cast<size_t>(n_dbs));
+
+    for (Py_ssize_t i = 0; i < n_dbs; ++i) {
+        PyObject* pair = PySequence_Fast(grp_items[i], "db_groups item must be (path, tokens)");
+        if (!pair) {
+            Py_DECREF(fast_groups);
+            return nullptr;
+        }
+        if (PySequence_Fast_GET_SIZE(pair) != 2) {
+            Py_DECREF(pair);
+            Py_DECREF(fast_groups);
+            PyErr_SetString(PyExc_ValueError, "db_groups item must have length 2");
+            return nullptr;
+        }
+        PyObject* path_obj = PySequence_Fast_GET_ITEM(pair, 0);
+        PyObject* toks_obj = PySequence_Fast_GET_ITEM(pair, 1);
+        if (!PyUnicode_Check(path_obj)) {
+            Py_DECREF(pair);
+            Py_DECREF(fast_groups);
+            PyErr_SetString(PyExc_TypeError, "db_path must be str");
+            return nullptr;
+        }
+        Py_ssize_t plen = 0;
+        const char* pdata = PyUnicode_AsUTF8AndSize(path_obj, &plen);
+        if (!pdata) {
+            Py_DECREF(pair);
+            Py_DECREF(fast_groups);
+            return nullptr;
+        }
+        PyObject* fast_toks = PySequence_Fast(toks_obj, "tokens must be a sequence");
+        if (!fast_toks) {
+            Py_DECREF(pair);
+            Py_DECREF(fast_groups);
+            return nullptr;
+        }
+        const Py_ssize_t nt = PySequence_Fast_GET_SIZE(fast_toks);
+        PyObject** t_items = PySequence_Fast_ITEMS(fast_toks);
+        std::vector<std::string> blobs;
+        blobs.reserve(static_cast<size_t>(nt));
+        for (Py_ssize_t j = 0; j < nt; ++j) {
+            Py_buffer view{};
+            if (PyObject_GetBuffer(t_items[j], &view, PyBUF_SIMPLE) != 0) {
+                Py_DECREF(fast_toks);
+                Py_DECREF(pair);
+                Py_DECREF(fast_groups);
+                return nullptr;
+            }
+            blobs.emplace_back(static_cast<const char*>(view.buf), static_cast<size_t>(view.len));
+            PyBuffer_Release(&view);
+        }
+        Py_DECREF(fast_toks);
+        Py_DECREF(pair);
+        db_paths.emplace_back(pdata, static_cast<size_t>(plen));
+        db_tokens.push_back(std::move(blobs));
+    }
+    Py_DECREF(fast_groups);
+
+    const size_t count = db_paths.size();
+    if (count == 0) {
+        return PyList_New(0);
+    }
+
+    std::vector<std::vector<MissionGoalVal>> all_goals(count);
+    std::vector<uint8_t> all_ok(count, 0);
+    const size_t n_workers = std::min(count, static_cast<size_t>(std::max(1, num_threads)));
+
+    Py_BEGIN_ALLOW_THREADS
+    if (n_workers <= 1) {
+        for (size_t i = 0; i < count; ++i) {
+            try {
+                all_ok[i] = fetch_mission_goals_single_db_impl(db_paths[i].c_str(), db_tokens[i], all_goals[i]) ? 1 : 0;
+            } catch (...) {
+                all_ok[i] = 0;
+            }
+        }
+    } else {
+        std::atomic<size_t> next_idx{0};
+        std::vector<std::thread> threads;
+        threads.reserve(n_workers);
+        for (size_t t = 0; t < n_workers; ++t) {
+            threads.emplace_back([&]() {
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= count) break;
+                    try {
+                        all_ok[i] =
+                            fetch_mission_goals_single_db_impl(db_paths[i].c_str(), db_tokens[i], all_goals[i]) ? 1 : 0;
+                    } catch (...) {
+                        all_ok[i] = 0;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject* out = PyList_New(static_cast<Py_ssize_t>(count));
+    if (!out) return nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (!all_ok[i]) {
+            PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i), Py_NewRef(Py_None));
+            continue;
+        }
+        const auto& gv = all_goals[i];
+        PyObject* sub = PyList_New(static_cast<Py_ssize_t>(gv.size()));
+        if (!sub) {
+            Py_DECREF(out);
+            return nullptr;
+        }
+        for (size_t j = 0; j < gv.size(); ++j) {
+            if (!gv[j].found) {
+                PyList_SET_ITEM(sub, static_cast<Py_ssize_t>(j), Py_NewRef(Py_None));
+                continue;
+            }
+            PyObject* tup = PyTuple_New(6);
+            if (!tup) {
+                Py_DECREF(sub);
+                Py_DECREF(out);
+                return nullptr;
+            }
+            bool ok_f = true;
+            for (int c = 0; c < 6; ++c) {
+                PyObject* f = PyFloat_FromDouble(gv[j].vals[c]);
+                if (!f) {
+                    ok_f = false;
+                    break;
+                }
+                PyTuple_SET_ITEM(tup, c, f);
+            }
+            if (!ok_f) {
+                Py_DECREF(tup);
+                Py_DECREF(sub);
+                Py_DECREF(out);
+                return nullptr;
+            }
+            PyList_SET_ITEM(sub, static_cast<Py_ssize_t>(j), tup);
+        }
+        PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i), sub);
+    }
+    return out;
+}
+
 }  // namespace nuplan_fast

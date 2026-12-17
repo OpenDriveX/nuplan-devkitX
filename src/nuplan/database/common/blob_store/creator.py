@@ -2,13 +2,9 @@ import logging
 import os
 from typing import NamedTuple, Optional
 
-import httpx
-
 from nuplan.database.common.blob_store.blob_store import BlobStore
 from nuplan.database.common.blob_store.cache_store import CacheStore
-from nuplan.database.common.blob_store.http_store import HttpStore
 from nuplan.database.common.blob_store.local_store import LocalStore
-from nuplan.database.common.blob_store.s3_store import S3Store
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +60,10 @@ class BlobStoreCreator:
         :return: Blob storage created.
         """
         if NUPLAN_DATA_STORE == "http":
+            import httpx
+
+            from nuplan.database.common.blob_store.http_store import HttpStore
+
             # Alerts the user with an exception if we can't access the data server.
             if not conf.http_root_url:
                 raise ValueError("HTTP root url to be specified if using http storage.")
@@ -76,6 +76,8 @@ class BlobStoreCreator:
             return LocalStore(data_root)
         # Default to S3 if environment variable is empty or not set.
         elif NUPLAN_DATA_STORE == "s3":
+            from nuplan.database.common.blob_store.s3_store import S3Store
+
             if not conf.s3_root_url:
                 raise ValueError("S3 root url to be specified if using s3 storage. " f"s3_root_url: {conf.s3_root_url}")
             store = S3Store(conf.s3_root_url, show_progress=verbose)

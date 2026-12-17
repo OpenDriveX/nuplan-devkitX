@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 try:
     import fcntl
 except ImportError:  # Windows does not provide POSIX fcntl
@@ -9,13 +11,11 @@ import os
 import time
 import warnings
 from functools import lru_cache
-from typing import Any, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
 
 import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
-import pyogrio
-import rasterio
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
@@ -35,10 +35,32 @@ from nuplan.database.maps_db.imapsdb import IMapsDB
 from nuplan.database.maps_db.layer import MapLayer
 from nuplan.database.maps_db.metadata import MapLayerMeta
 
+if TYPE_CHECKING:
+    import rasterio
+
 logger = logging.getLogger(__name__)
 
-# To silence NotGeoreferencedWarning
-warnings.filterwarnings("ignore", category=rasterio.errors.NotGeoreferencedWarning)
+_pyogrio: Any = None
+_rasterio: Any = None
+
+
+def _get_pyogrio() -> Any:
+    global _pyogrio
+    if _pyogrio is None:
+        import pyogrio as _pg
+
+        _pyogrio = _pg
+    return _pyogrio
+
+
+def _get_rasterio() -> Any:
+    global _rasterio
+    if _rasterio is None:
+        import rasterio as _rio
+
+        warnings.filterwarnings("ignore", category=_rio.errors.NotGeoreferencedWarning)
+        _rasterio = _rio
+    return _rasterio
 
 # Available map locations
 MAP_LOCATIONS = {'sg-one-north', 'us-ma-boston', 'us-nv-las-vegas-strip', 'us-pa-pittsburgh-hazelwood'}
@@ -291,7 +313,7 @@ class GPKGMapsDB(IMapsDB):
                 if fast_mode:
                     set_cached_projection(path_on_disk, projection_system)
 
-            gdf_in_pixel_coords = pyogrio.read_dataframe(path_on_disk, layer=layer_name, fid_as_index=True)
+            gdf_in_pixel_coords = _get_pyogrio().read_dataframe(path_on_disk, layer=layer_name, fid_as_index=True)
             if fast_mode:
                 gdf_in_utm_coords = fast_reproject_gdf(gdf_in_pixel_coords, projection_system)
             else:
@@ -316,7 +338,7 @@ class GPKGMapsDB(IMapsDB):
         path_on_disk = os.path.join(self._map_root, rel_path)
         self._blob_store.save_to_disk(rel_path)
 
-        return pyogrio.list_layers(path_on_disk)  # type: ignore
+        return _get_pyogrio().list_layers(path_on_disk)  # type: ignore
 
     def purge_cache(self) -> None:
         """Inherited, see superclass."""
@@ -338,7 +360,7 @@ class GPKGMapsDB(IMapsDB):
         # Save the gpkg file to disk.
         self._blob_store.save_to_disk(rel_path)
 
-        return rasterio.open(path_on_disk)
+        return _get_rasterio().open(path_on_disk)  # type: ignore[no-any-return]
 
     def get_layer_dataset(self, location: str, layer_name: str) -> rasterio.DatasetReader:
         """
@@ -357,7 +379,7 @@ class GPKGMapsDB(IMapsDB):
                     f"Layer '{layer_name}' not found in map '{location}', " f"version '{self.get_version(location)}'"
                 )
 
-            return rasterio.open(layer_dataset_path)
+            return _get_rasterio().open(layer_dataset_path)  # type: ignore[no-any-return]
 
     def get_raster_layer_names(self, location: str) -> Sequence[str]:
         """

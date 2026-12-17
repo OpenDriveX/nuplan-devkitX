@@ -27,6 +27,16 @@ def locate_cached(target: str) -> Any:
     return obj
 
 
+def fast_has_key(cfg: Any, key: str) -> bool:
+    """O(1) equivalent of ``key in cfg`` avoiding OmegaConf struct-mode exception formatting."""
+    if isinstance(cfg, dict):
+        return key in cfg
+    content = getattr(cfg, "_content", None)
+    if isinstance(content, dict) and key not in content:
+        return False
+    return key in cfg
+
+
 def _overrides_need_hydra(overrides: Dict[str, Any]) -> bool:
     """Return True if any override uses Hydra directives or container/nested-target values."""
     for k, v in overrides.items():
@@ -65,6 +75,26 @@ def _scan_interpolations(cfg: Any) -> Tuple[Set[str], bool]:
         nonlocal has_complex
         if isinstance(obj, str):
             _inspect_str(obj)
+        elif isinstance(obj, DictConfig):
+            content = getattr(obj, "_content", None)
+            if isinstance(content, dict):
+                for k, node in content.items():
+                    if isinstance(k, str):
+                        _inspect_str(k)
+                    _walk(node)
+            elif isinstance(content, str):
+                _inspect_str(content)
+            elif content is not None:
+                has_complex = True
+        elif isinstance(obj, ListConfig):
+            content = getattr(obj, "_content", None)
+            if isinstance(content, list):
+                for node in content:
+                    _walk(node)
+            elif isinstance(content, str):
+                _inspect_str(content)
+            elif content is not None:
+                has_complex = True
         elif isinstance(obj, dict):
             for k, v in obj.items():
                 if isinstance(k, str):
@@ -73,14 +103,12 @@ def _scan_interpolations(cfg: Any) -> Tuple[Set[str], bool]:
         elif isinstance(obj, (list, tuple)):
             for item in obj:
                 _walk(item)
+        else:
+            raw_val = getattr(obj, "_val", None)
+            if isinstance(raw_val, str):
+                _inspect_str(raw_val)
 
-    if isinstance(cfg, (DictConfig, ListConfig)):
-        try:
-            raw = OmegaConf.to_container(cfg, resolve=False)
-        except Exception:
-            return roots, True
-        _walk(raw)
-    elif isinstance(cfg, (dict, list, tuple)):
+    if isinstance(cfg, (DictConfig, ListConfig, dict, list, tuple)):
         _walk(cfg)
     return roots, has_complex
 
@@ -241,8 +269,8 @@ def _has_structured_non_target_dict(
 ) -> bool:
     """Return True if ``cfg`` has a structured DictConfig that ``partial``/``object`` preserves as dataclass."""
     if isinstance(cfg, DictConfig):
-        if "_target_" in cfg:
-            sub_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else convert_mode
+        if fast_has_key(cfg, "_target_"):
+            sub_mode = str(cfg["_convert_"]).lower() if fast_has_key(cfg, "_convert_") else convert_mode
             for k in cfg.keys():
                 if k in ("_target_", "_recursive_", "_convert_"):
                     continue
@@ -276,7 +304,7 @@ def compile_instantiate_plan(
     try:
         interp_roots, has_complex_interp = _scan_interpolations(cfg)
         if isinstance(cfg, DictConfig):
-            top_mode = str(cfg["_convert_"]).lower() if "_convert_" in cfg else "none"
+            top_mode = str(cfg["_convert_"]).lower() if fast_has_key(cfg, "_convert_") else "none"
             if _has_structured_non_target_dict(cfg, top_mode, exclude_keys=exclude_keys):
                 return None
             raw = OmegaConf.to_container(cfg, resolve=True)
@@ -317,7 +345,7 @@ def compile_instantiate_plan(
 def _prepare_cfg_value_node(val: Any, convert_mode: str = "none") -> Tuple[Any, bool]:
     """Build a pure call-tree representation for a ``DictConfig`` value without invoking targets."""
     if isinstance(val, DictConfig):
-        if "_target_" in val:
+        if fast_has_key(val, "_target_"):
             return _prepare_dictconfig_node(val, None, default_convert_mode=convert_mode), True
         if convert_mode == "none":
             raise ValueError("nested non-target DictConfig")
@@ -387,7 +415,7 @@ def fast_instantiate(cfg: Any, **overrides: Any) -> Any:
     for advanced directives, interpolation-dependent overrides, or preparation errors; never
     catches or double-invokes target constructor exceptions.
     """
-    if isinstance(cfg, DictConfig) and "_target_" in cfg:
+    if isinstance(cfg, DictConfig) and fast_has_key(cfg, "_target_"):
         can_fast = True
         if overrides:
             if _overrides_need_hydra(overrides):

@@ -1,18 +1,19 @@
 import logging
 import os
-from typing import List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 
 from nuplan._fast.config import is_fast_enabled
-from nuplan._fast.hydra_fast import compile_instantiate_plan
+from nuplan._fast.hydra_fast import compile_instantiate_plan, fast_has_key, locate_cached
+from nuplan._fast.sqlite import prefetch_mission_goals_for_scenarios
 from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
 from nuplan.planning.script.builders.metric_builder import build_metrics_engines
 from nuplan.planning.script.builders.observation_builder import build_observations
-from nuplan.planning.script.builders.planner_builder import build_planners
-from nuplan.planning.script.builders.utils.utils_type import is_target_type
+from nuplan.planning.script.builders.planner_builder import _is_ml_planner_config, build_planners
+from nuplan.planning.script.builders.utils.utils_type import is_target_type, is_TorchModuleWrapper_config
 from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
 from nuplan.planning.simulation.callback.metric_callback import MetricCallback
 from nuplan.planning.simulation.callback.multi_callback import MultiCallback
@@ -28,6 +29,9 @@ from nuplan.planning.simulation.simulation_time_controller.abstract_simulation_t
 from nuplan.planning.utils.multithreading.worker_pool import WorkerPool
 
 logger = logging.getLogger(__name__)
+
+_ORIG_BUILD_PLANNERS = build_planners
+_ORIG_BUILD_OBSERVATIONS = build_observations
 
 
 def build_simulations(
@@ -82,23 +86,68 @@ def build_simulations(
     logger.info('Building simulations from %d scenarios...', len(scenarios))
 
     fast_mode = is_fast_enabled()
+    has_sim_log_cb = fast_has_key(cfg.callback, "simulation_log_callback")
     ego_ctrl_plan = compile_instantiate_plan(cfg.ego_controller) if fast_mode else None
     time_ctrl_plan = compile_instantiate_plan(cfg.simulation_time_controller) if fast_mode else None
     sim_log_cb_plan = (
         compile_instantiate_plan(cfg.callback["simulation_log_callback"])
-        if fast_mode and "simulation_log_callback" in cfg.callback
+        if fast_mode and has_sim_log_cb
         else None
     )
+    obs_plan = (
+        compile_instantiate_plan(cfg.observation)
+        if fast_mode
+        and build_observations is _ORIG_BUILD_OBSERVATIONS
+        and not is_TorchModuleWrapper_config(cfg.observation)
+        else None
+    )
+    planner_plans: Optional[List[Tuple[Callable[..., Any], bool]]] = None
+    if (
+        fast_mode
+        and pre_built_planners is None
+        and build_planners is _ORIG_BUILD_PLANNERS
+        and fast_has_key(cfg, "planner")
+    ):
+        compiled_planners: List[Tuple[Callable[..., Any], bool]] = []
+        all_compiled = True
+        for p_cfg in cfg.planner.values():
+            if _is_ml_planner_config(p_cfg):
+                all_compiled = False
+                break
+            p_target = p_cfg["_target_"] if fast_has_key(p_cfg, "_target_") else None
+            if not isinstance(p_target, str):
+                all_compiled = False
+                break
+            p_cls = locate_cached(p_target)
+            p_plan = compile_instantiate_plan(p_cfg)
+            if p_plan is None:
+                all_compiled = False
+                break
+            compiled_planners.append((p_plan, bool(p_cls.requires_scenario)))
+        if all_compiled and compiled_planners:
+            planner_plans = compiled_planners
+
+    if fast_mode and scenarios:
+        prefetch_threads = min(16, max(1, int(worker.number_of_threads)))
+        prefetch_mission_goals_for_scenarios(scenarios, num_threads=prefetch_threads)
+
+    history_buffer_duration = cfg.simulation_history_buffer_duration
 
     # Build a metric metadata file
     for scenario in scenarios:
 
         # Build planners
         if pre_built_planners is None:
-            if 'planner' not in cfg.keys():
-                raise KeyError('Planner not specified in config. Please specify a planner using "planner" field.')
+            if planner_plans is not None:
+                planners = [
+                    p_plan(scenario=scenario) if req_scen else p_plan()
+                    for p_plan, req_scen in planner_plans
+                ]
+            else:
+                if 'planner' not in cfg.keys():
+                    raise KeyError('Planner not specified in config. Please specify a planner using "planner" field.')
 
-            planners = build_planners(cfg.planner, scenario)
+                planners = build_planners(cfg.planner, scenario)
         else:
             planners = pre_built_planners
 
@@ -118,7 +167,11 @@ def build_simulations(
             )
 
             # Perception
-            observations: AbstractObservation = build_observations(cfg.observation, scenario=scenario)
+            observations: AbstractObservation = (
+                obs_plan(scenario=scenario)
+                if obs_plan is not None
+                else build_observations(cfg.observation, scenario=scenario)
+            )
 
             # Metric Engine
             metric_engine = metric_engines_map.get(scenario.scenario_type, None)
@@ -127,7 +180,7 @@ def build_simulations(
             else:
                 stateful_callbacks = []
 
-            if "simulation_log_callback" in cfg.callback:
+            if has_sim_log_cb:
                 stateful_callbacks.append(
                     sim_log_cb_plan(worker_pool=callbacks_worker)
                     if sim_log_cb_plan is not None
@@ -145,7 +198,7 @@ def build_simulations(
             simulation = Simulation(
                 simulation_setup=simulation_setup,
                 callback=MultiCallback(callbacks + stateful_callbacks),
-                simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
+                simulation_history_buffer_duration=history_buffer_duration,
             )
             simulations.append(SimulationRunner(simulation, planner))
 

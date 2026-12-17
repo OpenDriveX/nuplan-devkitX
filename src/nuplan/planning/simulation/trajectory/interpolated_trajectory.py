@@ -4,7 +4,6 @@ from typing import Any, List, Tuple, Type
 
 import numpy as np
 import numpy.typing as npt
-import scipy.interpolate as sp_interp
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.trajectory import (
@@ -23,6 +22,17 @@ from nuplan.common.geometry.compute import AngularInterpolator
 from nuplan.common.utils.interpolatable_state import InterpolatableState
 from nuplan.common.utils.split_state import SplitState
 from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
+
+sp_interp: Any = None
+
+
+def _get_sp_interp() -> Any:
+    global sp_interp
+    if sp_interp is None:
+        import scipy.interpolate as _sp_interp
+
+        sp_interp = _sp_interp
+    return sp_interp
 
 
 class InterpolatedTrajectory(AbstractTrajectory):
@@ -65,7 +75,7 @@ class InterpolatedTrajectory(AbstractTrajectory):
 
         linear_states = np.array(linear_states, dtype='float64')  # type: ignore
         angular_states = np.array(angular_states, dtype='float64')  # type: ignore
-        self._function_interp_linear = sp_interp.interp1d(time_series, linear_states, axis=0)
+        self._function_interp_linear = _get_sp_interp().interp1d(time_series, linear_states, axis=0)
         self._angular_interpolator = AngularInterpolator(time_series, angular_states)
 
     @classmethod
@@ -136,7 +146,7 @@ class InterpolatedTrajectory(AbstractTrajectory):
                 linear_states.append(split_state.linear_states)
                 angular_states.append(split_state.angular_states)
             self._fixed_state = trajectory[0].to_split_state().fixed_states
-            self._function_interp_linear = sp_interp.interp1d(
+            self._function_interp_linear = _get_sp_interp().interp1d(
                 time_series, np.array(linear_states, dtype='float64'), axis=0
             )
             self._angular_interpolator = AngularInterpolator(time_series, np.array(angular_states, dtype='float64'))

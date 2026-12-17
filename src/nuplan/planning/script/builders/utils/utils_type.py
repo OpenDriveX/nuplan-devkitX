@@ -3,6 +3,8 @@ from typing import Any, Callable, Dict, Type, Union, cast
 from hydra._internal.utils import _locate
 from omegaconf import DictConfig
 
+from nuplan._fast.hydra_fast import fast_has_key
+
 
 def is_TorchModuleWrapper_config(cfg: DictConfig) -> bool:
     """
@@ -10,7 +12,7 @@ def is_TorchModuleWrapper_config(cfg: DictConfig) -> bool:
     :param cfg: config
     :return: True if model_config and checkpoint_path is in the cfg, False otherwise
     """
-    return "model_config" in cfg and "checkpoint_path" in cfg
+    return fast_has_key(cfg, "model_config") and fast_has_key(cfg, "checkpoint_path")
 
 
 def is_target_type(cfg: DictConfig, target_type: Union[Type[Any], Callable[..., Any]]) -> bool:

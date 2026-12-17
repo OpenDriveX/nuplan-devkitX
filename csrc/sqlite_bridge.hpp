@@ -155,4 +155,12 @@ PyObject* discover_scenarios_grouped_raw(
     const char* default_scenario_name,
     Py_ssize_t equisample_per_type);
 
+// GIL-free multi-threaded C++20 bulk mission-goal prefetch across local DBs.
+// Input db_groups_seq: sequence of (abs_db_path: str, token_bytes_seq: sequence[bytes]).
+// Returns list aligned 1:1 with db_groups_seq; each element is either None (DB error) or
+// list aligned 1:1 with token_bytes_seq of either (x, y, qw, qx, qy, qz) or None.
+PyObject* fetch_mission_goals_batch_raw(
+    PyObject* db_groups_seq,
+    int num_threads);
+
 }  // namespace nuplan_fast

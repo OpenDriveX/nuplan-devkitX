@@ -11,7 +11,7 @@ from collections import OrderedDict
 from typing import Any, Dict, FrozenSet, Generator, Iterable, List, Optional, Tuple
 from urllib.parse import quote
 
-from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled, is_math_exact_mode
 from nuplan._fast.exact_math import exact_quaternion_yaw
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan.common.actor_state.agent import Agent
@@ -1332,6 +1332,100 @@ def discover_scenarios_grouped_fast(
         default_scenario_name,
         int(equisample_per_type),
     )
+
+
+def prefetch_mission_goals_for_scenarios(scenarios: Iterable[Any], num_threads: int = 8) -> int:
+    """Bulk-prefetch mission goals in C++20 for ``NuPlanScenario`` objects in ``scenarios``.
+
+    Populates ``_fast_mission_goal_cache``, ``_fast_mission_goal_loaded``, and
+    ``_fast_mission_goal_mode`` identically to ``NuPlanScenario.get_mission_goal()`` in both
+    ``algo_exact`` and ``math_exact`` modes. Returns the number of scenarios populated.
+    """
+    if not is_fast_enabled():
+        return 0
+    cpp = get_fast_sim_cpp()
+    fn = getattr(cpp, "fetch_mission_goals_batch_c", None) if cpp is not None else None
+    if fn is None:
+        return 0
+
+    from nuplan.planning.scenario_builder.nuplan_db import nuplan_scenario as _ns_mod
+
+    if _ns_mod.get_mission_goal_for_sensor_data_token_from_db is not _ns_mod._ORIG_GET_MISSION_GOAL_FN:
+        return 0
+
+    nuplan_scen_cls = _ns_mod.NuPlanScenario
+    cur_mode = is_math_exact_mode()
+
+    # Group scenarios needing prefetch by absolute DB file path, deduplicating tokens & path stats per DB.
+    by_db: Dict[str, Tuple[List[bytes], Dict[str, int], List[Tuple[Any, int]]]] = {}
+    path_resolve_cache: Dict[str, Optional[str]] = {}
+    for sc in scenarios:
+        if type(sc) is not nuplan_scen_cls:
+            continue
+        if sc._fast_mission_goal_loaded and sc._fast_mission_goal_mode == cur_mode:
+            continue
+        log_file = sc._log_file
+        abs_path = path_resolve_cache.get(log_file)
+        if abs_path is None:
+            if log_file in path_resolve_cache:
+                continue
+            if not _is_local_db_file(log_file):
+                path_resolve_cache[log_file] = None
+                continue
+            abs_path = os.path.abspath(log_file)
+            path_resolve_cache[log_file] = abs_path
+        tok_hex = sc._initial_lidar_token
+        try:
+            tok_b = bytes.fromhex(tok_hex)
+        except ValueError:
+            continue
+        bucket = by_db.get(abs_path)
+        if bucket is None:
+            by_db[abs_path] = ([tok_b], {tok_hex: 0}, [(sc, 0)])
+        else:
+            tok_blobs, tok_idx_map, sc_refs = bucket
+            t_idx = tok_idx_map.get(tok_hex)
+            if t_idx is None:
+                t_idx = len(tok_blobs)
+                tok_idx_map[tok_hex] = t_idx
+                tok_blobs.append(tok_b)
+            sc_refs.append((sc, t_idx))
+
+    if not by_db:
+        return 0
+
+    db_items = list(by_db.items())
+    db_groups = [(abs_path, bucket[0]) for abs_path, bucket in db_items]
+    n_threads = min(len(db_groups), max(1, int(num_threads)), 16)
+    batch_res = fn(db_groups, n_threads)
+    if batch_res is None:
+        return 0
+
+    populated = 0
+    yaw_cache: Dict[Tuple[float, float, float, float], float] = {}
+    for (_, (_, _, sc_refs)), goals_for_db in zip(db_items, batch_res):
+        if goals_for_db is None:
+            continue
+        for sc, t_idx in sc_refs:
+            raw = goals_for_db[t_idx]
+            if raw is None:
+                sc._fast_mission_goal_cache = None
+            else:
+                x, y, qw, qx, qy, qz = raw
+                qkey = (qw, qx, qy, qz)
+                yaw = yaw_cache.get(qkey)
+                if yaw is None:
+                    yaw = (
+                        exact_quaternion_yaw(qw, qx, qy, qz)
+                        if cur_mode
+                        else Quaternion(qw, qx, qy, qz).yaw_pitch_roll[0]
+                    )
+                    yaw_cache[qkey] = yaw
+                sc._fast_mission_goal_cache = _SE2_CLS(x, y, yaw)
+            sc._fast_mission_goal_loaded = True
+            sc._fast_mission_goal_mode = cur_mode
+            populated += 1
+    return populated
 
 
 def get_tracked_objects_raw_for_lidarpc_tokens_from_db(

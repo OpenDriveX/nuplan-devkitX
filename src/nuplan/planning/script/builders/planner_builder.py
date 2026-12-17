@@ -6,24 +6,21 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from nuplan._fast.config import is_fast_enabled
-from nuplan._fast.hydra_fast import fast_instantiate, locate_cached
+from nuplan._fast.hydra_fast import fast_has_key, fast_instantiate, locate_cached
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.script.builders.utils.utils_type import is_target_type
 from nuplan.planning.simulation.planner.abstract_planner import AbstractPlanner
 
 
 def _is_ml_planner_config(planner_cfg: DictConfig) -> bool:
-    if is_fast_enabled() and "model_config" not in planner_cfg and "checkpoint_path" not in planner_cfg:
-        target = planner_cfg.get("_target_", None)
+    no_ml_keys = not fast_has_key(planner_cfg, "model_config") and not fast_has_key(planner_cfg, "checkpoint_path")
+    if is_fast_enabled() and no_ml_keys:
+        target = planner_cfg["_target_"] if fast_has_key(planner_cfg, "_target_") else None
         if isinstance(target, str):
             cls = locate_cached(target)
             if getattr(cls, "__name__", None) != "MLPlanner":
                 return False
-    if (
-        importlib.util.find_spec("torch") is None
-        and "model_config" not in planner_cfg
-        and "checkpoint_path" not in planner_cfg
-    ):
+    if importlib.util.find_spec("torch") is None and no_ml_keys:
         return False
     from nuplan.planning.simulation.planner.ml_planner.ml_planner import MLPlanner
 
