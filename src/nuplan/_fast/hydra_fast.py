@@ -27,13 +27,16 @@ def locate_cached(target: str) -> Any:
     return obj
 
 
-def fast_has_key(cfg: Any, key: str) -> bool:
+def fast_has_key(cfg: Any, key: Any) -> bool:
     """O(1) equivalent of ``key in cfg`` avoiding OmegaConf struct-mode exception formatting."""
     if isinstance(cfg, dict):
         return key in cfg
     content = getattr(cfg, "_content", None)
-    if isinstance(content, dict) and key not in content:
-        return False
+    if isinstance(content, dict) and isinstance(key, str):
+        meta = getattr(cfg, "_metadata", None)
+        key_type = getattr(meta, "key_type", None) if meta is not None else None
+        if key_type in (None, Any, str, object) and key not in content:
+            return False
     return key in cfg
 
 

@@ -89,13 +89,16 @@ class MetricAggregatorCallback(AbstractMainCallback):
 
                 n_rd = min(
                     16,
-                    max(8, compute_conservative_workers(use_process_pool=False, workload="io")),
+                    max(1, compute_conservative_workers(use_process_pool=False, workload="io")),
                     len(challenge_metrics),
                 )
-                with concurrent.futures.ThreadPoolExecutor(max_workers=n_rd) as rd_pool:
-                    loaded = list(
-                        rd_pool.map(lambda p: _load_metric_parquet_safe(p, projected_cols), challenge_metrics)
-                    )
+                if n_rd >= 2:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=n_rd) as rd_pool:
+                        loaded = list(
+                            rd_pool.map(lambda p: _load_metric_parquet_safe(p, projected_cols), challenge_metrics)
+                        )
+                else:
+                    loaded = [_load_metric_parquet_safe(p, projected_cols) for p in challenge_metrics]
                 for file, metric_statistic_dataframe, err in loaded:
                     if metric_statistic_dataframe is not None:
                         metric_dataframes[metric_statistic_dataframe.metric_statistic_name] = (

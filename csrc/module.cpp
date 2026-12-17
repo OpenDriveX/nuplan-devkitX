@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <memory>
 
 #include "algo_exact_corridor.hpp"
@@ -469,6 +470,10 @@ NB_MODULE(_fast_sim_cpp, m) {
                             }
                             i64_vals[pos++] = static_cast<int64_t>(v);
                         } else if (PyFloat_CheckExact(item)) {
+                            const double dv = PyFloat_AS_DOUBLE(item);
+                            if (std::isnan(dv)) [[unlikely]] {
+                                return nb::none();
+                            }
                             // Promote cleanly from int64 to float64 when mixed int+float occur
                             f64_vals = std::make_unique<double[]>(tot_sz);
                             for (size_t k = 0; k < pos; ++k) {
@@ -480,20 +485,28 @@ NB_MODULE(_fast_sim_cpp, m) {
                             }
                             i64_vals.reset();
                             mode = 2;
-                            f64_vals[pos++] = PyFloat_AS_DOUBLE(item);
+                            f64_vals[pos++] = dv;
                         } else {
                             return nb::none();
                         }
                     } else {
                         if (PyFloat_CheckExact(item)) [[likely]] {
-                            f64_vals[pos++] = PyFloat_AS_DOUBLE(item);
-                        } else if (PyLong_CheckExact(item)) {
-                            const double dv = PyLong_AsDouble(item);
-                            if (dv == -1.0 && PyErr_Occurred()) {
-                                PyErr_Clear();
+                            const double dv = PyFloat_AS_DOUBLE(item);
+                            if (std::isnan(dv)) [[unlikely]] {
                                 return nb::none();
                             }
                             f64_vals[pos++] = dv;
+                        } else if (PyLong_CheckExact(item)) {
+                            int overflow = 0;
+                            const long long iv = PyLong_AsLongLongAndOverflow(item, &overflow);
+                            if (overflow != 0 || (iv == -1 && PyErr_Occurred())) {
+                                PyErr_Clear();
+                                return nb::none();
+                            }
+                            if (iv > (1LL << 53) || iv < -(1LL << 53)) {
+                                return nb::none();
+                            }
+                            f64_vals[pos++] = static_cast<double>(iv);
                         } else {
                             return nb::none();
                         }
@@ -528,7 +541,7 @@ NB_MODULE(_fast_sim_cpp, m) {
             }
             return nb::make_tuple(off_arr, val_arr, mask_obj);
         },
-        nb::arg("col_list"),
+        nb::arg("col_list").none(),
         "Pack a Python list[list[int|float]|None] into contiguous Arrow-ready (offsets, values, null_mask) arrays.");
 
     // -----------------------------------------------------------------------

@@ -3056,11 +3056,41 @@ struct CandidateLpRow {
     return true;
 }
 
+[[nodiscard]] bool validate_discovery_schema(sqlite3* db, const ScenarioDiscoveryFilter& flt) noexcept {
+    // Validate that the file is a valid SQLite DB and every table/column referenced by
+    // get_scenarios_from_db SQL exists without executing any table scans (~10 us in-memory prepare).
+    std::string sql =
+        "SELECT lp.token, lp.timestamp, l.map_version, st.type "
+        "FROM lidar_pc AS lp "
+        "LEFT OUTER JOIN scenario_tag AS st ON lp.token = st.lidar_pc_token "
+        "INNER JOIN lidar AS ld ON ld.token = lp.lidar_token "
+        "INNER JOIN log AS l ON ld.log_token = l.token "
+        "INNER JOIN scene AS s ON lp.scene_token = s.token ";
+    if (flt.include_cameras) {
+        sql += "INNER JOIN image AS img ON img.ego_pose_token = lp.ego_pose_token ";
+    }
+    if (!flt.include_invalid_mission_goals) {
+        sql += "INNER JOIN ego_pose AS ep ON s.goal_ego_pose_token = ep.token ";
+    }
+    sql += "WHERE s.name IS NULL AND 0";
+    sqlite3_stmt* stmt = nullptr;
+    const int rc = sqlite3_prepare_v2(db, sql.c_str(), static_cast<int>(sql.size()), &stmt, nullptr);
+    if (stmt) sqlite3_finalize(stmt);
+    return rc == kSqliteOk;
+}
+
 [[nodiscard]] bool discover_scenarios_single_db_impl(
     const char* db_path,
     const ScenarioDiscoveryFilter& flt,
     std::vector<DiscoveredScenarioRow>& out_rows) {
     out_rows.clear();
+
+    // Fall back to Python SQLite on empty filter lists so DB/schema errors raise identically.
+    if ((flt.has_filter_tokens && flt.filter_tokens_unique.empty()) ||
+        (flt.has_filter_types && flt.filter_types.empty()) ||
+        (flt.has_filter_map_names && flt.filter_map_names.empty())) {
+        return false;
+    }
 
     struct stat st{};
     if (stat(db_path, &st) != 0) {
@@ -3094,10 +3124,9 @@ struct CandidateLpRow {
         }
     } closer{db};
 
-    if ((flt.has_filter_tokens && flt.filter_tokens_unique.empty()) ||
-        (flt.has_filter_types && flt.filter_types.empty()) ||
-        (flt.has_filter_map_names && flt.filter_map_names.empty())) {
-        return true;
+    // Always validate SQLite header + full required schema before any early exit can return [].
+    if (!validate_discovery_schema(db, flt)) {
+        return false;
     }
 
     // 1. Load log table (typically 1 row) and apply filter_map_names immediately.

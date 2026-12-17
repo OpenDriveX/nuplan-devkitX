@@ -33,16 +33,20 @@ def test_pack_numeric_list_col_c_types_and_fallbacks() -> None:
     arr = pa.ListArray.from_arrays(pa.array(offs, type=pa.int32()), pa.array(vals), mask=pa.array(mask))
     assert arr.equals(pa.array(col_i64))
 
-    # 2. Pure float64 lists (including NaN / inf)
-    col_f64 = [[1.5, float("nan")], [2.25, -3.5, 0.0]]
+    # 2. Pure float64 lists (finite & inf)
+    col_f64 = [[1.5, float("inf")], [2.25, -3.5, 0.0]]
     packed_f = pack_fn(col_f64)
     assert packed_f is not None
     offs_f, vals_f, mask_f = packed_f
     assert mask_f is None
     arr_f = pa.ListArray.from_arrays(pa.array(offs_f, type=pa.int32()), pa.array(vals_f))
     assert arr_f.type == pa.list_(pa.float64())
-    for a, b in zip(arr_f.to_pandas(), pa.array(col_f64).to_pandas()):
-        assert np.array_equal(a, b, equal_nan=True)
+    assert arr_f.equals(pa.array(col_f64))
+
+    # NaN in float lists returns None so caller falls back to pandas/pyarrow from_pandas=True semantics
+    assert pack_fn([[1.5, float("nan")], [2.0]]) is None
+    assert pack_fn([[float("nan")], [float("nan")]]) is None
+    assert pack_fn(None) is None
 
     # 3. Mixed int + float promotes cleanly to float64
     col_mix = [[1, 2], [3.5, 4]]

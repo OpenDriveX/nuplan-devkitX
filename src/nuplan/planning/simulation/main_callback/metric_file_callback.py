@@ -132,11 +132,15 @@ class MetricFileCallback(AbstractMainCallback):
 
                         n_wr = min(
                             24,
-                            max(8, compute_conservative_workers(use_process_pool=False, workload="io")),
+                            max(1, compute_conservative_workers(use_process_pool=False, workload="io")),
                             len(payloads),
                         )
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
-                            list(wr_pool.map(_write_payload, payloads))
+                        if n_wr >= 2:
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
+                                list(wr_pool.map(_write_payload, payloads))
+                        else:
+                            for payload in payloads:
+                                _write_payload(payload)
                     else:
                         _write_payload(payloads[0])
             else:

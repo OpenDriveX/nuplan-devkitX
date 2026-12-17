@@ -116,7 +116,7 @@ def parse_cpu_list(spec: str) -> Set[int]:
 def _read_text(path: Path) -> Optional[str]:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 

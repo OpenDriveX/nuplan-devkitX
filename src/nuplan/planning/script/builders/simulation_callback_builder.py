@@ -36,10 +36,11 @@ def build_callbacks_worker(cfg: DictConfig) -> Optional[WorkerPool]:
     else:
         max_callback_workers = int(raw_max_cb)
 
-    max_workers = min(
+    available_callback_cpus = max(
+        1,
         WorkerResources.current_node_cpu_count() - (cfg.number_of_cpus_allocated_per_simulation or 1),
-        max_callback_workers,
     )
+    max_workers = max(1, min(available_callback_cpus, max_callback_workers))
     callbacks_worker_pool = SingleMachineParallelExecutor(use_process_pool=True, max_workers=max_workers)
     return callbacks_worker_pool
 

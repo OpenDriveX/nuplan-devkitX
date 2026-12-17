@@ -86,17 +86,28 @@ def build_simulations(
     logger.info('Building simulations from %d scenarios...', len(scenarios))
 
     fast_mode = is_fast_enabled()
-    has_sim_log_cb = fast_has_key(cfg.callback, "simulation_log_callback")
-    ego_ctrl_plan = compile_instantiate_plan(cfg.ego_controller) if fast_mode else None
-    time_ctrl_plan = compile_instantiate_plan(cfg.simulation_time_controller) if fast_mode else None
+    has_callbacks_cfg = cfg.callback is not None
+    has_sim_log_cb = has_callbacks_cfg and fast_has_key(cfg.callback, "simulation_log_callback")
+    ego_ctrl_plan = (
+        compile_instantiate_plan(cfg.ego_controller)
+        if fast_mode and scenarios and cfg.ego_controller is not None
+        else None
+    )
+    time_ctrl_plan = (
+        compile_instantiate_plan(cfg.simulation_time_controller)
+        if fast_mode and scenarios and cfg.simulation_time_controller is not None
+        else None
+    )
     sim_log_cb_plan = (
         compile_instantiate_plan(cfg.callback["simulation_log_callback"])
-        if fast_mode and has_sim_log_cb
+        if fast_mode and scenarios and has_sim_log_cb
         else None
     )
     obs_plan = (
         compile_instantiate_plan(cfg.observation)
         if fast_mode
+        and scenarios
+        and cfg.observation is not None
         and build_observations is _ORIG_BUILD_OBSERVATIONS
         and not is_TorchModuleWrapper_config(cfg.observation)
         else None
@@ -104,9 +115,11 @@ def build_simulations(
     planner_plans: Optional[List[Tuple[Callable[..., Any], bool]]] = None
     if (
         fast_mode
+        and scenarios
         and pre_built_planners is None
         and build_planners is _ORIG_BUILD_PLANNERS
         and fast_has_key(cfg, "planner")
+        and cfg.planner is not None
     ):
         compiled_planners: List[Tuple[Callable[..., Any], bool]] = []
         all_compiled = True
@@ -131,7 +144,7 @@ def build_simulations(
         prefetch_threads = min(16, max(1, int(worker.number_of_threads)))
         prefetch_mission_goals_for_scenarios(scenarios, num_threads=prefetch_threads)
 
-    history_buffer_duration = cfg.simulation_history_buffer_duration
+    history_buffer_duration = cfg.simulation_history_buffer_duration if scenarios else None
 
     # Build a metric metadata file
     for scenario in scenarios:

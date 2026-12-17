@@ -874,6 +874,18 @@ _SIMPLE_FLOAT_NONE_SET = frozenset({float, np.float64, type(None)})
 _SIMPLE_STR_NONE_SET = frozenset({str, type(None)})
 _SIMPLE_LIST_NONE_SET = frozenset({list, type(None)})
 _SIMPLE_NONE_SET = frozenset({type(None)})
+_PANDAS_PA_STR_TYPE: Any = None
+
+
+def _get_pandas_pyarrow_str_type(pa_mod: Any) -> Any:
+    """Return the exact Arrow string type ``pd.DataFrame.to_parquet`` emits on the active pandas version."""
+    global _PANDAS_PA_STR_TYPE
+    if _PANDAS_PA_STR_TYPE is None:
+        try:
+            _PANDAS_PA_STR_TYPE = pa_mod.Table.from_pandas(pd.DataFrame({"_s": ["a"]})).schema.field("_s").type
+        except Exception:
+            _PANDAS_PA_STR_TYPE = pa_mod.string()
+    return _PANDAS_PA_STR_TYPE
 
 
 class _ColumnarMetricBuffer:
@@ -1026,31 +1038,31 @@ class _ColumnarMetricBuffer:
         arrays: List[Any] = []
         n = self.n_rows
 
+        str_pa_type = _get_pandas_pyarrow_str_type(pa)
         for k, vals in self.cols.items():
             tkeys = self.type_samples[k].keys()
             if tkeys <= _SIMPLE_NONE_SET:
                 arr = pa.nulls(n, type=pa.null())
             elif tkeys <= _SIMPLE_STR_NONE_SET:
-                arr = pa.array(vals, type=pa.string())
+                arr = pa.array(vals, type=str_pa_type)
             elif tkeys <= _SIMPLE_INT_SET:
                 arr = pa.array(np.asarray(vals, dtype=np.int64), type=pa.int64())
             elif tkeys <= _SIMPLE_BOOL_SET:
                 arr = pa.array(np.asarray(vals, dtype=bool), type=pa.bool_())
             elif tkeys <= _SIMPLE_FLOAT_SET or tkeys <= _SIMPLE_FLOAT_NONE_SET or tkeys <= _SIMPLE_FLOAT_INT_SET:
-                arr = pa.array(np.asarray(vals, dtype=np.float64), type=pa.float64())
+                arr = pa.array(np.asarray(vals, dtype=np.float64), type=pa.float64(), from_pandas=True)
             elif tkeys <= _SIMPLE_LIST_NONE_SET:
                 packed = pack_list_c(vals) if pack_list_c is not None else None
-                if packed is not None:
-                    offsets, flat_vals, null_mask = packed
-                    val_pa = pa.array(flat_vals)
-                    off_pa = pa.array(offsets, type=pa.int32())
-                    mask_pa = pa.array(null_mask, type=pa.bool_()) if null_mask is not None else None
-                    arr = pa.ListArray.from_arrays(off_pa, val_pa, mask=mask_pa)
-                else:
-                    try:
-                        arr = pa.array(vals)
-                    except Exception:
-                        return None
+                if packed is None:
+                    # Fall back to pandas DataFrame -> to_parquet so NaN-containing lists,
+                    # >2^53 int+float precision checks, empty-only lists, and non-numeric lists
+                    # match upstream pandas/pyarrow schema, null_count, and exceptions identically.
+                    return None
+                offsets, flat_vals, null_mask = packed
+                val_pa = pa.array(flat_vals)
+                off_pa = pa.array(offsets, type=pa.int32())
+                mask_pa = pa.array(null_mask, type=pa.bool_()) if null_mask is not None else None
+                arr = pa.ListArray.from_arrays(off_pa, val_pa, mask=mask_pa)
             else:
                 return None
             names.append(k)

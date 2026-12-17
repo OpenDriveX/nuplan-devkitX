@@ -87,8 +87,15 @@ def initialize_ray(
         number_of_nodes = 1
         logger.info('Starting ray local!')
         saved_env: Optional[Dict[str, Optional[str]]] = None
+        saved_torch_threads: Optional[int] = None
         if plan.single_thread_blas and plan.worker_env:
             saved_env = {key: os.environ.get(key) for key in plan.worker_env}
+            get_num_threads = getattr(torch, "get_num_threads", None)
+            if callable(get_num_threads):
+                try:
+                    saved_torch_threads = int(get_num_threads())
+                except Exception:
+                    saved_torch_threads = None
             apply_single_thread_blas_env(force=False)
         try:
             ray.init(
@@ -104,6 +111,13 @@ def initialize_ray(
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = prev
+            if saved_torch_threads is not None:
+                set_num_threads = getattr(torch, "set_num_threads", None)
+                if callable(set_num_threads):
+                    try:
+                        set_num_threads(saved_torch_threads)
+                    except Exception:
+                        pass
 
     return WorkerResources(
         number_of_nodes=number_of_nodes,
