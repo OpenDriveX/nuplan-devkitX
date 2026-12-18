@@ -497,23 +497,8 @@ def convert_absolute_quantities_to_relative(
     """
     _validate_ego_internal_shape(ego_state, expected_first_dim=1)
 
-    ego_pose = torch.tensor(
-        [
-            float(ego_state[EgoInternalIndex.x()].item()),
-            float(ego_state[EgoInternalIndex.y()].item()),
-            float(ego_state[EgoInternalIndex.heading()].item()),
-        ],
-        dtype=torch.float64,
-    )
-
-    ego_velocity = torch.tensor(
-        [
-            float(ego_state[EgoInternalIndex.vx()].item()),
-            float(ego_state[EgoInternalIndex.vy()].item()),
-            float(ego_state[EgoInternalIndex.heading()].item()),
-        ],
-        dtype=torch.float64,
-    )
+    ego_pose = ego_state[[EgoInternalIndex.x(), EgoInternalIndex.y(), EgoInternalIndex.heading()]].double()
+    ego_velocity = ego_state[[EgoInternalIndex.vx(), EgoInternalIndex.vy(), EgoInternalIndex.heading()]].double()
 
     for agent_state in agent_states:
         _validate_agent_internal_shape(agent_state)
@@ -718,23 +703,16 @@ def filter_agents_tensor(agents: List[torch.Tensor], reverse: bool = False) -> L
     :return: filtered agents in the same format as the input `agents` parameter
     """
     target_tensor = agents[-1] if reverse else agents[0]
+    track_col = AgentInternalIndex.track_token()
+    target_ids = target_tensor[:, track_col]
     for i in range(len(agents)):
         _validate_agent_internal_shape(agents[i])
 
-        rows: List[torch.Tensor] = []
-        for j in range(agents[i].shape[0]):
-            if target_tensor.shape[0] > 0:
-                agent_id: float = float(agents[i][j, int(AgentInternalIndex.track_token())].item())
-                is_in_target_frame: bool = bool(
-                    (agent_id == target_tensor[:, AgentInternalIndex.track_token()]).max().item()
-                )
-                if is_in_target_frame:
-                    rows.append(agents[i][j, :].squeeze())
-
-        if len(rows) > 0:
-            agents[i] = torch.stack(rows)
+        if target_tensor.shape[0] > 0 and agents[i].shape[0] > 0:
+            mask = torch.isin(agents[i][:, track_col], target_ids)
+            agents[i] = agents[i][mask]
         else:
-            agents[i] = torch.empty((0, agents[i].shape[1]), dtype=torch.float32)
+            agents[i] = torch.empty((0, agents[i].shape[1]), dtype=agents[i].dtype, device=agents[i].device)
 
     return agents
 

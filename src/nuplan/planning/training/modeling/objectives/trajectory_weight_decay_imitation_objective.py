@@ -26,8 +26,8 @@ class TrajectoryWeightDecayImitationObjective(AbstractObjective):
         self._weight = weight
         self._decay = 1.0
 
-        self._fn_xy = torch.nn.modules.loss.L1Loss(reduction='none')
-        self._fn_heading = torch.nn.modules.loss.L1Loss(reduction='none')
+        self._fn_xy = torch.nn.L1Loss(reduction='none')
+        self._fn_heading = torch.nn.L1Loss(reduction='none')
         self._scenario_type_loss_weighting = scenario_type_loss_weighting
 
     def name(self) -> str:
@@ -57,9 +57,16 @@ class TrajectoryWeightDecayImitationObjective(AbstractObjective):
 
         # Add exponential decay of loss such that later error induce less penalty
         planner_output_steps = predicted_trajectory.xy.shape[1]
-        decay_weight = torch.ones_like(predicted_trajectory.xy)
-        decay_value = torch.exp(-torch.Tensor(range(planner_output_steps)) / (planner_output_steps * self._decay))
-        decay_weight[:, :] = decay_value.unsqueeze(1)
+        decay_value = torch.exp(
+            -torch.arange(
+                planner_output_steps,
+                dtype=predicted_trajectory.xy.dtype,
+                device=predicted_trajectory.xy.device,
+            )
+            / (planner_output_steps * self._decay)
+        )
+        decay_weight_xy = decay_value.view(1, planner_output_steps, 1)
+        decay_weight_heading = decay_value.view(1, planner_output_steps)
 
         broadcast_shape_xy = tuple([-1] + [1 for _ in range(predicted_trajectory.xy.dim() - 1)])
         broadcasted_loss_weights_xy = loss_weights.view(broadcast_shape_xy)
@@ -77,5 +84,5 @@ class TrajectoryWeightDecayImitationObjective(AbstractObjective):
         assert weighted_heading_loss.size() == predicted_trajectory.heading.size()
 
         return self._weight * (
-            torch.mean(weighted_xy_loss * decay_weight) + torch.mean(weighted_heading_loss * decay_weight[:, :, 0])
+            torch.mean(weighted_xy_loss * decay_weight_xy) + torch.mean(weighted_heading_loss * decay_weight_heading)
         )

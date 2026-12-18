@@ -141,16 +141,28 @@ class LightningModule(_ModuleBase):
     def configure_optimizers(self) -> Any:
         raise NotImplementedError
 
+    def optimizers(self) -> Any:
+        if self.trainer is None or not self.trainer.optimizers:
+            return None
+        return self.trainer.optimizers[0] if len(self.trainer.optimizers) == 1 else self.trainer.optimizers
+
+    def lr_schedulers(self) -> Any:
+        if self.trainer is None or not self.trainer.lr_schedulers:
+            return None
+        scheds = [sc["scheduler"] for sc in self.trainer.lr_schedulers]
+        return scheds[0] if len(scheds) == 1 else scheds
+
     @classmethod
     def load_from_checkpoint(
         cls,
         checkpoint_path: Union[str, Path],
         map_location: Any = None,
         strict: bool = True,
+        weights_only: bool = False,
         **kwargs: Any,
     ) -> LightningModule:
         """Load a module from either a legacy PL ``.ckpt`` or pure-PyTorch checkpoint."""
-        ckpt = torch.load(str(checkpoint_path), map_location=map_location, weights_only=False)
+        ckpt = torch.load(str(checkpoint_path), map_location=map_location, weights_only=weights_only)
         if isinstance(ckpt, dict) and "state_dict" in ckpt:
             state_dict = ckpt["state_dict"]
             saved_hparams = dict(ckpt.get("hyper_parameters", {}))
@@ -474,17 +486,18 @@ class _CheckpointConnector:
             self._trainer._load_checkpoint(path, self._trainer._model)
 
 
-def _move_to_device(obj: Any, device: torch.device) -> Any:
+def _move_to_device(obj: Any, device: torch.device, non_blocking: Optional[bool] = None) -> Any:
+    use_non_blocking = (torch.device(device).type == "cuda") if non_blocking is None else bool(non_blocking)
     if isinstance(obj, torch.Tensor):
-        return obj.to(device)
+        return obj.to(device, non_blocking=use_non_blocking)
     if hasattr(obj, "to_device") and callable(obj.to_device):
         return obj.to_device(device)
     if isinstance(obj, dict):
-        return {k: _move_to_device(v, device) for k, v in obj.items()}
+        return {k: _move_to_device(v, device, non_blocking=use_non_blocking) for k, v in obj.items()}
     if isinstance(obj, tuple):
-        return tuple(_move_to_device(v, device) for v in obj)
+        return tuple(_move_to_device(v, device, non_blocking=use_non_blocking) for v in obj)
     if isinstance(obj, list):
-        return [_move_to_device(v, device) for v in obj]
+        return [_move_to_device(v, device, non_blocking=use_non_blocking) for v in obj]
     return obj
 
 
@@ -564,6 +577,10 @@ class Trainer:
             elif accelerator in ("gpu", "cuda"):
                 use_cuda = True
         self.device = torch.device("cuda" if use_cuda else "cpu")
+        self._use_grad_scaler: bool = self.precision in (16, "16", "16-mixed") and self.device.type == "cuda"
+        self._grad_scaler: Any = (
+            torch.amp.GradScaler(device=self.device.type, enabled=True) if self._use_grad_scaler else None
+        )
 
         self.current_epoch: int = 0
         self.global_step: int = 0
@@ -654,6 +671,8 @@ class Trainer:
             "hyper_parameters": safe_hparams,
             "optimizer_states": [opt.state_dict() for opt in self.optimizers],
         }
+        if self._grad_scaler is not None:
+            payload["grad_scaler_state"] = self._grad_scaler.state_dict()
         torch.save(payload, str(path))
 
     def _load_checkpoint(self, filepath: Union[str, Path], model: LightningModule) -> None:
@@ -663,8 +682,13 @@ class Trainer:
             self.current_epoch = int(ckpt.get("epoch", 0))
             self.global_step = int(ckpt.get("global_step", 0))
             opt_states = ckpt.get("optimizer_states", [])
-            for opt, st in zip(self.optimizers, opt_states):
-                opt.load_state_dict(st)
+            preserve_ctx_fn = getattr(torch.optim, "preserve_state_dtype_on_load", None)
+            ctx = preserve_ctx_fn() if callable(preserve_ctx_fn) else nullcontext()
+            with ctx:
+                for opt, st in zip(self.optimizers, opt_states):
+                    opt.load_state_dict(st)
+            if self._grad_scaler is not None and "grad_scaler_state" in ckpt:
+                self._grad_scaler.load_state_dict(ckpt["grad_scaler_state"])
 
     def _configure_optimizers(self, model: LightningModule) -> None:
         self.optimizers = []
@@ -779,19 +803,35 @@ class Trainer:
                     loss = model.training_step(batch_dev, batch_idx)
                     if self.accumulate_grad_batches > 1:
                         loss = loss / float(self.accumulate_grad_batches)
-                loss.backward()
+                if self._grad_scaler is not None:
+                    self._grad_scaler.scale(loss).backward()
+                else:
+                    loss.backward()
                 pending_grads = True
 
                 stepped = False
                 if (batch_idx + 1) % self.accumulate_grad_batches == 0:
-                    if self.gradient_clip_val > 0.0:
-                        if self.gradient_clip_algorithm == "value":
-                            nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
-                        else:
-                            nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
-                    for opt in self.optimizers:
-                        opt.step()
-                        opt.zero_grad(set_to_none=True)
+                    if self._grad_scaler is not None:
+                        if self.gradient_clip_val > 0.0:
+                            for opt in self.optimizers:
+                                self._grad_scaler.unscale_(opt)
+                            if self.gradient_clip_algorithm == "value":
+                                nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
+                            else:
+                                nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
+                        for opt in self.optimizers:
+                            self._grad_scaler.step(opt)
+                            opt.zero_grad(set_to_none=True)
+                        self._grad_scaler.update()
+                    else:
+                        if self.gradient_clip_val > 0.0:
+                            if self.gradient_clip_algorithm == "value":
+                                nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
+                            else:
+                                nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
+                        for opt in self.optimizers:
+                            opt.step()
+                            opt.zero_grad(set_to_none=True)
                     self._step_schedulers("step", self.global_step + 1)
                     stepped = True
                     pending_grads = False
@@ -800,14 +840,27 @@ class Trainer:
                     self.global_step += 1
 
             if pending_grads:
-                if self.gradient_clip_val > 0.0:
-                    if self.gradient_clip_algorithm == "value":
-                        nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
-                    else:
-                        nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
-                for opt in self.optimizers:
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
+                if self._grad_scaler is not None:
+                    if self.gradient_clip_val > 0.0:
+                        for opt in self.optimizers:
+                            self._grad_scaler.unscale_(opt)
+                        if self.gradient_clip_algorithm == "value":
+                            nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
+                        else:
+                            nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
+                    for opt in self.optimizers:
+                        self._grad_scaler.step(opt)
+                        opt.zero_grad(set_to_none=True)
+                    self._grad_scaler.update()
+                else:
+                    if self.gradient_clip_val > 0.0:
+                        if self.gradient_clip_algorithm == "value":
+                            nn.utils.clip_grad_value_(model.parameters(), self.gradient_clip_val)
+                        else:
+                            nn.utils.clip_grad_norm_(model.parameters(), self.gradient_clip_val)
+                    for opt in self.optimizers:
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
                 self._step_schedulers("step", self.global_step + 1)
                 self.global_step += 1
 

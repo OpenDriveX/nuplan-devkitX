@@ -149,10 +149,11 @@ class GenericAgents(AbstractModelFeature):
 
     def to_device(self, device: torch.device) -> GenericAgents:
         """Implemented. See interface."""
+        non_blocking = torch.device(device).type == "cuda"
         return GenericAgents(
-            ego=[to_tensor(ego).to(device=device) for ego in self.ego],
+            ego=[to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego],
             agents={
-                agent_name: [to_tensor(sample).to(device=device) for sample in agent]
+                agent_name: [to_tensor(sample).to(device=device, non_blocking=non_blocking) for sample in agent]
                 for agent_name, agent in self.agents.items()
             },
         )
@@ -418,18 +419,28 @@ class GenericAgents(AbstractModelFeature):
         half_widths = widths / 2.0
         half_lengths = lengths / 2.0
 
-        feature_cls = np.array if isinstance(widths, np.ndarray) else torch.Tensor
-
-        return feature_cls(
-            [
+        if isinstance(widths, np.ndarray):
+            return np.array(
                 [
-                    [half_length, half_width, 1.0],
-                    [-half_length, half_width, 1.0],
-                    [-half_length, -half_width, 1.0],
-                    [half_length, -half_width, 1.0],
+                    [
+                        [half_length, half_width, 1.0],
+                        [-half_length, half_width, 1.0],
+                        [-half_length, -half_width, 1.0],
+                        [half_length, -half_width, 1.0],
+                    ]
+                    for half_width, half_length in zip(half_widths, half_lengths)
                 ]
-                for half_width, half_length in zip(half_widths, half_lengths)
-            ]
+            )
+
+        ones = torch.ones_like(half_lengths)
+        return torch.stack(
+            (
+                torch.stack((half_lengths, half_widths, ones), dim=-1),
+                torch.stack((-half_lengths, half_widths, ones), dim=-1),
+                torch.stack((-half_lengths, -half_widths, ones), dim=-1),
+                torch.stack((half_lengths, -half_widths, ones), dim=-1),
+            ),
+            dim=-2,
         )
 
     def get_agent_corners_in_sample(self, sample_idx: int) -> FeatureDataType:

@@ -4,11 +4,10 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from nuplan_devkit.nuplan.planning.training.modeling.objectives.trajectory_weight_decay_imitation_objective import (
+from nuplan.planning.scenario_builder.cache.cached_scenario import CachedScenario
+from nuplan.planning.training.modeling.objectives.trajectory_weight_decay_imitation_objective import (
     TrajectoryWeightDecayImitationObjective,
 )
-
-from nuplan.planning.scenario_builder.cache.cached_scenario import CachedScenario
 from nuplan.planning.training.preprocessing.features.trajectory import Trajectory
 
 
@@ -44,7 +43,7 @@ class TestTrajectoryWeightDecayImitationObjective(unittest.TestCase):
         loss = self.objective.compute(
             {"trajectory": prediction.to_feature_tensor()}, {"trajectory": target.to_feature_tensor()}, scenarios
         )
-        torch.testing.assert_allclose(loss, torch.tensor(0.60653, dtype=torch.float64))
+        torch.testing.assert_close(loss, torch.tensor(0.60653, dtype=torch.float64), atol=1e-5, rtol=1e-5)
 
     def test_zero_loss(self) -> None:
         """

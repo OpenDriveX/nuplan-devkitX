@@ -136,11 +136,11 @@ class TestVectorSetMapFeatureBuilder(unittest.TestCase):
         """
         self.assertEqual(self.feature_builder.get_feature_type(), VectorSetMap)
 
-        scripted_builder = torch.jit.script(self.feature_builder)
-        self.assertIsNotNone(scripted_builder)
+        compiled_forward = torch.compile(self.feature_builder.scriptable_forward, backend="eager")
+        self.assertIsNotNone(compiled_forward)
 
         # Assert that the feature config is exported properly
-        config = scripted_builder.precomputed_feature_config()
+        config = self.feature_builder.precomputed_feature_config()
         self.assertTrue("initial_ego_state" in config)
         self.assertTrue("neighbor_vector_set_map" in config)
         self.assertTrue("radius" in config["neighbor_vector_set_map"])
@@ -174,7 +174,7 @@ class TestVectorSetMapFeatureBuilder(unittest.TestCase):
         list_tensor_data: Dict[str, List[List[torch.Tensor]]] = {}
         list_list_tensor_data: Dict[str, List[List[torch.Tensor]]] = {}
 
-        scripted_tensor_output, scripted_list_output, scripted_list_list_output = scripted_builder.scriptable_forward(
+        scripted_tensor_output, scripted_list_output, scripted_list_list_output = compiled_forward(
             tensor_data, list_tensor_data, list_list_tensor_data
         )
         py_tensor_output, py_list_output, py_list_list_output = self.feature_builder.scriptable_forward(

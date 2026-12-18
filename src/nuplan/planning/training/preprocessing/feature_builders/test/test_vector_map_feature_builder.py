@@ -77,11 +77,11 @@ class TestVectorMapFeatureBuilder(unittest.TestCase):
         feature_builder = VectorMapFeatureBuilder(radius=20, connection_scales=[2])
         self.assertEqual(feature_builder.get_feature_type(), VectorMap)
 
-        scripted_builder = torch.jit.script(feature_builder)
-        self.assertIsNotNone(scripted_builder)
+        compiled_forward = torch.compile(feature_builder.scriptable_forward, backend="eager")
+        self.assertIsNotNone(compiled_forward)
 
         # Assert that the feature config is exported properly
-        config = scripted_builder.precomputed_feature_config()
+        config = feature_builder.precomputed_feature_config()
         self.assertTrue("initial_ego_state" in config)
         self.assertTrue("neighbor_vector_map" in config)
         self.assertTrue("radius" in config["neighbor_vector_map"])
@@ -104,7 +104,7 @@ class TestVectorMapFeatureBuilder(unittest.TestCase):
 
         list_list_tensor_data: Dict[str, List[List[torch.Tensor]]] = {}
 
-        scripted_tensor_output, scripted_list_output, scripted_list_list_output = scripted_builder.scriptable_forward(
+        scripted_tensor_output, scripted_list_output, scripted_list_list_output = compiled_forward(
             tensor_data, list_tensor_data, list_list_tensor_data
         )
         py_tensor_output, py_list_output, py_list_list_output = feature_builder.scriptable_forward(

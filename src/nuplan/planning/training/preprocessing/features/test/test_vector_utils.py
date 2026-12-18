@@ -3,8 +3,8 @@ import unittest
 import numpy as np
 import numpy.typing as npt
 import torch
-from nuplan.common.geometry.quaternion import Quaternion
 
+from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.planning.training.preprocessing.features.vector_utils import (
     rotate_coords,
     scale_coords,
@@ -71,7 +71,7 @@ class TestVectorUtils(unittest.TestCase):
         result = translate_coords(
             torch.from_numpy(self.coords), torch.from_numpy(translation_value), torch.from_numpy(self.avails)
         )
-        torch.testing.assert_allclose(torch.from_numpy(expected_result), result)
+        torch.testing.assert_close(torch.from_numpy(expected_result), result)
 
     def test_scale_coords(self) -> None:
         """
@@ -90,7 +90,7 @@ class TestVectorUtils(unittest.TestCase):
         np.testing.assert_allclose(expected_result, result)
 
         result = scale_coords(torch.from_numpy(self.coords), torch.from_numpy(scale_value))
-        torch.testing.assert_allclose(torch.from_numpy(expected_result), result)
+        torch.testing.assert_close(torch.from_numpy(expected_result), result)
 
     def test_xflip_coords(self) -> None:
         """
@@ -107,7 +107,7 @@ class TestVectorUtils(unittest.TestCase):
         np.testing.assert_allclose(expected_result, result)
 
         result = xflip_coords(torch.from_numpy(self.coords))
-        torch.testing.assert_allclose(torch.from_numpy(expected_result), result)
+        torch.testing.assert_close(torch.from_numpy(expected_result), result)
 
     def test_yflip_coords(self) -> None:
         """
@@ -124,7 +124,7 @@ class TestVectorUtils(unittest.TestCase):
         np.testing.assert_allclose(expected_result, result)
 
         result = yflip_coords(torch.from_numpy(self.coords))
-        torch.testing.assert_allclose(torch.from_numpy(expected_result), result)
+        torch.testing.assert_close(torch.from_numpy(expected_result), result)
 
 
 if __name__ == '__main__':

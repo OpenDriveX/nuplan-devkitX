@@ -26,7 +26,7 @@ class AgentsImitationObjective(AbstractObjective):
         """
         self._name = name
         self._weight = weight
-        self._fn = torch.nn.modules.loss.MSELoss(reduction='mean')
+        self._fn = torch.nn.MSELoss(reduction='mean')
         self._scenario_type_loss_weighting = scenario_type_loss_weighting
 
     def name(self) -> str:

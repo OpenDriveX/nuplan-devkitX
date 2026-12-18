@@ -25,7 +25,7 @@ class TestTorchMath(unittest.TestCase):
         expected_output = torch.tensor([[1, 1, 1, 1, 1]], dtype=torch.float64)
         actual_output = approximate_derivatives_tensor(input_y, input_x, window_length, poly_order, deriv_order)
 
-        torch.testing.assert_allclose(expected_output, actual_output)
+        torch.testing.assert_close(expected_output, actual_output)
 
     def test_approximate_derivatives_tensor_scripts_properly(self) -> None:
         """
@@ -42,15 +42,15 @@ class TestTorchMath(unittest.TestCase):
                 return output
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_y = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.float64)
         test_x = torch.tensor([1, 2, 3, 4, 5], dtype=torch.float64)
 
-        py_result = to_script.forward(test_x, test_y)
-        script_result = scripted.forward(test_x, test_y)
+        py_result = to_script(test_x, test_y)
+        compiled_result = compiled(test_x, test_y)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_unwrap_functionality(self) -> None:
         """
@@ -88,14 +88,14 @@ class TestTorchMath(unittest.TestCase):
                 return output
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_x = torch.tensor([1, 2, 3, 4, 5], dtype=torch.float64)
 
-        py_result = to_script.forward(test_x)
-        script_result = scripted.forward(test_x)
+        py_result = to_script(test_x)
+        compiled_result = compiled(test_x)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
 
 if __name__ == "__main__":

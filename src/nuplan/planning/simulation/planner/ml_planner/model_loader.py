@@ -22,7 +22,7 @@ class ModelLoader:
 
     def _initialize_torch(self) -> None:
         """
-        Sets up torch/torchscript for inference.
+        Sets up PyTorch for inference.
         """
         # We need only inference
         torch.set_grad_enabled(False)
@@ -65,10 +65,11 @@ class ModelLoader:
 
     def infer(self, features: FeaturesType) -> TargetsType:
         """
-        Makes a single inference on a Pytorch/Torchscript model.
+        Makes a single inference on a PyTorch model.
 
         :param features: dictionary of feature types
         :return: dictionary of target types
         """
         assert self._initialized is True, "The model loader has not been initialized!"
-        return self._model.forward(features)
+        with torch.inference_mode():
+            return self._model.forward(features)

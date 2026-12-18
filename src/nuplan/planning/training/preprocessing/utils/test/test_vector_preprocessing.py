@@ -29,8 +29,8 @@ class TestVectorPreprocessing(unittest.TestCase):
 
         interpolated_coords = interpolate_points(coords, 5, interpolation='linear')
         self.assertEqual(interpolated_coords.shape, (5, 2))
-        torch.testing.assert_allclose(coords, interpolated_coords[::2])
-        torch.testing.assert_allclose(interpolated_coords[:, 1], torch.ones((5), dtype=torch.float64))
+        torch.testing.assert_close(coords, interpolated_coords[::2])
+        torch.testing.assert_close(interpolated_coords[:, 1], torch.ones((5), dtype=torch.float64))
         self.assertTrue(interpolated_coords[1][0].item() > interpolated_coords[0][0].item())
         self.assertTrue(interpolated_coords[1][0].item() < interpolated_coords[2][0].item())
         self.assertTrue(interpolated_coords[3][0].item() > interpolated_coords[2][0].item())
@@ -38,8 +38,8 @@ class TestVectorPreprocessing(unittest.TestCase):
 
         interpolated_coords = interpolate_points(coords, 5, interpolation='area')
         self.assertEqual(interpolated_coords.shape, (5, 2))
-        torch.testing.assert_allclose(coords, interpolated_coords[::2])
-        torch.testing.assert_allclose(interpolated_coords[:, 1], torch.ones((5), dtype=torch.float64))
+        torch.testing.assert_close(coords, interpolated_coords[::2])
+        torch.testing.assert_close(interpolated_coords[:, 1], torch.ones((5), dtype=torch.float64))
         self.assertTrue(interpolated_coords[1][0].item() > interpolated_coords[0][0].item())
         self.assertTrue(interpolated_coords[1][0].item() < interpolated_coords[2][0].item())
         self.assertTrue(interpolated_coords[3][0].item() > interpolated_coords[2][0].item())
@@ -59,14 +59,14 @@ class TestVectorPreprocessing(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_coords = torch.tensor([[1, 1], [3, 1], [5, 1]], dtype=torch.float64)
 
-        py_result = to_script.forward(test_coords, 5, 'linear')
-        script_result = scripted.forward(test_coords, 5, 'linear')
+        py_result = to_script(test_coords, 5, 'linear')
+        compiled_result = compiled(test_coords, 5, 'linear')
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_convert_feature_layer_to_fixed_size_functionality(self) -> None:
         """
@@ -98,7 +98,7 @@ class TestVectorPreprocessing(unittest.TestCase):
         # test padding without interpolation
         expected_avails = torch.zeros(avails_tensor.shape, dtype=torch.bool)
         expected_avails[0][0] = True
-        torch.testing.assert_equal(expected_avails, avails_tensor)
+        torch.testing.assert_close(expected_avails, avails_tensor, rtol=0, atol=0)
 
         # test padding with interpolation
         coords_tensor, tl_data_tensor, avails_tensor = convert_feature_layer_to_fixed_size(
@@ -111,7 +111,7 @@ class TestVectorPreprocessing(unittest.TestCase):
         )
         expected_avails = torch.zeros(avails_tensor.shape, dtype=torch.bool)
         expected_avails[0][:] = True
-        torch.testing.assert_equal(expected_avails, avails_tensor)
+        torch.testing.assert_close(expected_avails, avails_tensor, rtol=0, atol=0)
 
     def test_convert_feature_layer_to_fixed_size_scriptability(self) -> None:
         """
@@ -137,14 +137,14 @@ class TestVectorPreprocessing(unittest.TestCase):
                 return result_coords, result_tl_data, result_avails
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_coords: List[torch.Tensor] = [torch.tensor([[0.0, 0.0]])]
         test_traffic_light_data: List[torch.Tensor] = [
             [torch.tensor([LaneSegmentTrafficLightData.encode(TrafficLightStatusType.UNKNOWN)])]
         ]
 
-        py_result_coords, py_script_result_tl_data, py_script_result_avails = to_script.forward(
+        py_result_coords, py_script_result_tl_data, py_script_result_avails = to_script(
             test_coords,
             test_traffic_light_data,
             self.max_elements,
@@ -152,7 +152,7 @@ class TestVectorPreprocessing(unittest.TestCase):
             self.traffic_light_encoding_dim,
             self.interpolation,
         )
-        script_result_coords, script_result_tl_data, script_result_avails = scripted.forward(
+        compiled_result_coords, compiled_result_tl_data, compiled_result_avails = compiled(
             test_coords,
             test_traffic_light_data,
             self.max_elements,
@@ -161,9 +161,9 @@ class TestVectorPreprocessing(unittest.TestCase):
             self.interpolation,
         )
 
-        torch.testing.assert_allclose(py_result_coords, script_result_coords)
-        torch.testing.assert_allclose(py_script_result_tl_data, script_result_tl_data)
-        torch.testing.assert_allclose(py_script_result_avails, script_result_avails)
+        torch.testing.assert_close(py_result_coords, compiled_result_coords)
+        torch.testing.assert_close(py_script_result_tl_data, compiled_result_tl_data)
+        torch.testing.assert_close(py_script_result_avails, compiled_result_avails)
 
 
 if __name__ == '__main__':

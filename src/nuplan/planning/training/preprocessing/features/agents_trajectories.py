@@ -80,7 +80,8 @@ class AgentsTrajectories(AbstractModelFeature):
 
     def to_device(self, device: torch.device) -> AgentsTrajectories:
         """Implemented. See interface."""
-        return AgentsTrajectories(data=[data.to(device=device) for data in self.data])
+        non_blocking = torch.device(device).type == "cuda"
+        return AgentsTrajectories(data=[data.to(device=device, non_blocking=non_blocking) for data in self.data])
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> AgentsTrajectories:

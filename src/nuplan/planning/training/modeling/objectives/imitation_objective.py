@@ -22,8 +22,8 @@ class ImitationObjective(AbstractObjective):
         """
         self._name = 'imitation_objective'
         self._weight = weight
-        self._fn_xy = torch.nn.modules.loss.MSELoss(reduction='none')
-        self._fn_heading = torch.nn.modules.loss.L1Loss(reduction='none')
+        self._fn_xy = torch.nn.MSELoss(reduction='none')
+        self._fn_heading = torch.nn.L1Loss(reduction='none')
         self._scenario_type_loss_weighting = scenario_type_loss_weighting
 
     def name(self) -> str:

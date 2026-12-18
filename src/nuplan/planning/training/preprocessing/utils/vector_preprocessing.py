@@ -15,14 +15,12 @@ def interpolate_points(coords: torch.Tensor, max_points: int, interpolation: str
     if len(coords.shape) != 2 or coords.shape[1] != 2:
         raise ValueError(f"Unexpected coords shape: {coords.shape}. Expected shape: (*, 2)")
 
-    x_coords = coords[:, 0].unsqueeze(0).unsqueeze(0)
-    y_coords = coords[:, 1].unsqueeze(0).unsqueeze(0)
     align_corners = True if interpolation == 'linear' else None
-    x_coords = torch.nn.functional.interpolate(x_coords, max_points, mode=interpolation, align_corners=align_corners)
-    y_coords = torch.nn.functional.interpolate(y_coords, max_points, mode=interpolation, align_corners=align_corners)
-    coords = torch.stack((x_coords, y_coords), dim=-1).squeeze()
-
-    return coords
+    coords_in = coords.transpose(0, 1).unsqueeze(0)
+    coords_out = torch.nn.functional.interpolate(
+        coords_in, max_points, mode=interpolation, align_corners=align_corners
+    )
+    return coords_out.squeeze(0).transpose(0, 1)
 
 
 def convert_feature_layer_to_fixed_size(

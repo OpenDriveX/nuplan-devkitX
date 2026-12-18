@@ -42,10 +42,10 @@ def _torch_savgol_filter(
     #   and the output of torch.nn.functional.conv1d will be [-a, -b, -c, -d])
     #
     # So they cancel out.
-    x = torch.arange(-pos, window_length - pos, dtype=torch.float64)
-    order = torch.arange(poly_order + 1).reshape(-1, 1)
+    x = torch.arange(-pos, window_length - pos, dtype=torch.float64, device=y.device)
+    order = torch.arange(poly_order + 1, device=y.device).reshape(-1, 1)
 
-    yy = torch.zeros(poly_order + 1, dtype=torch.float64)
+    yy = torch.zeros(poly_order + 1, dtype=torch.float64, device=y.device)
     A = x**order
     yy[deriv_order] = math.factorial(deriv_order) / (delta**deriv_order)
 
@@ -53,7 +53,7 @@ def _torch_savgol_filter(
 
     # Perform the filtering
     y_in = y.unsqueeze(1)
-    coeffs_in = coeffs.reshape(1, 1, -1)
+    coeffs_in = coeffs.to(dtype=y.dtype).reshape(1, 1, -1)
     result = torch.nn.functional.conv1d(y_in, coeffs_in, padding="same").reshape(y.shape)
 
     # Fix the edges
@@ -126,7 +126,7 @@ def unwrap(angles: torch.Tensor, dim: int = -1) -> torch.Tensor:
     :param dim: Axis where the unwrap operation is performed.
     :return: Unwrapped tensor.
     """
-    pi = torch.tensor(math.pi, dtype=torch.float64)
+    pi = torch.tensor(math.pi, dtype=torch.float64, device=angles.device)
     angle_diff = torch.diff(angles, dim=dim)
 
     # Insert a single 0 at the front of the dimension corresponding to 'dim'.

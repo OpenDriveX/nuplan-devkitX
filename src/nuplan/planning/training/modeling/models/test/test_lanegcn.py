@@ -324,25 +324,28 @@ class TestLaneGCN(unittest.TestCase):
         This test was developed in response to an error related to zero agent input.
         """
         self._init_distributed_process_group()
+        try:
+            device = torch.device("cpu")
 
-        device = torch.device("cpu")
+            model = self._build_model().to(device)
+            ddp_model = DDP(model, device_ids=None, output_device=None)
+            optimizer = torch.optim.RMSprop(ddp_model.parameters())
+            loss_function = torch.nn.MSELoss()
+            num_epochs = 3
 
-        model = self._build_model().to(device)
-        ddp_model = DDP(model, device_ids=None, output_device=None)
-        optimizer = torch.optim.RMSprop(ddp_model.parameters())
-        loss_function = torch.nn.MSELoss()
-        num_epochs = 3
-
-        # Alternate batches containing many and zero agents.
-        for _ in range(num_epochs):
-            for include_agents in [True, False]:
-                for include_lanes in [True, False]:
-                    input_features = self._build_input_features(
-                        device, include_agents=include_agents, include_lanes=include_lanes
-                    )
-                    predictions = ddp_model.forward(input_features)
-                    self._assert_valid_output(predictions)
-                    self._perform_backprop_step(optimizer, loss_function, predictions)
+            # Alternate batches containing many and zero agents.
+            for _ in range(num_epochs):
+                for include_agents in [True, False]:
+                    for include_lanes in [True, False]:
+                        input_features = self._build_input_features(
+                            device, include_agents=include_agents, include_lanes=include_lanes
+                        )
+                        predictions = ddp_model.forward(input_features)
+                        self._assert_valid_output(predictions)
+                        self._perform_backprop_step(optimizer, loss_function, predictions)
+        finally:
+            if torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

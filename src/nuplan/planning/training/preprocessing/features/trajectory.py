@@ -44,7 +44,8 @@ class Trajectory(AbstractModelFeature):
     def to_device(self, device: torch.device) -> Trajectory:
         """Implemented. See interface."""
         validate_type(self.data, torch.Tensor)
-        return Trajectory(data=self.data.to(device=device))
+        non_blocking = torch.device(device).type == "cuda"
+        return Trajectory(data=self.data.to(device=device, non_blocking=non_blocking))
 
     def to_feature_tensor(self) -> Trajectory:
         """Inherited, see superclass."""

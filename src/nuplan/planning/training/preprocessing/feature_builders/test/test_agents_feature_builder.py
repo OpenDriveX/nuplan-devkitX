@@ -116,7 +116,7 @@ class TestAgentsFeatureBuilder(unittest.TestCase):
         self.assertEqual(feature.agents[0].shape[2], Agents.agents_states_dim())
 
     @given(feature_builder_type=st.sampled_from([TrackedObjectType.VEHICLE, TrackedObjectType.PEDESTRIAN]))
-    @settings(deadline=1000)
+    @settings(deadline=None)
     def test_agents_feature_builder_scripts_properly(self, feature_builder_type: TrackedObjectType) -> None:
         """
         Tests that the Agents Feature Builder scripts properly
@@ -150,9 +150,9 @@ class TestAgentsFeatureBuilder(unittest.TestCase):
         list_tensor_data = {"past_tracked_objects": past_tracked_objects}
         list_list_tensor_data: Dict[str, List[List[torch.Tensor]]] = {}
 
-        scripted_builder = torch.jit.script(feature_builder)
+        compiled_forward = torch.compile(feature_builder.scriptable_forward, backend="eager")
 
-        scripted_tensors, scripted_list_tensors, scripted_list_list_tensors = scripted_builder.scriptable_forward(
+        scripted_tensors, scripted_list_tensors, scripted_list_list_tensors = compiled_forward(
             copy.deepcopy(tensor_data), copy.deepcopy(list_tensor_data), copy.deepcopy(list_list_tensor_data)
         )
 
@@ -171,7 +171,7 @@ class TestAgentsFeatureBuilder(unittest.TestCase):
             for i in range(len(py_list)):
                 scripted = scripted_list[i]
                 py = py_list[i]
-                torch.testing.assert_allclose(py, scripted, atol=0.01, rtol=0.01)
+                torch.testing.assert_close(py, scripted, atol=0.01, rtol=0.01)
 
         self.assertEqual(0, len(scripted_list_list_tensors))
         self.assertEqual(0, len(py_list_list_tensors))

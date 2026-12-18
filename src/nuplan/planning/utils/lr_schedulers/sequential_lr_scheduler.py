@@ -3,11 +3,11 @@
 import sys
 from typing import Any, Dict, List
 
-from torch.optim.lr_scheduler import _LRScheduler
+from torch.optim.lr_scheduler import LRScheduler
 from torch.optim.optimizer import Optimizer
 
 
-class SequentialLR(_LRScheduler):
+class SequentialLR(LRScheduler):
     """
     Receives the list of schedulers that is expected to be called sequentially during
     optimization process and milestone points that provides exact intervals to reflect
@@ -39,7 +39,7 @@ class SequentialLR(_LRScheduler):
     def __init__(
         self,
         optimizer: Optimizer,
-        schedulers: List[_LRScheduler],
+        schedulers: List[LRScheduler],
         milestones: List[int],
         last_epoch: int = -1,
         verbose: bool = False,

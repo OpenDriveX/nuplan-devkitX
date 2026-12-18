@@ -1,4 +1,3 @@
-import math
 from typing import Optional
 
 import torch
@@ -71,16 +70,20 @@ def state_se2_tensor_to_transform_matrix(
     if precision is None:
         precision = input_data.dtype
 
-    x: float = float(input_data[0].item())
-    y: float = float(input_data[1].item())
-    h: float = float(input_data[2].item())
+    state = input_data.to(dtype=precision)
+    x = state[0]
+    y = state[1]
+    h = state[2]
 
-    cosine: float = math.cos(h)
-    sine: float = math.sin(h)
+    cosine = torch.cos(h)
+    sine = torch.sin(h)
+    zero = torch.zeros_like(x)
+    one = torch.ones_like(x)
 
-    return torch.tensor(
-        [[cosine, -sine, x], [sine, cosine, y], [0.0, 0.0, 1.0]], dtype=precision, device=input_data.device
-    )
+    row0 = torch.stack((cosine, -sine, x))
+    row1 = torch.stack((sine, cosine, y))
+    row2 = torch.stack((zero, zero, one))
+    return torch.stack((row0, row1, row2))
 
 
 def state_se2_tensor_to_transform_matrix_batch(
@@ -97,42 +100,20 @@ def state_se2_tensor_to_transform_matrix_batch(
     if precision is None:
         precision = input_data.dtype
 
-    # Transform the incoming coordinates so transformation can be done with a simple matrix multiply.
-    #
-    # [x1, y1, phi1]  => [x1, y1, cos1, sin1, 1]
-    # [x2, y2, phi2]     [x2, y2, cos2, sin2, 1]
-    # ...          ...
-    # [xn, yn, phiN]     [xn, yn, cosN, sinN, 1]
-    processed_input = torch.column_stack(
-        (
-            input_data[:, 0],
-            input_data[:, 1],
-            torch.cos(input_data[:, 2]),
-            torch.sin(input_data[:, 2]),
-            torch.ones_like(input_data[:, 0], dtype=precision),
-        )
-    )
+    states = input_data.to(dtype=precision)
+    x = states[:, 0]
+    y = states[:, 1]
+    h = states[:, 2]
 
-    # See below for reshaping example
-    reshaping_tensor = torch.tensor(
-        [
-            [0, 0, 1, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 1, 0, 0, 0],
-            [1, 0, 0, 0, 1, 0, 0, 0, 0],
-            [0, -1, 0, 1, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0, 0, 1],
-        ],
-        dtype=precision,
-        device=input_data.device,
-    )
-    # Builds the transform matrix
-    # First computes the components of each transform as rows of a Nx9 tensor, and then reshapes to a Nx3x3 tensor
-    # Below is outlined how the Nx9 representation looks like (s1 and c1 are cos1 and sin1)
-    # [x1, y1, c1, s1, 1]  => [c1, -s1, x1, s1, c1, y1, 0, 0, 1]  =>  [[c1, -s1, x1], [s1, c1, y1], [0, 0, 1]]
-    # [x2, y2, c2, s2, 1]     [c2, -s2, x2, s2, c2, y2, 0, 0, 1]  =>  [[c2, -s2, x2], [s2, c2, y2], [0, 0, 1]]
-    # ...          ...
-    # [xn, yn, cN, sN, 1]     [cN, -sN, xN, sN, cN, yN, 0, 0, 1]
-    return (processed_input @ reshaping_tensor).reshape(-1, 3, 3)
+    cosine = torch.cos(h)
+    sine = torch.sin(h)
+    zeros = torch.zeros_like(x)
+    ones = torch.ones_like(x)
+
+    row0 = torch.stack((cosine, -sine, x), dim=-1)
+    row1 = torch.stack((sine, cosine, y), dim=-1)
+    row2 = torch.stack((zeros, zeros, ones), dim=-1)
+    return torch.stack((row0, row1, row2), dim=-2)
 
 
 def transform_matrix_to_state_se2_tensor(
@@ -149,14 +130,8 @@ def transform_matrix_to_state_se2_tensor(
     if precision is None:
         precision = input_data.dtype
 
-    return torch.tensor(
-        [
-            float(input_data[0, 2].item()),
-            float(input_data[1, 2].item()),
-            float(math.atan2(float(input_data[1, 0].item()), float(input_data[0, 0].item()))),
-        ],
-        dtype=precision,
-    )
+    mat = input_data.to(dtype=precision)
+    return torch.stack((mat[0, 2], mat[1, 2], torch.atan2(mat[1, 0], mat[0, 0])))
 
 
 def transform_matrix_to_state_se2_tensor_batch(input_data: torch.Tensor) -> torch.Tensor:
@@ -167,14 +142,8 @@ def transform_matrix_to_state_se2_tensor_batch(input_data: torch.Tensor) -> torc
     """
     _validate_transform_matrix_batch_shape(input_data)
 
-    # Picks the entries, the third column will be overwritten with the headings [x, y, _]
-    first_columns = input_data[:, :, 0].reshape(-1, 3)
-    angles = torch.atan2(first_columns[:, 1], first_columns[:, 0])
-
-    result = input_data[:, :, 2]
-    result[:, 2] = angles
-
-    return result
+    angles = torch.atan2(input_data[:, 1, 0], input_data[:, 0, 0])
+    return torch.stack((input_data[:, 0, 2], input_data[:, 1, 2], angles), dim=-1)
 
 
 def global_state_se2_tensor_to_local(

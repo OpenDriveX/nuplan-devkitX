@@ -1,11 +1,12 @@
+import inspect
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
-from hydra.utils import instantiate
+from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import _LRScheduler
+from torch.optim.lr_scheduler import LRScheduler
 
 from nuplan.planning.script.builders.lr_scheduler_builder import build_lr_scheduler
 from nuplan.planning.training.modeling import torch_trainer as pl
@@ -175,9 +176,31 @@ class LightningModuleWrapper(pl.LightningModule):
         """
         return self.model(features)
 
+    @staticmethod
+    def _can_use_fused_optimizer(optimizer_cfg: DictConfig, params: Sequence[torch.nn.Parameter]) -> bool:
+        """Return True when ``fused=True`` can be safely enabled without altering user config."""
+        if not torch.cuda.is_available():
+            return False
+        # Respect any explicit backend choice in Hydra config.
+        if any(k in optimizer_cfg for k in ("fused", "foreach", "differentiable")):
+            return False
+        trainable = [p for p in params if p.requires_grad]
+        if not trainable:
+            return False
+        if not all(p.is_cuda and p.is_floating_point() and not p.is_sparse for p in trainable):
+            return False
+        target = optimizer_cfg.get("_target_")
+        if not isinstance(target, str):
+            return False
+        try:
+            opt_cls = get_class(target)
+            return "fused" in inspect.signature(opt_cls.__init__).parameters
+        except Exception:
+            return False
+
     def configure_optimizers(
         self,
-    ) -> Union[Optimizer, Dict[str, Union[Optimizer, _LRScheduler]]]:
+    ) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
         """
         Configures the optimizers and learning schedules for the training.
 
@@ -186,17 +209,33 @@ class LightningModuleWrapper(pl.LightningModule):
         if self.optimizer is None:
             raise RuntimeError("To train, optimizer must not be None.")
 
-        # Get optimizer
-        optimizer: Optimizer = instantiate(
-            config=self.optimizer,
-            params=self.parameters(),
-            lr=self.optimizer.lr,  # Use lr found from lr finder; otherwise use optimizer config
-        )
+        params = list(self.parameters())
+        # Get optimizer (preserve algorithmic defaults/Hydra config; opt into fused CUDA kernel when supported)
+        if self._can_use_fused_optimizer(self.optimizer, params):
+            try:
+                optimizer: Optimizer = instantiate(
+                    config=self.optimizer,
+                    params=params,
+                    lr=self.optimizer.lr,  # Use lr found from lr finder; otherwise use optimizer config
+                    fused=True,
+                )
+            except (TypeError, RuntimeError):
+                optimizer = instantiate(
+                    config=self.optimizer,
+                    params=params,
+                    lr=self.optimizer.lr,  # Use lr found from lr finder; otherwise use optimizer config
+                )
+        else:
+            optimizer = instantiate(
+                config=self.optimizer,
+                params=params,
+                lr=self.optimizer.lr,  # Use lr found from lr finder; otherwise use optimizer config
+            )
         # Log the optimizer used
         logger.info(f'Using optimizer: {self.optimizer._target_}')
 
         # Get lr_scheduler
-        lr_scheduler_params: Dict[str, Union[_LRScheduler, str, int]] = build_lr_scheduler(
+        lr_scheduler_params: Dict[str, Union[LRScheduler, str, int]] = build_lr_scheduler(
             optimizer=optimizer,
             lr=self.optimizer.lr,
             warm_up_lr_scheduler_cfg=self.warm_up_lr_scheduler,

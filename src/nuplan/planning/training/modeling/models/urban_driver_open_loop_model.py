@@ -471,16 +471,16 @@ class UrbanDriverOpenLoopModel(TorchModuleWrapper):
         if self._feature_params.disable_agents:
             invalid_polys[
                 :, 1 : (1 + self._feature_params.max_agents * len(self._feature_params.agent_features))
-            ] = 1  # agents won't create attention
+            ] = True  # agents won't create attention
 
         if self._feature_params.disable_map:
             invalid_polys[
                 :, (1 + self._feature_params.max_agents * len(self._feature_params.agent_features)) :
-            ] = 1  # map features won't create attention
+            ] = True  # map features won't create attention
 
-        invalid_polys[:, 0] = 0  # make ego always available in global graph
+        invalid_polys[:, 0] = False  # make ego always available in global graph
 
-        # global attention layers (transformer)
-        outputs, attns = self.global_head(embeddings, type_embedding, invalid_polys)
+        # global attention layers (transformer) — skip attention weights to enable SDPA fast path
+        outputs, _ = self.global_head(embeddings, type_embedding, invalid_polys, need_weights=False)
 
         return {"trajectory": Trajectory(data=convert_predictions_to_trajectory(outputs))}

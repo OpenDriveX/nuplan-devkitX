@@ -29,11 +29,11 @@ class TestTorchGeometry(unittest.TestCase):
 
         xform_matrix = state_se2_tensor_to_transform_matrix(initial_state, precision=torch.float32)
 
-        torch.testing.assert_allclose(expected_xform_matrix, xform_matrix)
+        torch.testing.assert_close(expected_xform_matrix, xform_matrix)
 
         reverted = transform_matrix_to_state_se2_tensor(xform_matrix, precision=torch.float32)
 
-        torch.testing.assert_allclose(initial_state, reverted)
+        torch.testing.assert_close(initial_state, reverted)
 
     def test_transform_matrix_scriptability(self) -> None:
         """
@@ -50,14 +50,14 @@ class TestTorchGeometry(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_input = torch.tensor([1, 2, 3], dtype=torch.float32)
 
-        py_result = to_script.forward(test_input)
-        script_result = scripted.forward(test_input)
+        py_result = to_script(test_input)
+        compiled_result = compiled(test_input)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_transform_matrix_batch_conversion_functionality(self) -> None:
         """
@@ -69,11 +69,11 @@ class TestTorchGeometry(unittest.TestCase):
 
         xform_matrix = state_se2_tensor_to_transform_matrix_batch(initial_state, precision=torch.float32)
 
-        torch.testing.assert_allclose(expected_xform_matrix, xform_matrix)
+        torch.testing.assert_close(expected_xform_matrix, xform_matrix)
 
         reverted = transform_matrix_to_state_se2_tensor_batch(xform_matrix)
 
-        torch.testing.assert_allclose(initial_state, reverted)
+        torch.testing.assert_close(initial_state, reverted)
 
         with self.assertRaises(ValueError):
             # We only accept Nx3x3, not 3x3 tensors.
@@ -95,14 +95,14 @@ class TestTorchGeometry(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_input = torch.tensor([[1, 2, 3]], dtype=torch.float32)
 
-        py_result = to_script.forward(test_input)
-        script_result = scripted.forward(test_input)
+        py_result = to_script(test_input)
+        compiled_result = compiled(test_input)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_global_state_se2_tensor_to_local_functionality(self) -> None:
         """
@@ -141,7 +141,7 @@ class TestTorchGeometry(unittest.TestCase):
             global_states, local_state, precision=torch.float32
         )
 
-        torch.testing.assert_allclose(expected_transformed_states, actual_transformed_states)
+        torch.testing.assert_close(expected_transformed_states, actual_transformed_states)
 
     def test_global_state_se2_tensor_to_local_scriptability(self) -> None:
         """
@@ -157,15 +157,15 @@ class TestTorchGeometry(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_states = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.float32)
         test_pose = torch.tensor([1, 2, 3], dtype=torch.float32)
 
-        py_result = to_script.forward(test_states, test_pose)
-        script_result = scripted.forward(test_states, test_pose)
+        py_result = to_script(test_states, test_pose)
+        compiled_result = compiled(test_states, test_pose)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_coordinates_to_local_frame_functionality(self) -> None:
         """
@@ -198,7 +198,7 @@ class TestTorchGeometry(unittest.TestCase):
 
         actual_coordinates = coordinates_to_local_frame(coordinates, local_state, precision=torch.float32)
 
-        torch.testing.assert_allclose(expected_coordinates, actual_coordinates)
+        torch.testing.assert_close(expected_coordinates, actual_coordinates)
 
     def test_coordinates_to_local_frame_scriptability(self) -> None:
         """
@@ -214,15 +214,15 @@ class TestTorchGeometry(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_states = torch.tensor([[1, 2], [4, 5]], dtype=torch.float32)
         test_pose = torch.tensor([1, 2, 3], dtype=torch.float32)
 
-        py_result = to_script.forward(test_states, test_pose)
-        script_result = scripted.forward(test_states, test_pose)
+        py_result = to_script(test_states, test_pose)
+        compiled_result = compiled(test_states, test_pose)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
     def test_vector_set_coordinates_to_local_frame_functionality(self) -> None:
         """
@@ -236,7 +236,7 @@ class TestTorchGeometry(unittest.TestCase):
 
         self.assertIsInstance(result_coords, torch.FloatTensor)
         self.assertEqual(result_coords.shape, coords.shape)
-        torch.testing.assert_allclose(coords.float(), result_coords)
+        torch.testing.assert_close(coords.float(), result_coords)
 
         # test unexpected shape
         with self.assertRaises(ValueError):
@@ -260,16 +260,16 @@ class TestTorchGeometry(unittest.TestCase):
                 return result
 
         to_script = tmp_module()
-        scripted = torch.jit.script(to_script)
+        compiled = torch.compile(to_script, backend="eager")
 
         test_coords = torch.tensor([[[1, 1], [3, 1], [5, 1]]], dtype=torch.float64)
         test_avails = torch.ones(test_coords.shape[:2], dtype=torch.bool)
         test_anchor_state = torch.tensor([0, 0, 0], dtype=torch.float64)
 
-        py_result = to_script.forward(test_coords, test_avails, test_anchor_state)
-        script_result = scripted.forward(test_coords, test_avails, test_anchor_state)
+        py_result = to_script(test_coords, test_avails, test_anchor_state)
+        compiled_result = compiled(test_coords, test_avails, test_anchor_state)
 
-        torch.testing.assert_allclose(py_result, script_result)
+        torch.testing.assert_close(py_result, compiled_result)
 
 
 if __name__ == "__main__":

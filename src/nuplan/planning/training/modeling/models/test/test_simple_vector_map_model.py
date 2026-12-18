@@ -175,24 +175,27 @@ class TestVectorMapSimpleMLP(unittest.TestCase):
         https://discuss.pytorch.org/t/need-help-runtimeerror-expected-to-have-finished-reduction-in-the-prior-iteration-before-starting-a-new-one/119247
         """
         self._init_distributed_process_group()
+        try:
+            device = torch.device("cpu")
 
-        device = torch.device("cpu")
+            model = self._build_model().to(device)
+            ddp_model = DDP(model, device_ids=None, output_device=None)
+            optimizer = torch.optim.RMSprop(ddp_model.parameters())
+            loss_function = torch.nn.MSELoss()
 
-        model = self._build_model().to(device)
-        ddp_model = DDP(model, device_ids=None, output_device=None)
-        optimizer = torch.optim.RMSprop(ddp_model.parameters())
-        loss_function = torch.nn.MSELoss()
+            num_epochs = 3
 
-        num_epochs = 3
-
-        # Alternate batches containing many and zero agents.
-        for _ in range(num_epochs):
-            for include_agents in [True, False]:
-                input_features = self._build_input_features(device, include_agents=include_agents)
-                predictions = ddp_model.forward(input_features)
-                self._assert_valid_output(predictions)
-                self._perform_backprop_step(optimizer, loss_function, predictions)
-                self._assert_valid_gradients_for_model(ddp_model)
+            # Alternate batches containing many and zero agents.
+            for _ in range(num_epochs):
+                for include_agents in [True, False]:
+                    input_features = self._build_input_features(device, include_agents=include_agents)
+                    predictions = ddp_model.forward(input_features)
+                    self._assert_valid_output(predictions)
+                    self._perform_backprop_step(optimizer, loss_function, predictions)
+                    self._assert_valid_gradients_for_model(ddp_model)
+        finally:
+            if torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
 
     def test_scripts_properly(self) -> None:
         """
@@ -210,9 +213,9 @@ class TestVectorMapSimpleMLP(unittest.TestCase):
         }
         dummy_list_list_tensor_input: Dict[str, List[List[torch.Tensor]]] = {}
 
-        scripted_module = torch.jit.script(model)
+        compiled_forward = torch.compile(model.scriptable_forward, backend="eager")
 
-        scripted_tensors, scripted_list_tensors, scripted_list_list_tensors = scripted_module.scriptable_forward(
+        compiled_tensors, compiled_list_tensors, compiled_list_list_tensors = compiled_forward(
             dummy_tensor_input, dummy_list_tensor_input, dummy_list_list_tensor_input
         )
 
@@ -220,15 +223,15 @@ class TestVectorMapSimpleMLP(unittest.TestCase):
             dummy_tensor_input, dummy_list_tensor_input, dummy_list_list_tensor_input
         )
 
-        self.assertEqual(1, len(scripted_tensors))
-        self.assertEqual(0, len(scripted_list_tensors))
-        self.assertEqual(0, len(scripted_list_list_tensors))
+        self.assertEqual(1, len(compiled_tensors))
+        self.assertEqual(0, len(compiled_list_tensors))
+        self.assertEqual(0, len(compiled_list_list_tensors))
 
         self.assertEqual(1, len(py_tensors))
         self.assertEqual(0, len(py_list_tensors))
         self.assertEqual(0, len(py_list_list_tensors))
 
-        torch.testing.assert_allclose(py_tensors["trajectory"], scripted_tensors["trajectory"])
+        torch.testing.assert_close(py_tensors["trajectory"], compiled_tensors["trajectory"])
 
     def test_can_train_with_empty_vector_map(self) -> None:
         """In case of zero length vector map features, model training should not crash."""

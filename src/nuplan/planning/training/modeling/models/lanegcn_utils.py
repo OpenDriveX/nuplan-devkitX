@@ -78,7 +78,7 @@ class GraphAttention(nn.Module):
         # Find (src, dst) node pairs that are within the distance threshold,
         # and they form the edges of the graph.
         # src_dst_dist.shape is (num_src_nodes, num_dst_nodes).
-        src_dst_dist = (src_node_pos.view(-1, 1, 2) - dst_node_pos.view(1, -1, 2)).norm(dim=-1)
+        src_dst_dist = torch.linalg.vector_norm(src_node_pos.view(-1, 1, 2) - dst_node_pos.view(1, -1, 2), dim=-1)
         src_dst_dist_mask = src_dst_dist <= self.dist_threshold
 
         # The shape of edge_src_dist_pairs is (num_edges, 2).

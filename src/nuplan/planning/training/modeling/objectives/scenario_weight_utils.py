@@ -15,4 +15,4 @@ def extract_scenario_type_weight(
     """
     default_scenario_weight = 1.0
     scenario_weights = [scenario_type_loss_weights.get(s.scenario_type, default_scenario_weight) for s in scenarios]
-    return torch.FloatTensor(scenario_weights).to(device)
+    return torch.tensor(scenario_weights, dtype=torch.float32, device=device)

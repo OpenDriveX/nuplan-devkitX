@@ -103,9 +103,10 @@ class Agents(AbstractModelFeature):
 
     def to_device(self, device: torch.device) -> Agents:
         """Implemented. See interface."""
+        non_blocking = torch.device(device).type == "cuda"
         return Agents(
-            ego=[to_tensor(ego).to(device=device) for ego in self.ego],
-            agents=[to_tensor(agents).to(device=device) for agents in self.agents],
+            ego=[to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego],
+            agents=[to_tensor(agents).to(device=device, non_blocking=non_blocking) for agents in self.agents],
         )
 
     @classmethod
@@ -253,18 +254,28 @@ class Agents(AbstractModelFeature):
         half_widths = widths / 2.0
         half_lengths = lengths / 2.0
 
-        feature_cls = np.array if isinstance(widths, np.ndarray) else torch.Tensor
-
-        return feature_cls(
-            [
+        if isinstance(widths, np.ndarray):
+            return np.array(
                 [
-                    [half_length, half_width, 1.0],
-                    [-half_length, half_width, 1.0],
-                    [-half_length, -half_width, 1.0],
-                    [half_length, -half_width, 1.0],
+                    [
+                        [half_length, half_width, 1.0],
+                        [-half_length, half_width, 1.0],
+                        [-half_length, -half_width, 1.0],
+                        [half_length, -half_width, 1.0],
+                    ]
+                    for half_width, half_length in zip(half_widths, half_lengths)
                 ]
-                for half_width, half_length in zip(half_widths, half_lengths)
-            ]
+            )
+
+        ones = torch.ones_like(half_lengths)
+        return torch.stack(
+            (
+                torch.stack((half_lengths, half_widths, ones), dim=-1),
+                torch.stack((-half_lengths, half_widths, ones), dim=-1),
+                torch.stack((-half_lengths, -half_widths, ones), dim=-1),
+                torch.stack((half_lengths, -half_widths, ones), dim=-1),
+            ),
+            dim=-2,
         )
 
 

@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, Optional, cast
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import OneCycleLR, _LRScheduler
+from torch.optim.lr_scheduler import LRScheduler, OneCycleLR
 
 from nuplan.planning.script.builders.utils.utils_type import is_target_type
 from nuplan.planning.utils.lr_schedulers.sequential_lr_scheduler import SequentialLR
@@ -19,7 +19,7 @@ def build_lr_scheduler(
     lr: float,
     warm_up_lr_scheduler_cfg: Optional[DictConfig],
     lr_scheduler_cfg: Optional[DictConfig],
-) -> _LRScheduler:
+) -> Dict[str, Any]:
     """
     :param optimizer: Optimizer object
     :param lr: Initial learning rate to be used. If using OneCycleLR, this will be the max learning rate to be used instead.
@@ -100,7 +100,7 @@ def _instantiate_main_lr_scheduler(
 
         logger.info(f'lr_scheduler.step() will be called every {frequency_of_lr_scheduler_step} batches')
 
-    lr_scheduler: _LRScheduler = instantiate(
+    lr_scheduler: LRScheduler = instantiate(
         config=lr_scheduler_cfg,
         optimizer=optimizer,
     )

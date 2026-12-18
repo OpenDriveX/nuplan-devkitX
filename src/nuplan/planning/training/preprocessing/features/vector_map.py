@@ -6,8 +6,8 @@ from typing import Any, Dict, List
 
 import numpy as np
 import torch
-from nuplan.common.geometry.quaternion import Quaternion
 
+from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.planning.script.builders.utils.utils_type import are_the_same_type, validate_type
 from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import LaneOnRouteStatusData
 from nuplan.planning.training.preprocessing.features.abstract_model_feature import (
@@ -175,18 +175,24 @@ class VectorMap(AbstractModelFeature):
 
     def to_device(self, device: torch.device) -> VectorMap:
         """Implemented. See interface."""
+        non_blocking = torch.device(device).type == "cuda"
         return VectorMap(
-            coords=[coords.to(device=device) for coords in self.coords],
+            coords=[coords.to(device=device, non_blocking=non_blocking) for coords in self.coords],
             lane_groupings=[
-                [lane_grouping.to(device=device) for lane_grouping in lane_groupings]
+                [lane_grouping.to(device=device, non_blocking=non_blocking) for lane_grouping in lane_groupings]
                 for lane_groupings in self.lane_groupings
             ],
             multi_scale_connections=[
-                {scale: connection.to(device=device) for scale, connection in multi_scale_connections.items()}
+                {
+                    scale: connection.to(device=device, non_blocking=non_blocking)
+                    for scale, connection in multi_scale_connections.items()
+                }
                 for multi_scale_connections in self.multi_scale_connections
             ],
-            on_route_status=[status.to(device=device) for status in self.on_route_status],
-            traffic_light_data=[data.to(device=device) for data in self.traffic_light_data],
+            on_route_status=[status.to(device=device, non_blocking=non_blocking) for status in self.on_route_status],
+            traffic_light_data=[
+                data.to(device=device, non_blocking=non_blocking) for data in self.traffic_light_data
+            ],
         )
 
     @classmethod

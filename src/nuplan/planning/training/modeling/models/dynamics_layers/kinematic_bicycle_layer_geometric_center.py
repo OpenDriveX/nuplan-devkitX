@@ -58,10 +58,7 @@ class KinematicBicycleLayerGeometricCenter(DynamicsLayer):
         :return: state: torch.FloatTensor[..., KinematicBicycleLayer.state_dim()]
         """
         half_wheelbase = vehicle_parameters[..., 0] * 0.5
-        beta = torch.atan(
-            torch.tensor(0.5, dtype=controls.dtype, device=controls.device)
-            * torch.tan(controls[..., InputIndex.STEERING_ANGLE])
-        )
+        beta = torch.atan(0.5 * torch.tan(controls[..., InputIndex.STEERING_ANGLE]))
         vel_init = torch.sqrt(
             initial_state[..., StateIndex.X_VELOCITY] ** 2 + initial_state[..., StateIndex.Y_VELOCITY] ** 2
         )

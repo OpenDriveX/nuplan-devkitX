@@ -44,12 +44,12 @@ class TestUrbanDriverOpenLoopUtils(unittest.TestCase):
         elements_padded = pad_avails(input, 20, 0)
         self.assertEqual(elements_padded.dtype, torch.bool)
         self.assertEqual(elements_padded.shape, (20, num_points))
-        torch.testing.assert_allclose(elements_padded[10:, :], torch.zeros((10, num_points), dtype=torch.bool))
+        torch.testing.assert_close(elements_padded[10:, :], torch.zeros((10, num_points), dtype=torch.bool))
 
         points_padded = pad_avails(input, 30, 1)
         self.assertEqual(points_padded.dtype, torch.bool)
         self.assertEqual(points_padded.shape, (num_elements, 30))
-        torch.testing.assert_allclose(points_padded[:, 20:], torch.zeros((num_elements, 10), dtype=torch.bool))
+        torch.testing.assert_close(points_padded[:, 20:], torch.zeros((num_elements, 10), dtype=torch.bool))
 
     def test_pad_polylines(self) -> None:
         """Test padding polyline features."""
@@ -61,21 +61,21 @@ class TestUrbanDriverOpenLoopUtils(unittest.TestCase):
         elements_padded = pad_polylines(input, 20, 0)
         self.assertEqual(elements_padded.dtype, torch.float32)
         self.assertEqual(elements_padded.shape, (20, num_points, num_features))
-        torch.testing.assert_allclose(
+        torch.testing.assert_close(
             elements_padded[10:, :, :], torch.zeros((10, num_points, num_features), dtype=torch.float32)
         )
 
         points_padded = pad_polylines(input, 30, 1)
         self.assertEqual(points_padded.dtype, torch.float32)
         self.assertEqual(points_padded.shape, (num_elements, 30, num_features))
-        torch.testing.assert_allclose(
+        torch.testing.assert_close(
             points_padded[:, 20:, :], torch.zeros((num_elements, 10, num_features), dtype=torch.float32)
         )
 
         features_padded = pad_polylines(input, 3, 2)
         self.assertEqual(features_padded.dtype, torch.float32)
         self.assertEqual(features_padded.shape, (num_elements, num_points, 3))
-        torch.testing.assert_allclose(
+        torch.testing.assert_close(
             features_padded[:, :, 2:], torch.zeros((num_elements, num_points, 1), dtype=torch.float32)
         )
 
@@ -494,22 +494,25 @@ class TestUrbanDriverOpenLoop(unittest.TestCase):
         This test was developed in response to an error related to zero agent input
         """
         self._init_distributed_process_group()
+        try:
+            device = torch.device("cpu")
 
-        device = torch.device("cpu")
+            model = self._build_model().to(device)
+            ddp_model = DDP(model, device_ids=None, output_device=None)
+            optimizer = torch.optim.RMSprop(ddp_model.parameters())
+            loss_function = torch.nn.MSELoss()
+            num_epochs = 3
 
-        model = self._build_model().to(device)
-        ddp_model = DDP(model, device_ids=None, output_device=None)
-        optimizer = torch.optim.RMSprop(ddp_model.parameters())
-        loss_function = torch.nn.MSELoss()
-        num_epochs = 3
-
-        # Alternate batches containing many and zero agents.
-        for _ in range(num_epochs):
-            for include_agents in [True, False]:
-                input_features = self._build_input_features(device, include_agents=include_agents)
-                predictions = ddp_model.forward(input_features)
-                self._assert_valid_output(predictions)
-                self._perform_backprop_step(optimizer, loss_function, predictions)
+            # Alternate batches containing many and zero agents.
+            for _ in range(num_epochs):
+                for include_agents in [True, False]:
+                    input_features = self._build_input_features(device, include_agents=include_agents)
+                    predictions = ddp_model.forward(input_features)
+                    self._assert_valid_output(predictions)
+                    self._perform_backprop_step(optimizer, loss_function, predictions)
+        finally:
+            if torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

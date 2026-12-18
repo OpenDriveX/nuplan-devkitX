@@ -41,7 +41,7 @@ class AverageDisplacementError(AbstractTrainingMetric):
         predicted_trajectory: Trajectory = predictions["trajectory"]
         targets_trajectory: Trajectory = targets["trajectory"]
 
-        return torch.norm(predicted_trajectory.xy - targets_trajectory.xy, dim=-1).mean()
+        return torch.linalg.vector_norm(predicted_trajectory.xy - targets_trajectory.xy, dim=-1).mean()
 
 
 class FinalDisplacementError(AbstractTrainingMetric):
@@ -78,7 +78,9 @@ class FinalDisplacementError(AbstractTrainingMetric):
         predicted_trajectory: Trajectory = predictions["trajectory"]
         targets_trajectory: Trajectory = targets["trajectory"]
 
-        return torch.norm(predicted_trajectory.terminal_position - targets_trajectory.terminal_position, dim=-1).mean()
+        return torch.linalg.vector_norm(
+            predicted_trajectory.terminal_position - targets_trajectory.terminal_position, dim=-1
+        ).mean()
 
 
 class AverageHeadingError(AbstractTrainingMetric):

@@ -42,14 +42,12 @@ class AgentsAverageDisplacementError(AbstractTrainingMetric):
         target_agents: AgentsTrajectories = targets["agents_trajectory"]
         batch_size = predicted_agents.batch_size
 
-        error = torch.mean(
-            torch.tensor(
-                [
-                    torch.norm(predicted_agents.xy[sample_idx] - target_agents.xy[sample_idx], dim=-1).mean()
-                    for sample_idx in range(batch_size)
-                ]
-            )
-        )
+        error = torch.stack(
+            [
+                torch.linalg.vector_norm(predicted_agents.xy[sample_idx] - target_agents.xy[sample_idx], dim=-1).mean()
+                for sample_idx in range(batch_size)
+            ]
+        ).mean()
 
         return error
 
@@ -89,16 +87,14 @@ class AgentsFinalDisplacementError(AbstractTrainingMetric):
         target_agents: AgentsTrajectories = targets["agents_trajectory"]
         batch_size = predicted_agents.batch_size
 
-        error = torch.mean(
-            torch.tensor(
-                [
-                    torch.norm(
-                        predicted_agents.terminal_xy[sample_idx] - target_agents.terminal_xy[sample_idx], dim=-1
-                    ).mean()
-                    for sample_idx in range(batch_size)
-                ]
-            )
-        )
+        error = torch.stack(
+            [
+                torch.linalg.vector_norm(
+                    predicted_agents.terminal_xy[sample_idx] - target_agents.terminal_xy[sample_idx], dim=-1
+                ).mean()
+                for sample_idx in range(batch_size)
+            ]
+        ).mean()
         return error
 
 
@@ -142,7 +138,7 @@ class AgentsAverageHeadingError(AbstractTrainingMetric):
             error = torch.abs(predicted_agents.heading[sample_idx] - target_agents.heading[sample_idx])
             error_wrapped = torch.atan2(torch.sin(error), torch.cos(error)).mean()
             errors.append(error_wrapped)
-        return torch.mean(torch.tensor(errors))
+        return torch.stack(errors).mean()
 
 
 class AgentsFinalHeadingError(AbstractTrainingMetric):
@@ -188,4 +184,4 @@ class AgentsFinalHeadingError(AbstractTrainingMetric):
             error_wrapped = torch.atan2(torch.sin(error), torch.cos(error)).mean()
             errors.append(error_wrapped)
 
-        return torch.mean(torch.tensor(errors))
+        return torch.stack(errors).mean()

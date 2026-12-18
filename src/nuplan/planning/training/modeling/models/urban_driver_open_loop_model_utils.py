@@ -13,6 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 """
+import math
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -180,7 +181,7 @@ class SinusoidalPositionalEmbedding(nn.Module):
         super().__init__()
         pos_encoding = torch.zeros(max_len, embedding_size)
         seq_idx = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
-        log_value = torch.log(torch.tensor([1e4])).item()
+        log_value = math.log(1e4)
         omega = torch.exp((-log_value / embedding_size) * torch.arange(0, embedding_size, 2).float())
         pos_encoding[:, 0::2] = torch.sin(seq_idx * omega)
         pos_encoding[:, 1::2] = torch.cos(seq_idx * omega)
@@ -415,19 +416,24 @@ class MultiheadAttentionGlobalHead(nn.Module):
         )
 
     def forward(
-        self, inputs: torch.Tensor, type_embedding: torch.Tensor, mask: torch.Tensor
+        self,
+        inputs: torch.Tensor,
+        type_embedding: torch.Tensor,
+        mask: torch.Tensor,
+        need_weights: bool = True,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Forward of the module.
         :param inputs: Model inputs. [1 + N + M, batch_size, feature_dim]
         :param type_embedding: Type embedding describing the different input types. [1 + N + M, batch_size, feature_dim]
         :param mask: Availability mask. [batch_size, 1 + N + M]
+        :param need_weights: Whether to return averaged attention weights (setting False enables SDPA fast path).
         :return Tuple of outputs, attention.
         """
         # dot-product attention:
         #   - query is ego's vector
         #   - key is inputs plus type embedding
         #   - value is inputs
-        out, attns = self.encoder(inputs[[0]], inputs + type_embedding, inputs, mask)
+        out, attns = self.encoder(inputs[[0]], inputs + type_embedding, inputs, mask, need_weights=need_weights)
         outputs = self.output_embed(out[0]).view(-1, self.num_timesteps, self.num_outputs)
         return outputs, attns

@@ -7,8 +7,8 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
-from nuplan.common.geometry.quaternion import Quaternion
 
+from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.planning.script.builders.utils.utils_type import are_the_same_type, validate_type
 from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import (
     LaneSegmentTrafficLightData,
@@ -255,17 +255,18 @@ class VectorSetMap(AbstractModelFeature):
 
     def to_device(self, device: torch.device) -> VectorSetMap:
         """Implemented. See interface."""
+        non_blocking = torch.device(device).type == "cuda"
         return VectorSetMap(
             coords={
-                feature_name: [sample.to(device=device) for sample in feature_coords]
+                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_coords]
                 for feature_name, feature_coords in self.coords.items()
             },
             traffic_light_data={
-                feature_name: [sample.to(device=device) for sample in feature_tl_data]
+                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_tl_data]
                 for feature_name, feature_tl_data in self.traffic_light_data.items()
             },
             availabilities={
-                feature_name: [sample.to(device=device) for sample in feature_avails]
+                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_avails]
                 for feature_name, feature_avails in self.availabilities.items()
             },
         )

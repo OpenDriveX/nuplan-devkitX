@@ -844,3 +844,178 @@ def test_r2_major3_s3_utils_no_boto3_fails_immediately_without_retry(monkeypatch
         s3_utils.delete_file_from_s3(Path("dummy/key"), "dummy-bucket")
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.3, f"Expected immediate ImportError without retry sleep, took {elapsed:.3f}s"
+
+
+def test_pytorch_216_audit_optimizations_if_torch_available(tmp_path: Path) -> None:
+    """Verify PyTorch 2.16 API updates: fused CUDA optimizers, FP16 GradScaler, SDPA, on-device helpers, inference_mode."""
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+
+    from nuplan.common.geometry.torch_geometry import (
+        state_se2_tensor_to_transform_matrix,
+        state_se2_tensor_to_transform_matrix_batch,
+        transform_matrix_to_state_se2_tensor,
+        transform_matrix_to_state_se2_tensor_batch,
+    )
+    from nuplan.common.utils.torch_math import approximate_derivatives_tensor, unwrap
+    from nuplan.planning.simulation.planner.ml_planner.model_loader import ModelLoader
+    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+    from nuplan.planning.training.modeling import torch_trainer as pl
+    from nuplan.planning.training.modeling.lightning_module_wrapper import LightningModuleWrapper
+    from nuplan.planning.training.modeling.metrics.agents_imitation_metrics import AgentsAverageDisplacementError
+    from nuplan.planning.training.modeling.metrics.planning_metrics import AverageDisplacementError
+    from nuplan.planning.training.modeling.models.urban_driver_open_loop_model_utils import MultiheadAttentionGlobalHead
+    from nuplan.planning.training.modeling.objectives.trajectory_weight_decay_imitation_objective import (
+        TrajectoryWeightDecayImitationObjective,
+    )
+    from nuplan.planning.training.modeling.torch_module_wrapper import TorchModuleWrapper
+    from nuplan.planning.training.preprocessing.features.agents_trajectories import AgentsTrajectories
+    from nuplan.planning.training.preprocessing.features.trajectory import Trajectory
+    from nuplan.planning.training.preprocessing.utils.vector_preprocessing import interpolate_points
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    # 1. torch_geometry: on-device, differentiable, non-mutating, torch.compile compatible
+    for dev in devices:
+        state = torch.tensor([3.0, -2.0, 0.5], dtype=torch.float32, device=dev, requires_grad=True)
+        mat = state_se2_tensor_to_transform_matrix(state)
+        assert mat.device.type == dev.type
+        back = transform_matrix_to_state_se2_tensor(mat)
+        assert back.device.type == dev.type
+        torch.testing.assert_close(back, state)
+        back.sum().backward()
+        assert state.grad is not None
+
+        states_b = torch.tensor([[1.0, 2.0, 0.3], [-4.0, 5.0, -1.1]], dtype=torch.float32, device=dev)
+        mats_b = state_se2_tensor_to_transform_matrix_batch(states_b)
+        mats_b_before = mats_b.clone()
+        back_b = transform_matrix_to_state_se2_tensor_batch(mats_b)
+        torch.testing.assert_close(mats_b, mats_b_before)  # input matrix not mutated
+        torch.testing.assert_close(back_b, states_b)
+
+        # torch_math on CPU and CUDA (both float32 & float64)
+        y = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0]], dtype=torch.float32, device=dev)
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32, device=dev)
+        deriv = approximate_derivatives_tensor(y, x, window_length=3, poly_order=2, deriv_order=1)
+        assert deriv.device.type == dev.type
+        torch.testing.assert_close(deriv, torch.ones_like(y))
+        unwrapped = unwrap(torch.tensor([0.0, 3.0, -3.0], dtype=torch.float64, device=dev))
+        assert unwrapped.device.type == dev.type
+
+    # 2. vector_preprocessing.interpolate_points preserves (max_points, 2) even when max_points=1
+    coords = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=torch.float64)
+    assert interpolate_points(coords, 1, interpolation="area").shape == (1, 2)
+    assert interpolate_points(coords, 5, interpolation="linear").shape == (5, 2)
+
+    # 3. MultiheadAttentionGlobalHead SDPA fast path (need_weights=False) matches need_weights=True
+    head = MultiheadAttentionGlobalHead(global_embedding_size=32, num_timesteps=4, num_outputs=3, nhead=4, dropout=0.0)
+    head.eval()
+    inp = torch.randn(6, 2, 32)
+    te = torch.randn(6, 2, 32)
+    mask = torch.zeros(2, 6, dtype=torch.bool)
+    out_w, attns = head(inp, te, mask, need_weights=True)
+    out_sdpa, attns_none = head(inp, te, mask, need_weights=False)
+    assert attns is not None and attns_none is None
+    torch.testing.assert_close(out_w, out_sdpa, atol=1e-5, rtol=1e-5)
+
+    # 4. LightningModuleWrapper fused CUDA optimizer auto-selection + CPU fallback + explicit override
+    class _DummyWrapper(TorchModuleWrapper):
+        def __init__(self) -> None:
+            super().__init__(TrajectorySampling(num_poses=2, time_horizon=1.0), [], [])
+            self.lin = torch.nn.Linear(4, 6)
+
+        def forward(self, features: Any) -> Any:
+            return features
+
+    adamw_cfg = OmegaConf.create({"_target_": "torch.optim.AdamW", "lr": 1e-3, "betas": [0.9, 0.999], "weight_decay": 0.01})
+    lm_cpu = LightningModuleWrapper(_DummyWrapper(), [], [], batch_size=1, optimizer=adamw_cfg)
+    opt_cpu = lm_cpu.configure_optimizers()
+    assert isinstance(opt_cpu, torch.optim.AdamW)
+    assert opt_cpu.defaults["lr"] == 1e-3 and opt_cpu.defaults["weight_decay"] == 0.01
+    assert not opt_cpu.defaults.get("fused", False)
+
+    if torch.cuda.is_available():
+        lm_cuda = LightningModuleWrapper(_DummyWrapper(), [], [], batch_size=1, optimizer=adamw_cfg).cuda()
+        opt_cuda = lm_cuda.configure_optimizers()
+        assert isinstance(opt_cuda, torch.optim.AdamW)
+        assert opt_cuda.defaults.get("fused") is True
+        assert opt_cuda.defaults["lr"] == 1e-3 and opt_cuda.defaults["weight_decay"] == 0.01
+
+        # Explicit fused=False must be respected
+        adamw_no_fused = OmegaConf.create({"_target_": "torch.optim.AdamW", "lr": 1e-3, "fused": False})
+        lm_cuda_nofused = LightningModuleWrapper(_DummyWrapper(), [], [], batch_size=1, optimizer=adamw_no_fused).cuda()
+        opt_nofused = lm_cuda_nofused.configure_optimizers()
+        assert opt_nofused.defaults.get("fused") is False
+
+        # FP16 mixed precision + GradScaler + checkpoint save/resume + weights_only=True state_dict load
+        class _AmpModel(pl.LightningModule):
+            def __init__(self) -> None:
+                super().__init__()
+                self.net = torch.nn.Linear(4, 1)
+
+            def forward(self, x: Any) -> Any:
+                return self.net(x)
+
+            def training_step(self, batch: Tuple[Any, Any], batch_idx: int) -> Any:
+                x, y = batch
+                return torch.nn.functional.mse_loss(self(x), y)
+
+            def configure_optimizers(self) -> Any:
+                return torch.optim.AdamW(self.parameters(), lr=1e-2, fused=True)
+
+        m_amp = _AmpModel()
+        ds_amp = torch.utils.data.TensorDataset(torch.randn(8, 4), torch.randn(8, 1))
+        dl_amp = torch.utils.data.DataLoader(ds_amp, batch_size=4)
+        t_amp = pl.Trainer(max_epochs=1, gpus=1, precision="16-mixed", gradient_clip_val=1.0, logger=False)
+        t_amp.fit(m_amp, train_dataloaders=dl_amp)
+        assert t_amp._grad_scaler is not None and t_amp._grad_scaler.is_enabled()
+        assert isinstance(m_amp.optimizers(), torch.optim.AdamW)
+        ckpt_path = tmp_path / "amp.ckpt"
+        t_amp.save_checkpoint(ckpt_path)
+        t_amp_resume = pl.Trainer(max_epochs=2, gpus=1, precision="16-mixed", resume_from_checkpoint=str(ckpt_path), logger=False)
+        t_amp_resume.fit(_AmpModel(), train_dataloaders=dl_amp)
+        assert t_amp_resume.current_epoch == 1
+
+        # weights_only=True works for pure-tensor checkpoints
+        pure_sd_path = tmp_path / "pure_sd.pt"
+        torch.save({"state_dict": m_amp.state_dict()}, pure_sd_path)
+        loaded_safe = _AmpModel.load_from_checkpoint(pure_sd_path, map_location="cpu", weights_only=True)
+        torch.testing.assert_close(loaded_safe.net.weight, m_amp.net.weight.cpu())
+
+        # Metrics & objectives stay on CUDA
+        pred_t = Trajectory(data=torch.ones((2, 3, 3), device="cuda"))
+        targ_t = Trajectory(data=torch.zeros((2, 3, 3), device="cuda"))
+        ade = AverageDisplacementError().compute({"trajectory": pred_t}, {"trajectory": targ_t})
+        assert ade.is_cuda
+        pred_a = AgentsTrajectories(data=[torch.ones((3, 2, 6), device="cuda")])
+        targ_a = AgentsTrajectories(data=[torch.zeros((3, 2, 6), device="cuda")])
+        a_ade = AgentsAverageDisplacementError().compute({"agents_trajectory": pred_a}, {"agents_trajectory": targ_a})
+        assert a_ade.is_cuda
+        from nuplan.planning.scenario_builder.cache.cached_scenario import CachedScenario
+
+        obj = TrajectoryWeightDecayImitationObjective(scenario_type_loss_weighting={})
+        loss_cuda = obj.compute(
+            {"trajectory": pred_t},
+            {"trajectory": targ_t},
+            [CachedScenario("", "t1", ""), CachedScenario("", "t2", "")],
+        )
+        assert loss_cuda.is_cuda
+
+    # 5. ModelLoader.infer runs inside torch.inference_mode()
+    seen_inference: List[bool] = []
+
+    class _CheckInferenceModel(_DummyWrapper):
+        def forward(self, features: Any) -> Any:
+            seen_inference.append(torch.is_inference_mode_enabled())
+            return features
+
+    prev_grad = torch.is_grad_enabled()
+    try:
+        loader = ModelLoader(_CheckInferenceModel())
+        loader.initialize()
+        loader.infer({})
+        assert seen_inference == [True]
+    finally:
+        torch.set_grad_enabled(prev_grad)

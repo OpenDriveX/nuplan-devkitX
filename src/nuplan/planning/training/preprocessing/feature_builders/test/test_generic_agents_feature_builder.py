@@ -194,9 +194,9 @@ class TestGenericAgentsFeatureBuilder(unittest.TestCase):
         }
         list_list_tensor_data: Dict[str, List[List[torch.Tensor]]] = {}
 
-        scripted_builder = torch.jit.script(self.feature_builder)
+        compiled_forward = torch.compile(self.feature_builder.scriptable_forward, backend="eager")
 
-        scripted_tensors, scripted_list_tensors, scripted_list_list_tensors = scripted_builder.scriptable_forward(
+        scripted_tensors, scripted_list_tensors, scripted_list_list_tensors = compiled_forward(
             copy.deepcopy(tensor_data), copy.deepcopy(list_tensor_data), copy.deepcopy(list_list_tensor_data)
         )
 
@@ -215,7 +215,7 @@ class TestGenericAgentsFeatureBuilder(unittest.TestCase):
             for i in range(len(py_list)):
                 scripted = scripted_list[i]
                 py = py_list[i]
-                torch.testing.assert_allclose(py, scripted, atol=0.05, rtol=0.05)
+                torch.testing.assert_close(py, scripted, atol=0.05, rtol=0.05)
 
         self.assertEqual(0, len(scripted_list_list_tensors))
         self.assertEqual(0, len(py_list_list_tensors))

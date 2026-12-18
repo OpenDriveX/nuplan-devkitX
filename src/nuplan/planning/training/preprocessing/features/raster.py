@@ -50,7 +50,8 @@ class Raster(AbstractModelFeature):
     def to_device(self, device: torch.device) -> Raster:
         """Implemented. See interface."""
         validate_type(self.data, torch.Tensor)
-        return Raster(data=self.data.to(device=device))
+        non_blocking = torch.device(device).type == "cuda"
+        return Raster(data=self.data.to(device=device, non_blocking=non_blocking))
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> Raster:
