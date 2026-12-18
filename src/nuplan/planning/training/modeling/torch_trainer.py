@@ -811,7 +811,9 @@ class Trainer:
 
                 stepped = False
                 if (batch_idx + 1) % self.accumulate_grad_batches == 0:
+                    optimizer_stepped = True
                     if self._grad_scaler is not None:
+                        scale_before = self._grad_scaler.get_scale()
                         if self.gradient_clip_val > 0.0:
                             for opt in self.optimizers:
                                 self._grad_scaler.unscale_(opt)
@@ -823,6 +825,7 @@ class Trainer:
                             self._grad_scaler.step(opt)
                             opt.zero_grad(set_to_none=True)
                         self._grad_scaler.update()
+                        optimizer_stepped = self._grad_scaler.get_scale() >= scale_before
                     else:
                         if self.gradient_clip_val > 0.0:
                             if self.gradient_clip_algorithm == "value":
@@ -832,7 +835,8 @@ class Trainer:
                         for opt in self.optimizers:
                             opt.step()
                             opt.zero_grad(set_to_none=True)
-                    self._step_schedulers("step", self.global_step + 1)
+                    if optimizer_stepped:
+                        self._step_schedulers("step", self.global_step + 1)
                     stepped = True
                     pending_grads = False
                 self._fire("on_batch_end", model)
@@ -840,7 +844,9 @@ class Trainer:
                     self.global_step += 1
 
             if pending_grads:
+                optimizer_stepped = True
                 if self._grad_scaler is not None:
+                    scale_before = self._grad_scaler.get_scale()
                     if self.gradient_clip_val > 0.0:
                         for opt in self.optimizers:
                             self._grad_scaler.unscale_(opt)
@@ -852,6 +858,7 @@ class Trainer:
                         self._grad_scaler.step(opt)
                         opt.zero_grad(set_to_none=True)
                     self._grad_scaler.update()
+                    optimizer_stepped = self._grad_scaler.get_scale() >= scale_before
                 else:
                     if self.gradient_clip_val > 0.0:
                         if self.gradient_clip_algorithm == "value":
@@ -861,7 +868,8 @@ class Trainer:
                     for opt in self.optimizers:
                         opt.step()
                         opt.zero_grad(set_to_none=True)
-                self._step_schedulers("step", self.global_step + 1)
+                if optimizer_stepped:
+                    self._step_schedulers("step", self.global_step + 1)
                 self.global_step += 1
 
             self._flush_metric_accumulator(self._train_epoch_metric_sums)

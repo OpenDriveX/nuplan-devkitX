@@ -3,6 +3,7 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
+from hydra.errors import InstantiationException
 from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig
 from torch.optim import Optimizer
@@ -219,7 +220,11 @@ class LightningModuleWrapper(pl.LightningModule):
                     lr=self.optimizer.lr,  # Use lr found from lr finder; otherwise use optimizer config
                     fused=True,
                 )
-            except (TypeError, RuntimeError):
+            except (TypeError, RuntimeError, InstantiationException) as exc:
+                if isinstance(exc, InstantiationException) and not isinstance(
+                    exc.__cause__, (TypeError, RuntimeError)
+                ):
+                    raise
                 optimizer = instantiate(
                     config=self.optimizer,
                     params=params,

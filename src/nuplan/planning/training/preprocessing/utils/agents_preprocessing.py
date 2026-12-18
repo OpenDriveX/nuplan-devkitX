@@ -703,6 +703,7 @@ def filter_agents_tensor(agents: List[torch.Tensor], reverse: bool = False) -> L
     :return: filtered agents in the same format as the input `agents` parameter
     """
     target_tensor = agents[-1] if reverse else agents[0]
+    _validate_agent_internal_shape(target_tensor)
     track_col = AgentInternalIndex.track_token()
     target_ids = target_tensor[:, track_col]
     for i in range(len(agents)):
