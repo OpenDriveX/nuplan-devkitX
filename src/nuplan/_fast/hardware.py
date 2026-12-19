@@ -1,21 +1,24 @@
 """Hardware-adaptive conservative ceiling configuration and scheduling helpers.
 
-Automatically detects host and container resource limits:
+Automatically detects host and container resource limits using Python stdlib first
+(with optional lazy ``psutil`` fallback on non-Linux platforms, and zero ``torch`` /
+``jax`` / ``carla`` imports):
   - Process CPU affinity (``os.sched_getaffinity(0)``)
-  - Physical CPU cores (deduplicating hyper-thread siblings via sysfs topology or ``psutil``)
+  - Physical CPU cores (deduplicating hyper-thread siblings via sysfs topology or optional ``psutil``)
   - Linux cgroup v2 / v1 CPU quotas (``cpu.max``, ``cpu.cfs_quota_us``)
-  - Available host and cgroup v2 / v1 RAM (``psutil.virtual_memory().available``,
+  - Available host and cgroup v2 / v1 RAM (Linux ``/proc/meminfo``, optional ``psutil`` / ``os.sysconf``,
     ``memory.max`` / ``memory.high`` / ``memory.limit_in_bytes``)
 
 Computes a conservative optimal worker ceiling (default ~75% of effective physical
-cores, further capped by a safe per-worker RAM budget for nuPlan GPKG maps while
-reserving OS/service headroom, minimum 1) with full manual override precedence:
-any explicitly supplied worker count, backend, start method, or environment setting
-always wins.
+cores capped at the empirical scaling knee of 32 auto workers, further capped by a
+calibrated per-worker RAM budget with OS/service headroom, minimum 1) with full manual
+override precedence: any explicitly supplied worker count, backend, start method, or
+environment setting always wins without clamping.
 """
 
 from __future__ import annotations
 
+import heapq
 import math
 import multiprocessing
 import os
@@ -26,17 +29,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar, Union
 
-import psutil
-
 _GIB = 1024**3
 _UNLIMITED_MEMORY_SENTINEL = 1 << 58  # Filters out ~2^63 kernel "unlimited" sentinels in cgroup v1
 
 DEFAULT_CPU_UTILIZATION: float = 0.75
+DEFAULT_MAX_AUTO_WORKERS: int = 32
 DEFAULT_RAM_HEADROOM_FRACTION: float = 0.20
-DEFAULT_MIN_RAM_HEADROOM_GIB: float = 1.5
-DEFAULT_PROCESS_RAM_PER_WORKER_GIB: float = 2.0
-DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB: float = 1.5
+DEFAULT_MIN_RAM_HEADROOM_GIB: float = 2.0
+DEFAULT_PROCESS_RAM_PER_WORKER_GIB: float = 1.5
+DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB: float = 1.0
 DEFAULT_THREAD_RAM_PER_WORKER_GIB: float = 0.5
+DEFAULT_MAX_CITY_CHUNK_SIZE: int = 12
+DEFAULT_MAX_DATALOADER_WORKERS: int = 8
+DEFAULT_DATALOADER_CPU_FRACTION: float = 0.5
+DEFAULT_DATALOADER_RAM_PER_WORKER_GIB: float = 0.5
 
 BLAS_SINGLE_THREAD_ENV: Mapping[str, str] = MappingProxyType(
     {
@@ -358,36 +364,173 @@ def _read_cgroup_memory(
     return tightest_limit, tightest_avail
 
 
+def _import_psutil() -> Any:
+    """Lazily import optional ``psutil`` fallback if available."""
+    try:
+        import psutil  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    return psutil
+
+
+def _count_all_physical_cpus_from_sysfs(sysfs_cpu_root: Path) -> Optional[int]:
+    if not sysfs_cpu_root.is_dir():
+        return None
+    cpu_ids: List[int] = []
+    try:
+        for entry in sysfs_cpu_root.iterdir():
+            name = entry.name
+            if name.startswith("cpu") and name[3:].isdigit():
+                cpu_ids.append(int(name[3:]))
+    except OSError:
+        return None
+    if not cpu_ids:
+        return None
+    cpu_ids.sort()
+    return _count_physical_cpus_from_sysfs(cpu_ids, sysfs_cpu_root)
+
+
+def _read_proc_meminfo(proc_meminfo_path: Path) -> Optional[Tuple[int, int]]:
+    """Parse Linux ``/proc/meminfo`` into ``(total_bytes, available_bytes)`` without third-party deps."""
+    text = _read_text(proc_meminfo_path)
+    if not text:
+        return None
+
+    values_bytes: Dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens:
+            continue
+        try:
+            amount = int(tokens[0])
+        except ValueError:
+            continue
+        unit = tokens[1].lower() if len(tokens) > 1 else "kb"
+        if unit == "kb":
+            mult = 1024
+        elif unit == "mb":
+            mult = 1024 * 1024
+        elif unit == "gb":
+            mult = 1024 * 1024 * 1024
+        elif unit == "b":
+            mult = 1
+        else:
+            mult = 1024
+        values_bytes[key.strip()] = max(0, amount * mult)
+
+    total = values_bytes.get("MemTotal")
+    if total is None or total <= 0:
+        return None
+
+    avail = values_bytes.get("MemAvailable")
+    if avail is None:
+        # Older Linux kernels without MemAvailable: conservative MemFree + Buffers + Cached + SReclaimable
+        avail = (
+            values_bytes.get("MemFree", 0)
+            + values_bytes.get("Buffers", 0)
+            + values_bytes.get("Cached", 0)
+            + values_bytes.get("SReclaimable", 0)
+        )
+    avail = max(0, min(total, avail))
+    return total, avail
+
+
+def _read_posix_sysconf_memory() -> Optional[Tuple[int, int]]:
+    """Fallback host RAM probe using POSIX ``os.sysconf`` when ``/proc/meminfo`` and ``psutil`` are absent."""
+    sysconf = getattr(os, "sysconf", None)
+    if not callable(sysconf):
+        return None
+    try:
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError):
+        return None
+    if page_size <= 0 or phys_pages <= 0:
+        return None
+    total = page_size * phys_pages
+    try:
+        avail_pages = int(sysconf("SC_AVPHYS_PAGES"))
+        avail = max(0, min(total, page_size * avail_pages)) if avail_pages >= 0 else total
+    except (OSError, ValueError):
+        avail = total
+    return total, avail
+
+
+def _read_host_memory(proc_meminfo_path: Path) -> Tuple[int, int]:
+    """Read host ``(total_ram_bytes, available_ram_bytes)`` preferring Linux ``/proc/meminfo``."""
+    meminfo = _read_proc_meminfo(proc_meminfo_path)
+    if meminfo is not None:
+        return meminfo
+
+    psutil_mod = _import_psutil()
+    if psutil_mod is not None:
+        try:
+            vm = psutil_mod.virtual_memory()
+            return max(0, int(vm.total)), max(0, int(vm.available))
+        except Exception:
+            pass
+
+    sysconf_mem = _read_posix_sysconf_memory()
+    if sysconf_mem is not None:
+        return sysconf_mem
+
+    return 0, 0
+
+
 def detect_hardware_profile(
     *,
     sysfs_cpu_root: Union[str, os.PathLike[str]] = "/sys/devices/system/cpu",
     cgroup_root: Union[str, os.PathLike[str]] = "/sys/fs/cgroup",
     proc_cgroup_path: Union[str, os.PathLike[str]] = "/proc/self/cgroup",
+    proc_meminfo_path: Union[str, os.PathLike[str]] = "/proc/meminfo",
 ) -> HardwareProfile:
     """Detect effective CPU affinity, physical cores, cgroup quotas, and available RAM."""
     sysfs_root = Path(sysfs_cpu_root)
     cg_root = Path(cgroup_root)
     proc_cg = Path(proc_cgroup_path)
+    proc_meminfo = Path(proc_meminfo_path)
 
     affinity = _get_process_affinity()
-    host_logical = psutil.cpu_count(logical=True) or os.cpu_count() or 1
-    host_physical = psutil.cpu_count(logical=False)
+    host_logical = os.cpu_count() or 1
+    host_physical: Optional[int] = None
+
+    def _fallback_psutil_cpu_counts() -> Tuple[int, Optional[int]]:
+        psutil_mod = _import_psutil()
+        if psutil_mod is None:
+            return host_logical, None
+        try:
+            p_logical = psutil_mod.cpu_count(logical=True) or host_logical
+            p_physical = psutil_mod.cpu_count(logical=False)
+            return int(p_logical), int(p_physical) if p_physical is not None else None
+        except Exception:
+            return host_logical, None
 
     if affinity is not None:
         logical_cpus = len(affinity)
         physical_from_sysfs = _count_physical_cpus_from_sysfs(affinity, sysfs_root)
         if physical_from_sysfs is not None:
             physical_cpus = physical_from_sysfs
-        elif host_physical is not None and host_physical > 0:
-            physical_cpus = host_physical if logical_cpus == host_logical else min(host_physical, logical_cpus)
         else:
-            physical_cpus = logical_cpus
+            host_logical, host_physical = _fallback_psutil_cpu_counts()
+            if host_physical is not None and host_physical > 0:
+                physical_cpus = host_physical if logical_cpus == host_logical else min(host_physical, logical_cpus)
+            else:
+                physical_cpus = logical_cpus
     else:
         logical_cpus = max(1, int(host_logical))
-        if host_physical is not None and host_physical > 0:
-            physical_cpus = min(int(host_physical), logical_cpus)
+        physical_from_sysfs = _count_all_physical_cpus_from_sysfs(sysfs_root)
+        if physical_from_sysfs is not None:
+            physical_cpus = min(physical_from_sysfs, logical_cpus)
         else:
-            physical_cpus = logical_cpus
+            host_logical, host_physical = _fallback_psutil_cpu_counts()
+            logical_cpus = max(1, int(host_logical))
+            if host_physical is not None and host_physical > 0:
+                physical_cpus = min(int(host_physical), logical_cpus)
+            else:
+                physical_cpus = logical_cpus
 
     logical_cpus = max(1, int(logical_cpus))
     physical_cpus = max(1, min(int(physical_cpus), logical_cpus))
@@ -397,9 +540,7 @@ def detect_hardware_profile(
         min(float(physical_cpus), cgroup_cpu_quota) if cgroup_cpu_quota is not None else float(physical_cpus)
     )
 
-    vm = psutil.virtual_memory()
-    host_total_ram = max(0, int(vm.total))
-    host_avail_ram = max(0, int(vm.available))
+    host_total_ram, host_avail_ram = _read_host_memory(proc_meminfo)
     cgroup_mem_limit, cgroup_mem_avail = _read_cgroup_memory(cg_root, proc_cg, host_total_ram)
     available_ram = min(host_avail_ram, cgroup_mem_avail) if cgroup_mem_avail is not None else host_avail_ram
     available_ram = max(0, int(available_ram))
@@ -531,6 +672,7 @@ def recommend_worker_plan(
     mp_start_method: Optional[str] = "auto",
     single_thread_blas: Optional[bool] = None,
     cpu_utilization: float = DEFAULT_CPU_UTILIZATION,
+    max_auto_workers: Optional[int] = DEFAULT_MAX_AUTO_WORKERS,
     ram_per_worker_gib: Optional[float] = None,
     ram_headroom_fraction: float = DEFAULT_RAM_HEADROOM_FRACTION,
     min_ram_headroom_gib: float = DEFAULT_MIN_RAM_HEADROOM_GIB,
@@ -541,9 +683,11 @@ def recommend_worker_plan(
 
     Precedence:
       1. Explicit ``max_workers`` integer (or numeric string) ALWAYS wins without clamping.
-      2. Explicit ``max_workers='auto'`` computes the conservative hardware ceiling.
-      3. ``max_workers=None`` checks ``NUPLAN_MAX_WORKERS`` (if ``respect_env_override``)
-         and otherwise computes the conservative hardware ceiling.
+      2. Explicit ``max_workers='auto'`` computes the conservative hardware ceiling (capped by
+         ``max_auto_workers``, default ``DEFAULT_MAX_AUTO_WORKERS = 32``).
+      3. ``max_workers=None`` checks ``NUPLAN_MAX_WORKERS`` (if ``respect_env_override``;
+         manual numeric env pins also bypass ``max_auto_workers``) and otherwise computes
+         the conservative hardware ceiling.
       4. Explicit ``use_process_pool=True|False``, ``mp_start_method``, ``city_grouped``,
          and ``single_thread_blas`` ALWAYS win over auto defaults.
     """
@@ -552,6 +696,9 @@ def recommend_worker_plan(
         raise ValueError(f"Invalid workload={workload!r}; expected 'cpu' or 'io'.")
     if not (0.0 < cpu_utilization <= 1.0):
         raise ValueError(f"cpu_utilization must be in (0, 1], got {cpu_utilization}")
+    if max_auto_workers is not None:
+        if isinstance(max_auto_workers, bool) or not isinstance(max_auto_workers, int) or max_auto_workers < 1:
+            raise ValueError(f"max_auto_workers must be a positive integer or None, got {max_auto_workers!r}")
     if not (0.0 <= ram_headroom_fraction < 1.0):
         raise ValueError(f"ram_headroom_fraction must be in [0, 1), got {ram_headroom_fraction}")
     if min_ram_headroom_gib < 0.0:
@@ -586,6 +733,8 @@ def recommend_worker_plan(
     ram_ceiling = max(1, int(usable_ram_bytes // per_worker_bytes))
 
     auto_workers = max(1, min(cpu_ceiling, ram_ceiling))
+    if max_auto_workers is not None:
+        auto_workers = max(1, min(auto_workers, max_auto_workers))
     final_workers = manual_workers if manual_workers is not None else auto_workers
 
     if explicit_process_pool is not None:
@@ -622,6 +771,7 @@ def compute_conservative_workers(
     workload: str = "cpu",
     city_grouped: Optional[bool] = None,
     cpu_utilization: float = DEFAULT_CPU_UTILIZATION,
+    max_auto_workers: Optional[int] = DEFAULT_MAX_AUTO_WORKERS,
     ram_per_worker_gib: Optional[float] = None,
     ram_headroom_fraction: float = DEFAULT_RAM_HEADROOM_FRACTION,
     min_ram_headroom_gib: float = DEFAULT_MIN_RAM_HEADROOM_GIB,
@@ -635,12 +785,71 @@ def compute_conservative_workers(
         workload=workload,
         city_grouped=city_grouped,
         cpu_utilization=cpu_utilization,
+        max_auto_workers=max_auto_workers,
         ram_per_worker_gib=ram_per_worker_gib,
         ram_headroom_fraction=ram_headroom_fraction,
         min_ram_headroom_gib=min_ram_headroom_gib,
         profile=profile,
         respect_env_override=respect_env_override,
     ).max_workers
+
+
+def recommend_dataloader_workers(
+    num_workers: Optional[Union[int, str]] = "auto",
+    *,
+    max_auto_workers: int = DEFAULT_MAX_DATALOADER_WORKERS,
+    cpu_fraction: float = DEFAULT_DATALOADER_CPU_FRACTION,
+    ram_per_worker_gib: float = DEFAULT_DATALOADER_RAM_PER_WORKER_GIB,
+    ram_headroom_fraction: float = DEFAULT_RAM_HEADROOM_FRACTION,
+    min_ram_headroom_gib: float = DEFAULT_MIN_RAM_HEADROOM_GIB,
+    profile: Optional[HardwareProfile] = None,
+) -> int:
+    """Resolve PyTorch DataLoader ``num_workers`` with conservative CPU/RAM capping.
+
+    Explicit non-negative integers (including ``0``) or numeric strings always win without clamping.
+    ``'auto'`` or ``None`` returns ``min(max_auto_workers, max(1, int(cpu_fraction * eff_cpus)))``
+    further bounded by available RAM headroom.
+    """
+    if isinstance(num_workers, bool):
+        raise ValueError(f"num_workers must be a non-negative integer, 'auto', or None; got bool {num_workers!r}")
+    if isinstance(num_workers, int):
+        if num_workers < 0:
+            raise ValueError(f"num_workers must be >= 0, got {num_workers}")
+        return num_workers
+    if isinstance(num_workers, str):
+        key = num_workers.strip().lower()
+        if key != "auto":
+            try:
+                parsed = int(key)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid num_workers={num_workers!r}; expected non-negative integer, 'auto', or None."
+                ) from exc
+            if parsed < 0:
+                raise ValueError(f"num_workers must be >= 0, got {parsed}")
+            return parsed
+    elif num_workers is not None:
+        raise ValueError(
+            f"Invalid num_workers type {type(num_workers).__name__}: {num_workers!r}; expected int, 'auto', or None."
+        )
+
+    if isinstance(max_auto_workers, bool) or not isinstance(max_auto_workers, int) or max_auto_workers < 1:
+        raise ValueError(f"max_auto_workers must be a positive integer, got {max_auto_workers!r}")
+    if not (0.0 < cpu_fraction <= 1.0):
+        raise ValueError(f"cpu_fraction must be in (0, 1], got {cpu_fraction}")
+    if ram_per_worker_gib <= 0.0:
+        raise ValueError(f"ram_per_worker_gib must be > 0, got {ram_per_worker_gib}")
+
+    hw = profile if profile is not None else detect_hardware_profile()
+    cpu_cap = min(max_auto_workers, max(1, int(hw.effective_physical_cpus * cpu_fraction)))
+    headroom_bytes = max(
+        int(hw.available_ram_bytes * ram_headroom_fraction),
+        int(min_ram_headroom_gib * _GIB),
+    )
+    usable_ram_bytes = max(0, hw.available_ram_bytes - headroom_bytes)
+    per_worker_bytes = max(1, int(ram_per_worker_gib * _GIB))
+    ram_cap = max(1, int(usable_ram_bytes // per_worker_bytes))
+    return max(1, min(cpu_cap, ram_cap))
 
 
 def apply_single_thread_blas_env(*, force: bool = False) -> Dict[str, str]:
@@ -702,8 +911,10 @@ def extract_city_key(item: Any) -> Optional[str]:
 
 
 def allocate_city_workers(city_counts: Mapping[str, int], max_workers: int) -> Dict[str, int]:
-    """Proportionally allocate ``max_workers`` across cities using largest-remainder rounding.
+    """Allocate ``max_workers`` across cities to minimize the maximum items-per-worker load.
 
+    Uses exact min-max load apportionment (minimizing ``max_c (city_counts[c] / alloc[c])``)
+    so dominant cities are never starved by small cities' fractional remainders.
     Guarantees deterministic allocation, ``sum(alloc.values()) == min(max_workers, total)``,
     at most ``city_counts[city]`` workers per city, and at least 1 worker per non-empty city
     whenever ``max_workers >= len(non_empty_cities)``.
@@ -717,35 +928,49 @@ def allocate_city_workers(city_counts: Mapping[str, int], max_workers: int) -> D
 
     total_items = sum(positive.values())
     budget = min(int(max_workers), total_items)
+    if budget >= total_items:
+        return dict(positive)
 
-    if budget >= len(positive):
+    num_cities = len(positive)
+    if budget >= num_cities:
         alloc = {city: 1 for city in positive}
-        remaining = budget - len(positive)
-        capacities = {city: cnt - 1 for city, cnt in positive.items()}
+        remaining = budget - num_cities
+        # Closed-form strict lower-bound passes keep runtime O(K log K) even for huge budgets.
+        while remaining > num_cities:
+            uncapped = [city for city, cnt in positive.items() if alloc[city] < cnt]
+            if not uncapped:
+                break
+            uncapped_total = sum(positive[city] for city in uncapped)
+            avail_slots = sum(alloc[city] for city in uncapped) + remaining - len(uncapped)
+            if avail_slots <= 0:
+                break
+            progressed = False
+            for city in uncapped:
+                lb = min(positive[city], max(1, (avail_slots * positive[city]) // uncapped_total - 1))
+                if lb > alloc[city]:
+                    delta = min(remaining, lb - alloc[city])
+                    alloc[city] += delta
+                    remaining -= delta
+                    progressed = True
+            if not progressed:
+                break
     else:
         alloc = {city: 0 for city in positive}
         remaining = budget
-        capacities = dict(positive)
 
-    total_cap = sum(capacities.values())
-    if remaining > 0 and total_cap > 0:
-        exact = {city: (remaining * cap) / total_cap for city, cap in capacities.items()}
-        floors = {city: min(capacities[city], int(math.floor(val))) for city, val in exact.items()}
-        for city, add in floors.items():
-            alloc[city] += add
-        leftover = remaining - sum(floors.values())
+    heap: List[Tuple[float, int, str]] = []
+    for city, cnt in positive.items():
+        if alloc[city] < cnt:
+            prio = float("-inf") if alloc[city] == 0 else -(cnt / alloc[city])
+            heapq.heappush(heap, (prio, -cnt, city))
 
-        if leftover > 0:
-            order = sorted(
-                positive.keys(),
-                key=lambda c: (-(exact[c] - floors[c]), -positive[c], c),
-            )
-            for city in order:
-                if leftover <= 0:
-                    break
-                if alloc[city] < positive[city]:
-                    alloc[city] += 1
-                    leftover -= 1
+    while remaining > 0 and heap:
+        _, _, city = heapq.heappop(heap)
+        alloc[city] += 1
+        remaining -= 1
+        cnt = positive[city]
+        if alloc[city] < cnt:
+            heapq.heappush(heap, (-(cnt / alloc[city]), -cnt, city))
 
     return alloc
 
@@ -770,21 +995,43 @@ def city_grouped_chunks(
     max_workers: int,
     *,
     key: Optional[Callable[[T], Optional[str]]] = None,
+    max_chunk_size: Optional[int] = None,
 ) -> List[List[Tuple[int, T]]]:
-    """Partition ``items`` into homogeneous single-city chunks sized for ``max_workers``.
+    """Partition ``items`` into bounded, homogeneous single-city chunks sized for ``max_workers``.
 
     Each returned chunk contains ``(original_index, item)`` pairs from a single city so
-    multi-worker runs avoid loading redundant 4-city GPKG maps per worker while allowing
-    exact input-order reconstruction (0.0 numerical diff).
+    multi-worker runs preserve single-city GPKG map locality while allowing exact input-order
+    reconstruction (0.0 numerical diff).
+
+    To prevent skewed-city stragglers (for example when one city holds >65% of scenarios at
+    low worker counts), every city bucket is subdivided into wave-aligned city-local sub-chunks
+    bounded by ``min(max_chunk_size, ceil(len(items) / max_workers))`` (default cap
+    ``DEFAULT_MAX_CITY_CHUNK_SIZE = 12``) so workers that finish small cities immediately steal
+    remaining sub-chunks from the dominant city.
     """
     if not items:
         return []
+    if max_chunk_size is not None:
+        if isinstance(max_chunk_size, bool) or not isinstance(max_chunk_size, int) or max_chunk_size < 1:
+            raise ValueError(f"max_chunk_size must be a positive integer or None, got {max_chunk_size!r}")
+
+    w = max(1, int(max_workers))
+    cap = DEFAULT_MAX_CITY_CHUNK_SIZE if max_chunk_size is None else max_chunk_size
     groups = group_by_city(items, key=key)
     counts = {city: len(entries) for city, entries in groups.items()}
-    alloc = allocate_city_workers(counts, max_workers=max(1, int(max_workers)))
+    total_items = len(items)
+
+    ideal_per_worker = max(1, math.ceil(total_items / w))
+    max_allowed = min(cap, ideal_per_worker)
+    min_chunks_needed = sum(math.ceil(cnt / max_allowed) for cnt in counts.values())
+    waves = max(1, math.ceil(min_chunks_needed / w))
+    target_chunks = min(total_items, max(min_chunks_needed, waves * w))
+    alloc = allocate_city_workers(counts, max_workers=target_chunks)
 
     chunks: List[List[Tuple[int, T]]] = []
-    for city, entries in groups.items():
+    # Emit largest cities first (LPT with contiguous per-city chunks) to maximize both
+    # single-city map cache reuse and greedy load balance across worker pools.
+    for city, entries in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         n = len(entries)
         n_chunks = max(1, min(n, alloc.get(city, 0) or 1))
         base, extra = divmod(n, n_chunks)
@@ -800,6 +1047,11 @@ __all__ = [
     "BLAS_SINGLE_THREAD_ENV",
     "DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB",
     "DEFAULT_CPU_UTILIZATION",
+    "DEFAULT_DATALOADER_CPU_FRACTION",
+    "DEFAULT_DATALOADER_RAM_PER_WORKER_GIB",
+    "DEFAULT_MAX_AUTO_WORKERS",
+    "DEFAULT_MAX_CITY_CHUNK_SIZE",
+    "DEFAULT_MAX_DATALOADER_WORKERS",
     "DEFAULT_MIN_RAM_HEADROOM_GIB",
     "DEFAULT_PROCESS_RAM_PER_WORKER_GIB",
     "DEFAULT_RAM_HEADROOM_FRACTION",
@@ -815,6 +1067,7 @@ __all__ = [
     "group_by_city",
     "init_worker_process",
     "parse_cpu_list",
+    "recommend_dataloader_workers",
     "recommend_worker_plan",
     "select_mp_start_method",
 ]

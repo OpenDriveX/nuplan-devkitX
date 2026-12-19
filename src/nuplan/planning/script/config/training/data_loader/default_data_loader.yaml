@@ -5,6 +5,6 @@ datamodule:
 
 params:
   batch_size: 2  # batch size per GPU
-  num_workers: 8  # number of dataloader workers
-  pin_memory: ${gpu}  # allocate dataloader examples in a page-locked memory for faster host-to-device transfer
+  num_workers: auto  # non-negative int to pin manually; 'auto' scales conservatively with CPU/RAM (cap 8)
+  pin_memory: auto  # true/false to override; 'auto' enables page-locked memory when CUDA is available
   drop_last: true  # drop the last examples if the batch is not complete

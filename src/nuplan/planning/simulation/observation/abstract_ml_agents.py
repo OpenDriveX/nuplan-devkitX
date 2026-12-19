@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Dict, Optional, Type
+from typing import Any, Dict, Optional, Type, Union
 
 from nuplan.common.actor_state.tracked_objects import TrackedObject, TrackedObjects, TrackedObjectType
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
@@ -19,13 +19,19 @@ class AbstractMLAgents(AbstractObservation):
     Simulate agents based on an ML model.
     """
 
-    def __init__(self, model: TorchModuleWrapper, scenario: AbstractScenario) -> None:
+    def __init__(
+        self,
+        model: TorchModuleWrapper,
+        scenario: AbstractScenario,
+        device: Optional[Union[str, Any]] = "auto",
+    ) -> None:
         """
         Initializes the AbstractEgoCentricMLAgents class.
         :param model: Model to use for inference.
         :param scenario: scenario
+        :param device: Optional inference device override ('auto'/None, 'cpu', 'cuda', or torch.device).
         """
-        self._model_loader = ModelLoader(model)
+        self._model_loader = ModelLoader(model, device=device)
         self._future_horizon = model.future_trajectory_sampling.time_horizon
         self._step_interval_us = model.future_trajectory_sampling.step_time * 1e6
         self._num_output_dim = model.future_trajectory_sampling.num_poses

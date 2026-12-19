@@ -1,12 +1,13 @@
 import logging
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.utils.data
 from omegaconf import DictConfig
 from torch.utils.data.sampler import WeightedRandomSampler
 
+from nuplan._fast.hardware import recommend_dataloader_workers
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.training.data_augmentation.abstract_data_augmentation import AbstractAugmentor
 from nuplan.planning.training.data_loader.distributed_sampler_wrapper import DistributedSamplerWrapper
@@ -21,6 +22,33 @@ from nuplan.planning.utils.multithreading.worker_pool import WorkerPool
 logger = logging.getLogger(__name__)
 
 DataModuleNotSetupError = RuntimeError('Data module has not been setup, call "setup()"')
+
+
+def _resolve_pin_memory(pin_memory: Any) -> bool:
+    """Resolve DataLoader ``pin_memory`` ('auto'/None -> torch.cuda.is_available(); explicit bool wins)."""
+    if isinstance(pin_memory, bool):
+        return pin_memory
+    if pin_memory is None:
+        return bool(torch.cuda.is_available())
+    if isinstance(pin_memory, str):
+        key = pin_memory.strip().lower()
+        if key == "auto":
+            return bool(torch.cuda.is_available())
+        if key in ("true", "1", "yes"):
+            return True
+        if key in ("false", "0", "no"):
+            return False
+    raise ValueError(f"Invalid pin_memory={pin_memory!r}; expected bool, 'auto', or None.")
+
+
+def resolve_dataloader_params(dataloader_params: Mapping[str, Any]) -> Dict[str, Any]:
+    """Resolve adaptive ``num_workers`` / ``pin_memory`` entries without mutating caller config."""
+    resolved = dict(dataloader_params.items())
+    if "num_workers" in resolved:
+        resolved["num_workers"] = recommend_dataloader_workers(resolved["num_workers"])
+    if "pin_memory" in resolved:
+        resolved["pin_memory"] = _resolve_pin_memory(resolved["pin_memory"])
+    return resolved
 
 
 def create_dataset(
@@ -225,7 +253,7 @@ class DataModule(pl.LightningDataModule):
             shuffle=weighted_sampler is None,
             collate_fn=FeatureCollate(),
             sampler=weighted_sampler,
-            **self._dataloader_params,
+            **resolve_dataloader_params(self._dataloader_params),
         )
 
     def val_dataloader(self) -> torch.utils.data.DataLoader:
@@ -238,7 +266,7 @@ class DataModule(pl.LightningDataModule):
             raise DataModuleNotSetupError
 
         return torch.utils.data.DataLoader(
-            dataset=self._val_set, **self._dataloader_params, collate_fn=FeatureCollate()
+            dataset=self._val_set, **resolve_dataloader_params(self._dataloader_params), collate_fn=FeatureCollate()
         )
 
     def test_dataloader(self) -> torch.utils.data.DataLoader:
@@ -251,7 +279,7 @@ class DataModule(pl.LightningDataModule):
             raise DataModuleNotSetupError
 
         return torch.utils.data.DataLoader(
-            dataset=self._test_set, **self._dataloader_params, collate_fn=FeatureCollate()
+            dataset=self._test_set, **resolve_dataloader_params(self._dataloader_params), collate_fn=FeatureCollate()
         )
 
     def transfer_batch_to_device(

@@ -32,6 +32,8 @@ from nuplan._fast.config import (
 )
 from nuplan._fast.hardware import (
     BLAS_SINGLE_THREAD_ENV,
+    DEFAULT_MAX_AUTO_WORKERS,
+    DEFAULT_MAX_CITY_CHUNK_SIZE,
     HardwareProfile,
     WorkerPlan,
     allocate_city_workers,
@@ -41,6 +43,7 @@ from nuplan._fast.hardware import (
     detect_hardware_profile,
     extract_city_key,
     group_by_city,
+    recommend_dataloader_workers,
     recommend_worker_plan,
     select_mp_start_method,
 )
@@ -61,6 +64,8 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "BLAS_SINGLE_THREAD_ENV",
+    "DEFAULT_MAX_AUTO_WORKERS",
+    "DEFAULT_MAX_CITY_CHUNK_SIZE",
     "HardwareProfile",
     "MATH_MODE_ALGO_EXACT",
     "MATH_MODE_BIT_EXACT",
@@ -87,6 +92,7 @@ __all__ = [
     "is_metric_summary_skipped",
     "math_mode",
     "normalize_math_mode",
+    "recommend_dataloader_workers",
     "recommend_worker_plan",
     "select_mp_start_method",
 ]

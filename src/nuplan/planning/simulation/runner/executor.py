@@ -61,8 +61,30 @@ def run_simulation(sim_runner: AbstractRunner, exit_on_failure: bool = False) ->
 
 
 def _run_simulation_batch(batch_runners: List[AbstractRunner], exit_on_failure: bool = False) -> List[RunnerReport]:
-    """Execute a homogeneous single-city batch of runners sequentially inside one worker process."""
-    return [run_simulation(sim_runner, exit_on_failure=exit_on_failure) for sim_runner in batch_runners]
+    """Execute a homogeneous single-city batch of runners sequentially inside one worker process.
+
+    Releases each completed runner reference immediately after execution so finished
+    SimulationHistory buffers and scenario objects do not accumulate in child process RSS.
+    """
+    reports: List[RunnerReport] = []
+    if isinstance(batch_runners, list):
+        for idx in range(len(batch_runners)):
+            sim_runner = batch_runners[idx]
+            batch_runners[idx] = None  # type: ignore[assignment]
+            try:
+                reports.append(run_simulation(sim_runner, exit_on_failure=exit_on_failure))
+            finally:
+                del sim_runner
+    else:
+        for sim_runner in batch_runners:
+            try:
+                reports.append(run_simulation(sim_runner, exit_on_failure=exit_on_failure))
+            finally:
+                del sim_runner
+    return reports
+
+
+_run_simulation_batch._nuplan_prechunked = True  # type: ignore[attr-defined]
 
 
 def _should_use_city_grouped_batches(runners: List[AbstractRunner], worker: WorkerPool) -> bool:

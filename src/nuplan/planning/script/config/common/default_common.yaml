@@ -5,7 +5,9 @@ defaults:
   - scenario_builder: nuplan_mini
   - scenario_filter: one_continuous_log
   - model: null
-  # Worker that is used to run simulations
+  # Worker that is used to run simulations (keeps upstream ray_distributed Hydra schema;
+  # under NUPLAN_FAST=1 falls back to adaptive SingleMachineParallelExecutor if ray is not installed,
+  # or pass worker=single_machine_thread_pool directly for fast local forked execution)
   - worker: ray_distributed
 
 distribute_by_scenario: true

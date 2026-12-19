@@ -1,8 +1,24 @@
+from typing import Optional, Union
+
 import torch
 
 from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
 from nuplan.planning.training.modeling.torch_module_wrapper import TorchModuleWrapper
 from nuplan.planning.training.modeling.types import FeaturesType, TargetsType
+
+
+def _resolve_torch_device(device: Optional[Union[str, torch.device]]) -> torch.device:
+    """Resolve explicit torch device override or select 'cuda' if available else 'cpu'."""
+    if isinstance(device, torch.device):
+        return device
+    if device is None:
+        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if isinstance(device, str):
+        cleaned = device.strip()
+        if not cleaned or cleaned.lower() == 'auto':
+            return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        return torch.device(cleaned)
+    raise ValueError(f"Invalid device={device!r}; expected 'auto', torch.device, device string, or None.")
 
 
 class ModelLoader:
@@ -11,13 +27,18 @@ class ModelLoader:
     Used for simulating ML planners and smart agents throughout the nuPlan training framework.
     """
 
-    def __init__(self, model: TorchModuleWrapper) -> None:
+    def __init__(self, model: TorchModuleWrapper, device: Optional[Union[str, torch.device]] = "auto") -> None:
         """
         Initializes the ModelLoader class.
         :param model: Model to use for inference.
+        :param device: Target torch device ('auto'/None selects CUDA if available else CPU;
+            explicit 'cpu', 'cuda', 'cuda:0', or torch.device always wins).
         """
+        if device is not None and not isinstance(device, (str, torch.device)):
+            raise ValueError(f"Invalid device={device!r}; expected 'auto', torch.device, device string, or None.")
         self.feature_builders = model.get_list_of_required_feature()
         self._model = model
+        self._device_spec: Optional[Union[str, torch.device]] = device
         self._initialized = False
 
     def _initialize_torch(self) -> None:
@@ -28,7 +49,7 @@ class ModelLoader:
         torch.set_grad_enabled(False)
 
         # Move to device
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = _resolve_torch_device(self._device_spec)
 
     def _initialize_model(self) -> None:
         """

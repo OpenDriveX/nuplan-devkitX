@@ -1,5 +1,5 @@
 import time
-from typing import List, Optional, Type, cast
+from typing import Any, List, Optional, Type, Union, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -27,16 +27,17 @@ class MLPlanner(AbstractPlanner):
     Used for simulating any ML planner trained through the nuPlan training framework.
     """
 
-    def __init__(self, model: TorchModuleWrapper) -> None:
+    def __init__(self, model: TorchModuleWrapper, device: Optional[Union[str, Any]] = "auto") -> None:
         """
         Initializes the ML planner class.
         :param model: Model to use for inference.
+        :param device: Optional inference device override ('auto'/None, 'cpu', 'cuda', or torch.device).
         """
         self._future_horizon = model.future_trajectory_sampling.time_horizon
         self._step_interval = model.future_trajectory_sampling.step_time
         self._num_output_dim = model.future_trajectory_sampling.num_poses
 
-        self._model_loader = ModelLoader(model)
+        self._model_loader = ModelLoader(model, device=device)
 
         self._initialization: Optional[PlannerInitialization] = None
 

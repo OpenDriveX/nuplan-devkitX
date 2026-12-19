@@ -1,7 +1,8 @@
 _target_: nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor
 _convert_: 'all'
-use_process_pool: False   # false=ThreadPoolExecutor, true=ProcessPoolExecutor, 'auto'=hardware-adaptive backend
-max_workers: null         # Positive integer to pin manually; null or 'auto' uses hardware-adaptive conservative ceiling
+use_process_pool: null    # null='auto' under NUPLAN_FAST=1 (ProcessPoolExecutor when >1 worker) / false under NUPLAN_FAST=0; explicit 'auto'/true/false overrides
+max_workers: null         # Positive integer to pin manually; null or 'auto' uses hardware-adaptive conservative ceiling (cap 32)
 mp_start_method: auto     # Process start method when using ProcessPoolExecutor ('auto', 'fork', 'spawn', 'forkserver')
 single_thread_blas: null  # null='auto' (pin BLAS/OpenMP threads to 1 per worker when >1); true/false overrides
 city_grouped: null        # null='auto' (group multi-city process-pool runs by city); true/false overrides
+chunksize: auto           # Positive integer to pin manually; 'auto'/null adapts process-pool IPC chunksize when ungrouped (1 under NUPLAN_FAST=0)
