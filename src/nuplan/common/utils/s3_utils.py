@@ -58,7 +58,7 @@ def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
 def _require_s3_deps() -> None:
     if not _HAS_S3_DEPS:
         raise ImportError(
-            "S3 support requires optional dependencies. Install them with: pip install 'nuplan-devkitx[s3]'"
+            "S3 support requires optional dependencies. Install them with: pip install 'nuplan-devkitX[s3]'"
         )
 
 logger = logging.getLogger(__name__)

@@ -444,7 +444,7 @@ class SimulationTile:
                 except ImportError as exc:
                     raise ImportError(
                         "Video screenshot export requires playwright. Install it with: "
-                        "pip install 'nuplan-devkitx[nuboard-export]' && playwright install chromium"
+                        "pip install 'nuplan-devkitX[nuboard-export]' && playwright install chromium"
                     ) from exc
 
                 import io as _io

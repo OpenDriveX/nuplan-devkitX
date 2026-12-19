@@ -49,13 +49,13 @@ with math_mode("math_exact"):
 
 ```bash
 # With uv
-uv pip install nuplan-devkitx
+uv pip install nuplan-devkitX
 
 # Or pip
-pip install nuplan-devkitx
+pip install nuplan-devkitX
 
 # With optional ML or distributed extras
-pip install "nuplan-devkitx[torch,ray]"
+pip install "nuplan-devkitX[torch,ray]"
 ```
 
 See [docs/dataset_setup.md](docs/dataset_setup.md) to download the nuPlan dataset and set `NUPLAN_DATA_ROOT`, `NUPLAN_MAPS_ROOT`, and `NUPLAN_EXP_ROOT`.

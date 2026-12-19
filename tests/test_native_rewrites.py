@@ -496,8 +496,8 @@ def test_s3_modules_fail_fast_without_urllib3_or_boto3() -> None:
 
 
 def test_package_metadata_removed_dependencies_absent() -> None:
-    """Verify installed nuplan-devkitx metadata excludes removed packages from core and extras."""
-    reqs = importlib_metadata.requires("nuplan-devkitx") or []
+    """Verify installed nuplan-devkitX metadata excludes removed packages from core and extras."""
+    reqs = importlib_metadata.requires("nuplan-devkitX") or []
     core_reqs = [r.split(";")[0].strip().lower() for r in reqs if "extra ==" not in r]
     all_reqs_lower = [r.lower() for r in reqs]
 
@@ -840,7 +840,7 @@ def test_r2_major3_s3_utils_no_boto3_fails_immediately_without_retry(monkeypatch
     assert Exception not in s3_utils.RETRYABLE_EXCEPTIONS
     monkeypatch.setattr(s3_utils, "_HAS_S3_DEPS", False)
     t0 = time.perf_counter()
-    with pytest.raises(ImportError, match="nuplan-devkitx\\[s3\\]"):
+    with pytest.raises(ImportError, match="nuplan-devkitX\\[s3\\]"):
         s3_utils.delete_file_from_s3(Path("dummy/key"), "dummy-bucket")
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.3, f"Expected immediate ImportError without retry sleep, took {elapsed:.3f}s"
