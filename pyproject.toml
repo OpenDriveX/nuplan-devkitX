@@ -6,9 +6,9 @@ requires = [
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "nuplan-devkitx"
+name = "nuplan-devkitX"
 version = "0.1.0"
-description = "Dual-mode (Pareto-optimal algo_exact & continuous math_exact) C++20/nanobind accelerated drop-in replacement for nuplan-devkit."
+description = "Fast, drop-in C++ simulation and evaluation engine for nuPlan."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
