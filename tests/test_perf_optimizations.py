@@ -681,22 +681,24 @@ def test_sqlite_uri_cross_platform_special_chars_and_double_slash(tmp_path: path
     assert get_lazy_gpkg_backend(str(missing_path), None, "missing", lambda _p: (), {}) is None
     assert not missing_path.exists()
 
-    # Real filesystem check with #, ?, %20 in path + POSIX leading double-slash
-    special_dir = tmp_path / "dir#1?q=2%20space"
+    # Real filesystem check with #, %20 (and ? on POSIX) in path + POSIX leading double-slash
+    special_dir_name = "dir#1_q=2%20space" if os.name == "nt" else "dir#1?q=2%20space"
+    special_file_name = "map#v1_ok%20.gpkg" if os.name == "nt" else "map#v1?ok%20.gpkg"
+    special_dir = tmp_path / special_dir_name
     special_dir.mkdir(parents=True)
-    gpkg = _build_synthetic_gpkg(special_dir / "map#v1?ok%20.gpkg")
+    gpkg = _build_synthetic_gpkg(special_dir / special_file_name)
     clear_lazy_gpkg_caches()
     clear_ro_connection_caches()
 
     assert fast_read_gpkg_projection(str(gpkg)) == "EPSG:32611"
-    assert fast_read_gpkg_projection("/" + str(gpkg)) == "EPSG:32611"
-
     conn_special = open_cached_ro_connection(str(gpkg))
     assert conn_special is not None
     assert conn_special.execute("SELECT COUNT(*) FROM lanes_polygons").fetchone()[0] == 3
-    conn_dbl = open_cached_ro_connection("/" + str(gpkg))
-    assert conn_dbl is not None
-    assert conn_dbl.execute("SELECT COUNT(*) FROM lanes_polygons").fetchone()[0] == 3
+    if os.name != "nt":
+        assert fast_read_gpkg_projection("/" + str(gpkg)) == "EPSG:32611"
+        conn_dbl = open_cached_ro_connection("/" + str(gpkg))
+        assert conn_dbl is not None
+        assert conn_dbl.execute("SELECT COUNT(*) FROM lanes_polygons").fetchone()[0] == 3
 
     def _file_ident(path_str: str) -> tuple[Any, ...]:
         st = pathlib.Path(path_str).stat()

@@ -1184,7 +1184,7 @@ print(json.dumps({{
         "physical": 8,
         "avail_gib": 12.0,
         "workers": 6,
-        "sysconf_total_pos": True,
+        "sysconf_total_pos": hasattr(os, "sysconf"),
         "psutil_loaded": False,
         "torch_loaded": False,
         "jax_loaded": False,
