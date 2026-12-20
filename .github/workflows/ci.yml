@@ -15,8 +15,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Check lockfile and ruff lint
         run: |
           uv lock --check
@@ -29,8 +29,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build sdist and C++20 nanobind wheel
@@ -64,3 +64,36 @@ jobs:
           NUPLAN_MATH_MODE=algo_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}"/tests/test_fast_parity*.py "${{ github.workspace }}/tests/test_fast_cpp.py"
           NUPLAN_FAST_CPP=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/test_fast_config.py" "${{ github.workspace }}/tests/test_packaging.py" "${{ github.workspace }}/tests/test_yaml_hydra_compat.py"
           NUPLAN_FAST=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/test_fast_config.py" "${{ github.workspace }}/tests/test_packaging.py" "${{ github.workspace }}/tests/test_yaml_hydra_compat.py"
+  test-cross-platform:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build and install wheel with C++20 extension
+        shell: bash
+        run: |
+          uv build --wheel --out-dir dist
+          uv venv --clear .venv --python 3.13
+          PY=".venv/bin/python"
+          [ -f ".venv/Scripts/python.exe" ] && PY=".venv/Scripts/python.exe"
+          uv pip install --python "$PY" dist/nuplan_devkitx-*.whl pytest
+      - name: Verify C++20 extension, py.typed, and core cross-platform tests
+        shell: bash
+        run: |
+          PY="${GITHUB_WORKSPACE}/.venv/bin/python"
+          [ -f "${GITHUB_WORKSPACE}/.venv/Scripts/python.exe" ] && PY="${GITHUB_WORKSPACE}/.venv/Scripts/python.exe"
+          "$PY" -c "
+          import pathlib, nuplan
+          from nuplan._fast import _fast_sim_cpp, get_math_mode
+          assert (pathlib.Path(nuplan.__file__).parent / 'py.typed').is_file()
+          assert get_math_mode() == 'algo_exact'
+          assert _fast_sim_cpp.__cpp_standard__ >= 202002
+          "
+          "$PY" -m pytest -q             "${GITHUB_WORKSPACE}/tests/test_fast_config.py"             "${GITHUB_WORKSPACE}/tests/test_packaging.py"             "${GITHUB_WORKSPACE}/tests/test_hardware_autotune.py"             "${GITHUB_WORKSPACE}/tests/test_perf_optimizations.py"             "${GITHUB_WORKSPACE}/tests/test_fast_cpp.py"
