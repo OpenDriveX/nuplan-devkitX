@@ -14,18 +14,16 @@
 </p>
 
 <p align="center">
-  <img alt="nuplan-devkitX Val14 reactive speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="nuplan-devkitX Val14 closed-loop speed comparison" src="docs/assets/benchmark.png" width="680">
 </p>
 
 ## nuplan-devkitX: Fast, Dual-Mode Simulation Engine for nuPlan
 
-`nuplan-devkitX` is a drop-in fork of [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) backed by a native C++ simulation and metric engine. Run existing `import nuplan` planners, Hydra configs, open- and closed-loop challenges, and `nuplan_cli` tools directly. Key features are:
+`nuplan-devkitX` is a drop-in fork of [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) backed by a native C++ simulation and metric engine. Run existing `import nuplan` planners, Hydra configs, open- and closed-loop challenges, and `nuplan_cli` tools directly.
 
-- **Fast**: [32-41x faster end-to-end](benchmarks/README.md) on full Val14 benchmarks, with 74-80x lower simulation and metric CPU time
+- **Fast**: [up to 40x faster end-to-end](benchmarks/README.md) closed-loop simulation and evaluation
 - **Drop-in compatible**: preserves the `nuplan` API, Hydra configuration hierarchy, and `nuplan_cli` commands unchanged
-- **Dual numerical modes**: reproduces upstream discrete outcomes across all 1,118 Val14 scenarios in `algo_exact`, or switches to continuous-time ODE and exact geometry solvers in `math_exact`
-- **Deterministic**: zero score drift across repeated runs, with runtime fallbacks to pure-Python or vanilla upstream code paths
-- **Self-contained**: native backend requires no manual system C library setup
+- **Dual numerical modes**: reproduces upstream discrete outcomes (`100%` agreement) in `algo_exact`, or switches to continuous-time ODE and exact geometry solvers in `math_exact`
 
 See [dataset setup](docs/dataset_setup.md), [metrics](docs/metrics_description.md), or the [tutorials](tutorials/).
 
@@ -33,7 +31,7 @@ See [dataset setup](docs/dataset_setup.md), [metrics](docs/metrics_description.m
 
 `nuplan-devkitX` supports two numerical modes with isolated per-mode caches:
 
-- `algo_exact` (default): reproduces upstream algorithms, physics models, and discrete metric outcomes across every scenario.
+- `algo_exact`: reproduces upstream algorithms, physics models, and discrete metric outcomes across every scenario.
 - `math_exact`: replaces discrete approximations with continuous-time KinematicBicycle and IDM ODE solvers, exact UTM polyline projection, and swept OBB time-to-collision.
 
 Switch modes via environment variable (`NUPLAN_MATH_MODE=math_exact`) or Python context manager:
@@ -62,7 +60,7 @@ See [docs/dataset_setup.md](docs/dataset_setup.md) to download the nuPlan datase
 
 ## Usage
 
-Import `nuplan` and run standard Hydra simulations as usual. Native acceleration and `algo_exact` mode are active by default:
+Import `nuplan` and run standard Hydra simulations as usual:
 
 ```bash
 python -m nuplan.planning.script.run_simulation \
@@ -73,11 +71,13 @@ python -m nuplan.planning.script.run_simulation \
 
 ### Runtime controls
 
-| Environment variable | Default | Purpose |
+| Environment variable | Value | Purpose |
 |---|---|---|
 | `NUPLAN_MATH_MODE` | `algo_exact` | `algo_exact` matches upstream algorithms; `math_exact` uses continuous-time ODE and exact geometry solvers. |
 | `NUPLAN_FAST` | `1` | Set to `0` to fall back to vanilla upstream Python code paths. |
 | `NUPLAN_FAST_CPP` | `1` | Set to `0` to disable the C++ extension and use the pure-Python fast path. |
+| `NUPLAN_MAX_WORKERS` | `auto` | Set a positive integer to override automatic local worker sizing. |
+| `OMP_NUM_THREADS` | `auto` | Override per-worker BLAS/OpenMP thread pinning. |
 | `NUPLAN_SKIP_METRIC_SUMMARY` | `0` | Set to `1` to skip `MetricSummaryCallback` PDF generation. |
 
 ## Documentation

@@ -1,8 +1,26 @@
 # Benchmarks
 
-Full-scale closed-loop validation speed and numerical accuracy comparison between unmodified upstream [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) and `nuplan-devkitX` (`algo_exact` and `math_exact`).
+Full-scale closed-loop validation and test-split speed and numerical accuracy comparison between unmodified upstream [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) and `nuplan-devkitX` (`algo_exact` and `math_exact`).
 
-## Setup
+## Full-Split Speed & Parity: Hardware-Adaptive Auto Defaults vs. Upstream Default
+
+Comparison between unmodified upstream `nuplan-devkit` under its 100% default Hydra configuration (`worker=ray_distributed`, `threads_per_node=null` seeing all 144 host logical CPUs, no thread/affinity overrides) and `nuplan-devkitX` (`algo_exact`) under its default hardware-adaptive `SingleMachineParallelExecutor` (48 physical cores pinned, auto-resolved `32` forked city-grouped workers, `OMP_NUM_THREADS=1`, zero manual overrides) on dual Intel Xeon Platinum 8352V (72c/144t) servers. Val14 ran on RAM-backed local storage; Test14-random and Test14-hard ran on local ext4 disk (`1,349` test `.db` files).
+
+| Benchmark Split | Scenarios | Upstream Default Outer Wall | `nuplan-devkitX` Outer / Inner Wall | Speedup (Outer / Inner) | Upstream CLS | `nuplan-devkitX` CLS | Discrete Agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Val14 NR** | 1,118 | 473.60 s | **13.02 s** / **11.73 s** | **36.37×** / **40.38×** | 0.755959 | 0.755968 | 1,118 / 1,118 (100.00%) |
+| **Val14 R** | 1,118 | 735.77 s | **18.26 s** / **17.04 s** | **40.29×** / **43.18×** | 0.773256 | 0.773256 | 1,118 / 1,118 (100.00%) |
+| **Test14-random NR** | 261 | 265.29 s | **13.39 s** / **12.02 s** | **19.81×** / **22.08×** | 0.703915 | 0.703915 | 261 / 261 (100.00%) |
+| **Test14-random R** | 261 | 350.51 s | **16.04 s** / **13.88 s** | **21.85×** / **25.25×** | 0.724219 | 0.724219 | 261 / 261 (100.00%) |
+| **Test14-hard NR** | 272 | 255.41 s | **12.30 s** / **10.94 s** | **20.76×** / **23.36×** | 0.561589 | 0.561600 | 272 / 272 (100.00%) |
+| **Test14-hard R** | 272 | 333.66 s | **14.73 s** / **12.69 s** | **22.65×** / **26.29×** | 0.622602 | 0.622602 | 272 / 272 (100.00%) |
+
+- Repeat determinism across 3 repetitions: `0.0` maximum per-scenario score drift on all 6 splits (`<= 1.11e-16` official aggregate rounding).
+- Against the archived 96-worker upstream Val14 baseline (`591.20 s` NR / `953.95 s` R), the 32-worker auto configuration reaches **50.41×** (NR) and **55.99×** (R) on inner wall time.
+
+## Dual-Mode Breakdown & 96-Worker Historical Comparison
+
+### Setup
 
 - Hardware: dual Intel Xeon Platinum 8352V (144 logical CPUs), 96 persistent city-grouped workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`)
 - Dataset: full **nuPlan Val14** benchmark (1,118 scenarios across 4 cities per challenge), lazy map loading without pre-initializing all layers
