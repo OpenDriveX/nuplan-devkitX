@@ -799,7 +799,7 @@ struct RawBoxRow {
     uint32_t track_idx{0xFFFFFFFFu};
     int16_t cat_idx{-1};  // index into TrackedObjectFrameStore::cat_names (-1 = dangling FK / unresolved)
     // x(0), y(1), z(2), yaw(3), width(4), length(5), height(6), vx(7), vy(8)
-    RawColVal cols[9];
+    RawColVal cols[8];  // x, y, yaw, width, length, height, vx, vy (lb.z unused)
 };
 
 struct UniqueTrackEntry {
@@ -979,10 +979,34 @@ struct CachedSlotDescrs {
     descrsetfunc set_m_tt{nullptr};
     descrsetfunc set_m_cat{nullptr};
 
+    Py_ssize_t off_se2_x{-1};
+    Py_ssize_t off_se2_y{-1};
+    Py_ssize_t off_se2_h{-1};
+    Py_ssize_t off_v_x{-1};
+    Py_ssize_t off_v_y{-1};
+    Py_ssize_t off_v_a{-1};
+    Py_ssize_t off_tp_t{-1};
+    bool se2_direct_slots{false};
+    bool vec_direct_slots{false};
     bool meta_has_slots{false};
 
     ~CachedSlotDescrs() noexcept = default;
 };
+
+[[nodiscard]] static inline Py_ssize_t extract_obj_slot_offset(PyObject* d) noexcept {
+#if defined(Py_T_OBJECT_EX)
+    if (d != nullptr && Py_TYPE(d) == &PyMemberDescr_Type) {
+        const auto* md = reinterpret_cast<const PyMemberDescrObject*>(d);
+        if (md->d_member != nullptr && md->d_member->type == Py_T_OBJECT_EX &&
+            md->d_member->flags == 0 && md->d_member->offset > 0) {
+            return md->d_member->offset;
+        }
+    }
+#else
+    (void)d;
+#endif
+    return -1;
+}
 
 static inline void decref_slot_snapshot_with_gil(CachedSlotDescrs* snap) noexcept {
     if (!snap) return;
@@ -1092,6 +1116,15 @@ struct SlotCacheGlobal {
             !lookup_req(c_tp, g_db_str.s_time_us, s->d_tp_t, s->set_tp_t)) {
             return {};
         }
+        s->off_se2_x = extract_obj_slot_offset(s->d_se2_x);
+        s->off_se2_y = extract_obj_slot_offset(s->d_se2_y);
+        s->off_se2_h = extract_obj_slot_offset(s->d_se2_h);
+        s->off_v_x = extract_obj_slot_offset(s->d_v_x);
+        s->off_v_y = extract_obj_slot_offset(s->d_v_y);
+        s->off_v_a = extract_obj_slot_offset(s->d_v_a);
+        s->off_tp_t = extract_obj_slot_offset(s->d_tp_t);
+        s->se2_direct_slots = (s->off_se2_x > 0 && s->off_se2_y > 0 && s->off_se2_h > 0);
+        s->vec_direct_slots = (s->off_v_x > 0 && s->off_v_y > 0 && s->off_v_a > 0);
 
         // Probe optional member_descriptor slots on a class (only accepts CPython member_descriptor,
         // never @property setters which may validate or mutate side effects).
@@ -1198,7 +1231,7 @@ bool fetch_raw_rows_into_store(
         const size_t chunk_n = std::min(kChunkSize, unique_blobs.size() - start);
         std::string sql;
         sql.reserve(256 + chunk_n * 2);
-        sql += "SELECT lb.track_token, lb.x, lb.y, lb.z, lb.yaw, lb.width, lb.length, lb.height, "
+        sql += "SELECT lb.track_token, lb.x, lb.y, lb.yaw, lb.width, lb.length, lb.height, "
                "lb.vx, lb.vy, lb.token, lb.lidar_pc_token "
                "FROM lidar_box AS lb WHERE lb.lidar_pc_token IN (";
         for (size_t i = 0; i < chunk_n; ++i) {
@@ -1228,8 +1261,8 @@ bool fetch_raw_rows_into_store(
                 sqlite3_finalize(stmt);
                 return false;
             }
-            const auto* lp_ptr = static_cast<const char*>(sqlite3_column_blob(stmt, 11));
-            const int lp_len = sqlite3_column_bytes(stmt, 11);
+            const auto* lp_ptr = static_cast<const char*>(sqlite3_column_blob(stmt, 10));
+            const int lp_len = sqlite3_column_bytes(stmt, 10);
             if (!lp_ptr || lp_len <= 0) [[unlikely]] continue;
 
             RawFrameEntry* frame_ptr = nullptr;
@@ -1254,8 +1287,8 @@ bool fetch_raw_rows_into_store(
             const int tt_len = sqlite3_column_bytes(stmt, 0);
             if (!tt_ptr || tt_len <= 0) [[unlikely]] continue;
 
-            const auto* tok_ptr = static_cast<const uint8_t*>(sqlite3_column_blob(stmt, 10));
-            const int tok_len = sqlite3_column_bytes(stmt, 10);
+            const auto* tok_ptr = static_cast<const uint8_t*>(sqlite3_column_blob(stmt, 9));
+            const int tok_len = sqlite3_column_bytes(stmt, 9);
             const uint32_t tok_sz = (tok_ptr && tok_len > 0) ? static_cast<uint32_t>(tok_len) : 0U;
 
             RawBoxRow row{};
@@ -1319,7 +1352,7 @@ bool fetch_raw_rows_into_store(
                     store.arena.insert(store.arena.end(), tok_ptr, tok_ptr + tok_sz);
                 }
             }
-            for (int c = 0; c < 9; ++c) {
+            for (int c = 0; c < 8; ++c) {
                 row.cols[c] = col_to_raw_val(stmt, c + 1);
             }
             frame_ptr->rows.push_back(row);
@@ -1603,19 +1636,19 @@ bool materialize_frame_rows(
         // StateSE2(x, y, yaw) + per-track immutable (width, length, height) PyFloat cache
         PyObject* ox = raw_val_to_py(r.cols[0]);
         PyObject* oy = raw_val_to_py(r.cols[1]);
-        PyObject* oyaw = raw_val_to_py(r.cols[3]);
+        PyObject* oyaw = raw_val_to_py(r.cols[2]);
         PyObject* ow = nullptr;
         PyObject* ol = nullptr;
         PyObject* oh = nullptr;
         if (r.track_idx < store.unique_tracks.size()) [[likely]] {
             const auto& ut = store.unique_tracks[r.track_idx];
-            ow = raw_dim_cached_to_py(r.cols[4], ut.cached_ow, ut.cached_w_bits, ut.cached_w_type);
-            ol = raw_dim_cached_to_py(r.cols[5], ut.cached_ol, ut.cached_l_bits, ut.cached_l_type);
-            oh = raw_dim_cached_to_py(r.cols[6], ut.cached_oh, ut.cached_h_bits, ut.cached_h_type);
+            ow = raw_dim_cached_to_py(r.cols[3], ut.cached_ow, ut.cached_w_bits, ut.cached_w_type);
+            ol = raw_dim_cached_to_py(r.cols[4], ut.cached_ol, ut.cached_l_bits, ut.cached_l_type);
+            oh = raw_dim_cached_to_py(r.cols[5], ut.cached_oh, ut.cached_h_bits, ut.cached_h_type);
         } else {
-            ow = raw_val_to_py(r.cols[4]);
-            ol = raw_val_to_py(r.cols[5]);
-            oh = raw_val_to_py(r.cols[6]);
+            ow = raw_val_to_py(r.cols[3]);
+            ol = raw_val_to_py(r.cols[4]);
+            oh = raw_val_to_py(r.cols[5]);
         }
         if (!ox || !oy || !oyaw || !ow || !ol || !oh) {
             Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oyaw);
@@ -1633,16 +1666,23 @@ bool materialize_frame_rows(
             cleanup_cats();
             return false;
         }
-        const int pose_ok =
-            sd.set_se2_x(sd.d_se2_x, pose, ox) == 0 &&
-            sd.set_se2_y(sd.d_se2_y, pose, oy) == 0 &&
-            sd.set_se2_h(sd.d_se2_h, pose, oyaw) == 0;
-        Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oyaw);
-        if (!pose_ok) {
-            Py_DECREF(pose); Py_DECREF(ow); Py_DECREF(ol); Py_DECREF(oh);
-            Py_DECREF(track_id); Py_DECREF(tt_hex); Py_DECREF(tp_obj);
-            cleanup_cats();
-            return false;
+        if (sd.se2_direct_slots) [[likely]] {
+            // Fresh tp_alloc slot memory is zero-initialized: steal refs directly with zero refcount traffic!
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose) + sd.off_se2_x) = ox;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose) + sd.off_se2_y) = oy;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose) + sd.off_se2_h) = oyaw;
+        } else {
+            const int pose_ok =
+                sd.set_se2_x(sd.d_se2_x, pose, ox) == 0 &&
+                sd.set_se2_y(sd.d_se2_y, pose, oy) == 0 &&
+                sd.set_se2_h(sd.d_se2_h, pose, oyaw) == 0;
+            Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oyaw);
+            if (!pose_ok) {
+                Py_DECREF(pose); Py_DECREF(ow); Py_DECREF(ol); Py_DECREF(oh);
+                Py_DECREF(track_id); Py_DECREF(tt_hex); Py_DECREF(tp_obj);
+                cleanup_cats();
+                return false;
+            }
         }
 
         PyObject* box = tp_box->tp_alloc(tp_box, 0);
@@ -1703,8 +1743,8 @@ bool materialize_frame_rows(
             return false;
         }
 
-        PyObject* ovx = is_agent ? raw_val_to_py(r.cols[7]) : g_db_str.f_zero;
-        PyObject* ovy = is_agent ? raw_val_to_py(r.cols[8]) : g_db_str.f_zero;
+        PyObject* ovx = is_agent ? raw_val_to_py(r.cols[6]) : g_db_str.f_zero;
+        PyObject* ovy = is_agent ? raw_val_to_py(r.cols[7]) : g_db_str.f_zero;
         if (is_agent && (!ovx || !ovy)) {
             Py_XDECREF(ovx); Py_XDECREF(ovy);
             Py_DECREF(meta); Py_DECREF(box); Py_DECREF(tp_obj);
@@ -1730,18 +1770,29 @@ bool materialize_frame_rows(
                 cleanup_cats();
                 return false;
             }
-            const int vec_ok =
-                sd.set_v_x(sd.d_v_x, vec, ovx) == 0 &&
-                sd.set_v_y(sd.d_v_y, vec, ovy) == 0 &&
-                sd.set_v_a(sd.d_v_a, vec, Py_None) == 0;
-            if (is_agent) {
-                Py_DECREF(ovx);
-                Py_DECREF(ovy);
-            }
-            if (!vec_ok) {
-                Py_DECREF(vec); Py_DECREF(meta); Py_DECREF(box); Py_DECREF(tp_obj);
-                cleanup_cats();
-                return false;
+            if (sd.vec_direct_slots) [[likely]] {
+                if (!is_agent) {
+                    Py_INCREF(ovx);
+                    Py_INCREF(ovy);
+                }
+                Py_INCREF(Py_None);
+                *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vec) + sd.off_v_x) = ovx;
+                *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vec) + sd.off_v_y) = ovy;
+                *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vec) + sd.off_v_a) = Py_None;
+            } else {
+                const int vec_ok =
+                    sd.set_v_x(sd.d_v_x, vec, ovx) == 0 &&
+                    sd.set_v_y(sd.d_v_y, vec, ovy) == 0 &&
+                    sd.set_v_a(sd.d_v_a, vec, Py_None) == 0;
+                if (is_agent) {
+                    Py_DECREF(ovx);
+                    Py_DECREF(ovy);
+                }
+                if (!vec_ok) {
+                    Py_DECREF(vec); Py_DECREF(meta); Py_DECREF(box); Py_DECREF(tp_obj);
+                    cleanup_cats();
+                    return false;
+                }
             }
         }
 
@@ -2321,6 +2372,28 @@ PyObject* fetch_parsed_tracked_objects_direct_raw(
     TidCacheGuard batch_tid_guard(track_id_fn);
     std::vector<PyObject*> objs;
     objs.reserve(128);
+
+    // Pause cyclic GC across bulk non-cyclic DAG object construction (prevents O(N^2) mid-batch
+    // Gen-0/1/2 sweeps scanning existing heap objects; all created objects remain GC-tracked & refcounted).
+    struct ScopedBulkGcPause {
+        bool was_enabled{false};
+        ScopedBulkGcPause() noexcept {
+#if PY_VERSION_HEX >= 0x030A0000
+            was_enabled = (PyGC_IsEnabled() != 0);
+            if (was_enabled) {
+                (void)PyGC_Disable();
+            }
+#endif
+        }
+        ~ScopedBulkGcPause() noexcept {
+#if PY_VERSION_HEX >= 0x030A0000
+            if (was_enabled) {
+                (void)PyGC_Enable();
+            }
+#endif
+        }
+    };
+    ScopedBulkGcPause bulk_gc_pause;
 
     // Materialize strictly in tokens_seq order (NOT SQLite index order!)
     for (size_t bi = 0; bi < unique_frames.size(); ++bi) {

@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled, is_math_exact_mode
 from nuplan._fast.exact_math import exact_quaternion_yaw
-from nuplan._fast.geometry_cpp import get_fast_sim_cpp
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw as get_fast_sim_cpp
 from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.oriented_box import OrientedBox

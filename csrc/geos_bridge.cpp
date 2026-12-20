@@ -655,27 +655,89 @@ PyObject* py_geos_nearest_distance(PyObject* /*self*/, PyObject* args) {
 }
 
 // Helper: extract (x, y, heading, width, length) from an OrientedBox PyObject.
+static struct {
+    PyTypeObject* se2_tp{nullptr};
+    Py_ssize_t off_x{-1};
+    Py_ssize_t off_y{-1};
+    Py_ssize_t off_h{-1};
+} g_se2_read_cache{};
+
+static inline bool read_f64_fast(PyObject* o, double& out) noexcept {
+    if (PyFloat_CheckExact(o)) [[likely]] {
+        out = PyFloat_AS_DOUBLE(o);
+        return true;
+    }
+    out = PyFloat_AsDouble(o);
+    return !(out == -1.0 && PyErr_Occurred());
+}
+
 bool read_oriented_box(
     PyObject* box_obj, double& cx, double& cy, double& h, double& w, double& l) noexcept {
     PyObject* center = PyObject_GetAttr(box_obj, g_geos.str_center);
     if (!center) return false;
-    PyObject* ox = PyObject_GetAttr(center, g_geos.str_x);
-    PyObject* oy = PyObject_GetAttr(center, g_geos.str_y);
-    PyObject* oh = PyObject_GetAttr(center, g_geos.str_heading);
-    Py_DECREF(center);
+
+    bool got_center = false;
+#if defined(Py_T_OBJECT_EX)
+    PyTypeObject* ctp = Py_TYPE(center);
+    if (ctp != g_se2_read_cache.se2_tp && g_se2_read_cache.se2_tp == nullptr) {
+        auto probe_off = [&](PyObject* attr) noexcept -> Py_ssize_t {
+            PyObject* d = PyObject_GetAttr(reinterpret_cast<PyObject*>(ctp), attr);
+            if (!d) { PyErr_Clear(); return -1; }
+            Py_ssize_t off = -1;
+            if (Py_TYPE(d) == &PyMemberDescr_Type) {
+                const auto* md = reinterpret_cast<const PyMemberDescrObject*>(d);
+                if (md->d_member != nullptr && md->d_member->type == Py_T_OBJECT_EX &&
+                    md->d_member->flags == 0 && md->d_member->offset > 0) {
+                    off = md->d_member->offset;
+                }
+            }
+            Py_DECREF(d);
+            return off;
+        };
+        const Py_ssize_t ox_o = probe_off(g_geos.str_x);
+        const Py_ssize_t oy_o = probe_off(g_geos.str_y);
+        const Py_ssize_t oh_o = probe_off(g_geos.str_heading);
+        if (ox_o > 0 && oy_o > 0 && oh_o > 0) {
+            g_se2_read_cache.se2_tp = ctp;
+            g_se2_read_cache.off_x = ox_o;
+            g_se2_read_cache.off_y = oy_o;
+            g_se2_read_cache.off_h = oh_o;
+        }
+    }
+    if (ctp == g_se2_read_cache.se2_tp && g_se2_read_cache.se2_tp != nullptr) [[likely]] {
+        PyObject* ox = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(center) + g_se2_read_cache.off_x);
+        PyObject* oy = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(center) + g_se2_read_cache.off_y);
+        PyObject* oh = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(center) + g_se2_read_cache.off_h);
+        if (ox && oy && oh) [[likely]] {
+            got_center = read_f64_fast(ox, cx) && read_f64_fast(oy, cy) && read_f64_fast(oh, h);
+            Py_DECREF(center);
+            if (!got_center) return false;
+        }
+    }
+#endif
+    if (!got_center) {
+        PyObject* ox = PyObject_GetAttr(center, g_geos.str_x);
+        PyObject* oy = PyObject_GetAttr(center, g_geos.str_y);
+        PyObject* oh = PyObject_GetAttr(center, g_geos.str_heading);
+        Py_DECREF(center);
+        if (!ox || !oy || !oh) {
+            Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
+            return false;
+        }
+        const bool ok_c = read_f64_fast(ox, cx) && read_f64_fast(oy, cy) && read_f64_fast(oh, h);
+        Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh);
+        if (!ok_c) return false;
+    }
+
     PyObject* ow = PyObject_GetAttr(box_obj, g_geos.str_width);
     PyObject* ol = PyObject_GetAttr(box_obj, g_geos.str_length);
-    if (!ox || !oy || !oh || !ow || !ol) {
-        Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh); Py_XDECREF(ow); Py_XDECREF(ol);
+    if (!ow || !ol) {
+        Py_XDECREF(ow); Py_XDECREF(ol);
         return false;
     }
-    cx = PyFloat_AsDouble(ox);
-    cy = PyFloat_AsDouble(oy);
-    h = PyFloat_AsDouble(oh);
-    w = PyFloat_AsDouble(ow);
-    l = PyFloat_AsDouble(ol);
-    Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh); Py_DECREF(ow); Py_DECREF(ol);
-    return !PyErr_Occurred();
+    const bool ok_wl = read_f64_fast(ow, w) && read_f64_fast(ol, l);
+    Py_DECREF(ow); Py_DECREF(ol);
+    return ok_wl;
 }
 
 // Helper: materialize slot `idx` directly via GEOS C-API, updating geoms/lazy_spec/geom_map/poly_holder.
@@ -1117,6 +1179,30 @@ inline void* make_point_geos(void* ctx, double x, double y) noexcept {
     return dx * dx + dy * dy;
 }
 
+struct FlatRing {
+    uint32_t xy_off{0};
+    uint32_t n_pts{0};
+    double minx{0.0}, miny{0.0}, maxx{0.0}, maxy{0.0};
+};
+
+struct FlatPoly {
+    uint32_t ring_start{0};
+    uint32_t n_rings{0};
+    double minx{0.0}, miny{0.0}, maxx{0.0}, maxy{0.0};
+};
+
+struct FlatGeomSpan {
+    uint32_t poly_start{0};
+    uint32_t n_polys{0};
+    uint8_t is_flat{0};  // 1 = exact pure-C++ polygon/multipolygon
+};
+
+struct FlatBvhNode {
+    double minx{0.0}, miny{0.0}, maxx{0.0}, maxy{0.0};
+    int32_t left{-1};    // internal: left child index; leaf: -(start + 1)
+    int32_t right{0};    // internal: right child index; leaf: count
+};
+
 struct GeosLayerIndex {
     PyObject* geoms_keepalive{nullptr};  // strong ref to sequence of Shapely geometries
     Py_ssize_t n{0};
@@ -1126,6 +1212,14 @@ struct GeosLayerIndex {
     std::vector<double> aabbs;      // 4 * n: [xmin, ymin, xmax, ymax]
     std::vector<double> blk_aabbs;  // 4 * ((n + 7) / 8)
     void* strtree{nullptr};
+
+    // Pure-C++ flat polygon & BVH acceleration (zero GEOSPoint/GEOSDistance/STRtree calls!)
+    std::vector<double> ring_xy;
+    std::vector<FlatRing> rings;
+    std::vector<FlatPoly> polys;
+    std::vector<FlatGeomSpan> geom_spans;
+    std::vector<FlatBvhNode> bvh_nodes;
+    std::vector<Py_ssize_t> bvh_prims;
 
     const void* get_or_prepare(void* ctx, Py_ssize_t idx) noexcept {
         const void* pg = preps[static_cast<size_t>(idx)];
@@ -1141,6 +1235,312 @@ struct GeosLayerIndex {
         return pg;
     }
 };
+
+// Extract one linear ring into idx->ring_xy and idx->rings. Returns false on empty/invalid ring.
+static bool extract_flat_ring(void* ctx, const void* ring_g, GeosLayerIndex* idx, FlatRing& out) noexcept {
+    if (!ring_g || !g_geos.get_coord_seq || !g_geos.cs_get_size || !g_geos.cs_copy_to_buf) {
+        return false;
+    }
+    const void* cs = g_geos.get_coord_seq(ctx, ring_g);
+    if (!cs) return false;
+    unsigned int sz = 0;
+    if (!g_geos.cs_get_size(ctx, cs, &sz) || sz < 4) {
+        return false;
+    }
+    const size_t base = idx->ring_xy.size();
+    idx->ring_xy.resize(base + 2 * static_cast<size_t>(sz));
+    double* dst = idx->ring_xy.data() + base;
+    if (!g_geos.cs_copy_to_buf(ctx, cs, dst, 0, 0)) {
+        idx->ring_xy.resize(base);
+        return false;
+    }
+    double x0 = dst[0], x1 = dst[0], y0 = dst[1], y1 = dst[1];
+    if (!std::isfinite(x0) || !std::isfinite(y0)) {
+        idx->ring_xy.resize(base);
+        return false;
+    }
+    for (unsigned int k = 1; k < sz; ++k) {
+        const double x = dst[2 * k], y = dst[2 * k + 1];
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            idx->ring_xy.resize(base);
+            return false;
+        }
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    out.xy_off = static_cast<uint32_t>(base);
+    out.n_pts = static_cast<uint32_t>(sz);
+    out.minx = x0; out.miny = y0; out.maxx = x1; out.maxy = y1;
+    return true;
+}
+
+static bool extract_flat_single_poly(void* ctx, const void* poly_g, GeosLayerIndex* idx) noexcept {
+    if (!g_geos.get_exterior_ring || !g_geos.get_num_interior_rings) return false;
+    const void* ext_g = g_geos.get_exterior_ring(ctx, poly_g);
+    const size_t r_start = idx->rings.size();
+    const size_t xy_mark = idx->ring_xy.size();
+    FlatRing ext_r{};
+    if (!extract_flat_ring(ctx, ext_g, idx, ext_r)) {
+        idx->ring_xy.resize(xy_mark);
+        return false;
+    }
+    idx->rings.push_back(ext_r);
+    const int n_holes = g_geos.get_num_interior_rings(ctx, poly_g);
+    if (n_holes < 0) {
+        idx->rings.resize(r_start);
+        idx->ring_xy.resize(xy_mark);
+        return false;
+    }
+    for (int h = 0; h < n_holes; ++h) {
+        if (!g_geos.get_interior_ring_n) {
+            idx->rings.resize(r_start);
+            idx->ring_xy.resize(xy_mark);
+            return false;
+        }
+        const void* hg = g_geos.get_interior_ring_n(ctx, poly_g, h);
+        FlatRing hr{};
+        if (!extract_flat_ring(ctx, hg, idx, hr)) {
+            idx->rings.resize(r_start);
+            idx->ring_xy.resize(xy_mark);
+            return false;
+        }
+        idx->rings.push_back(hr);
+    }
+    idx->polys.push_back(FlatPoly{
+        .ring_start = static_cast<uint32_t>(r_start),
+        .n_rings = static_cast<uint32_t>(idx->rings.size() - r_start),
+        .minx = ext_r.minx,
+        .miny = ext_r.miny,
+        .maxx = ext_r.maxx,
+        .maxy = ext_r.maxy,
+    });
+    return true;
+}
+
+static void extract_flat_geom(void* ctx, const void* raw_g, GeosLayerIndex* idx, FlatGeomSpan& span) noexcept {
+    span = FlatGeomSpan{0, 0, 0};
+    if (!raw_g || !g_geos.geom_type_id) return;
+    const int tid = g_geos.geom_type_id(ctx, raw_g);
+    const size_t p_start = idx->polys.size();
+    const size_t r_mark = idx->rings.size();
+    const size_t xy_mark = idx->ring_xy.size();
+    if (tid == 3) {  // GEOS_POLYGON
+        if (!extract_flat_single_poly(ctx, raw_g, idx)) {
+            idx->polys.resize(p_start);
+            idx->rings.resize(r_mark);
+            idx->ring_xy.resize(xy_mark);
+            return;
+        }
+    } else if (tid == 6) {  // GEOS_MULTIPOLYGON
+        if (!g_geos.get_num_geometries || !g_geos.get_geometry_n) return;
+        const int ng = g_geos.get_num_geometries(ctx, raw_g);
+        if (ng <= 0) return;
+        for (int j = 0; j < ng; ++j) {
+            const void* sub = g_geos.get_geometry_n(ctx, raw_g, j);
+            if (!sub || g_geos.geom_type_id(ctx, sub) != 3 || !extract_flat_single_poly(ctx, sub, idx)) {
+                idx->polys.resize(p_start);
+                idx->rings.resize(r_mark);
+                idx->ring_xy.resize(xy_mark);
+                return;
+            }
+        }
+    } else {
+        return;
+    }
+    span.poly_start = static_cast<uint32_t>(p_start);
+    span.n_polys = static_cast<uint32_t>(idx->polys.size() - p_start);
+    span.is_flat = (span.n_polys > 0) ? 1 : 0;
+}
+
+// Single-pass ray-cast + minimum squared edge distance for one ring.
+static inline void ring_pip_and_dist2(
+    const double* xy, uint32_t n_pts, double x, double y, bool& out_inside, double& out_min_d2) noexcept {
+    bool inside = false;
+    double min_d2 = std::numeric_limits<double>::infinity();
+    for (uint32_t k = 0; k + 1 < n_pts; ++k) {
+        const double x0 = xy[2 * k], y0 = xy[2 * k + 1];
+        const double x1 = xy[2 * k + 2], y1 = xy[2 * k + 3];
+        const double dx = x1 - x0;
+        const double dy = y1 - y0;
+        const double px = x - x0;
+        const double py = y - y0;
+        const double l2 = dx * dx + dy * dy;
+        double t = (l2 > 0.0) ? ((px * dx + py * dy) / l2) : 0.0;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+        const double ex = px - t * dx;
+        const double ey = py - t * dy;
+        const double d2 = ex * ex + ey * ey;
+        if (d2 < min_d2) min_d2 = d2;
+        if ((y0 > y) != (y1 > y)) {
+            const double x_int = x0 + (y - y0) * dx / dy;
+            if (x < x_int) inside = !inside;
+        }
+    }
+    out_inside = inside;
+    out_min_d2 = min_d2;
+}
+
+// Pure-C++ strict interior containment matching GEOSPreparedContainsXY.
+// Returns: 1 = strictly inside, 0 = strictly outside, -1 = boundary-near (<1e-9m) or non-flat (use GEOS).
+static inline int flat_geom_contains_xy(const GeosLayerIndex* idx, Py_ssize_t gi, double x, double y) noexcept {
+    const auto& span = idx->geom_spans[static_cast<size_t>(gi)];
+    if (!span.is_flat) return -1;
+    const double* xy_base = idx->ring_xy.data();
+    bool boundary_near = false;
+    for (uint32_t pi = 0; pi < span.n_polys; ++pi) {
+        const auto& poly = idx->polys[span.poly_start + pi];
+        if (x < poly.minx - 1e-8 || x > poly.maxx + 1e-8 ||
+            y < poly.miny - 1e-8 || y > poly.maxy + 1e-8) {
+            continue;
+        }
+        const auto& ext = idx->rings[poly.ring_start];
+        bool in_ext = false;
+        double d2_ext = 0.0;
+        ring_pip_and_dist2(xy_base + ext.xy_off, ext.n_pts, x, y, in_ext, d2_ext);
+        if (!(d2_ext > 1e-18)) {
+            boundary_near = true;
+            continue;
+        }
+        if (!in_ext) continue;
+        bool in_hole = false;
+        bool hole_near = false;
+        for (uint32_t hi = 1; hi < poly.n_rings; ++hi) {
+            const auto& hr = idx->rings[poly.ring_start + hi];
+            if (x < hr.minx - 1e-8 || x > hr.maxx + 1e-8 ||
+                y < hr.miny - 1e-8 || y > hr.maxy + 1e-8) {
+                continue;
+            }
+            bool ih = false;
+            double d2_h = 0.0;
+            ring_pip_and_dist2(xy_base + hr.xy_off, hr.n_pts, x, y, ih, d2_h);
+            if (!(d2_h > 1e-18)) {
+                hole_near = true;
+                break;
+            }
+            if (ih) {
+                in_hole = true;
+                break;
+            }
+        }
+        if (hole_near) {
+            boundary_near = true;
+            continue;
+        }
+        if (!in_hole) {
+            return 1;
+        }
+    }
+    return boundary_near ? -1 : 0;
+}
+
+// Pure-C++ point-to-polygon distance (0.0 if inside/on boundary). Returns false to fall back to GEOS.
+static inline bool flat_geom_dist_xy(
+    const GeosLayerIndex* idx, Py_ssize_t gi, double x, double y, double& out_dist) noexcept {
+    const auto& span = idx->geom_spans[static_cast<size_t>(gi)];
+    if (!span.is_flat) return false;
+    const double* xy_base = idx->ring_xy.data();
+    double best_d2 = std::numeric_limits<double>::infinity();
+    for (uint32_t pi = 0; pi < span.n_polys; ++pi) {
+        const auto& poly = idx->polys[span.poly_start + pi];
+        const double dx = (x < poly.minx) ? (poly.minx - x) : ((x > poly.maxx) ? (x - poly.maxx) : 0.0);
+        const double dy = (y < poly.miny) ? (poly.miny - y) : ((y > poly.maxy) ? (y - poly.maxy) : 0.0);
+        const double lb2 = dx * dx + dy * dy;
+        if (lb2 > best_d2 && std::isfinite(best_d2)) continue;
+        const auto& ext = idx->rings[poly.ring_start];
+        bool in_ext = false;
+        double d2_ext = 0.0;
+        ring_pip_and_dist2(xy_base + ext.xy_off, ext.n_pts, x, y, in_ext, d2_ext);
+        if (in_ext) {
+            if (!(d2_ext > 1e-18)) {
+                return false;  // boundary-near: exact GEOS tie/zero semantics
+            }
+            bool in_hole = false;
+            double hole_d2 = std::numeric_limits<double>::infinity();
+            for (uint32_t hi = 1; hi < poly.n_rings; ++hi) {
+                const auto& hr = idx->rings[poly.ring_start + hi];
+                if (x < hr.minx - 1e-8 || x > hr.maxx + 1e-8 ||
+                    y < hr.miny - 1e-8 || y > hr.maxy + 1e-8) {
+                    continue;
+                }
+                bool ih = false;
+                double d2_h = 0.0;
+                ring_pip_and_dist2(xy_base + hr.xy_off, hr.n_pts, x, y, ih, d2_h);
+                if (!(d2_h > 1e-18)) return false;
+                if (ih) {
+                    in_hole = true;
+                    if (d2_h < hole_d2) hole_d2 = d2_h;
+                }
+            }
+            if (!in_hole) {
+                out_dist = 0.0;
+                return true;
+            }
+            if (hole_d2 < best_d2) best_d2 = hole_d2;
+        } else {
+            if (d2_ext < best_d2) best_d2 = d2_ext;
+        }
+    }
+    if (!std::isfinite(best_d2) || best_d2 <= 1e-290) {
+        return false;  // subnormal or degenerate: exact GEOS fallback
+    }
+    out_dist = std::sqrt(best_d2);
+    return true;
+}
+
+static int32_t build_flat_bvh_rec(GeosLayerIndex* idx, size_t lo, size_t hi) noexcept {
+    const int32_t node_id = static_cast<int32_t>(idx->bvh_nodes.size());
+    idx->bvh_nodes.push_back(FlatBvhNode{});
+    const double* ab = idx->aabbs.data();
+    double x0 = std::numeric_limits<double>::infinity();
+    double y0 = std::numeric_limits<double>::infinity();
+    double x1 = -std::numeric_limits<double>::infinity();
+    double y1 = -std::numeric_limits<double>::infinity();
+    for (size_t k = lo; k < hi; ++k) {
+        const double* g = ab + 4 * idx->bvh_prims[k];
+        if (g[0] < x0) x0 = g[0];
+        if (g[1] < y0) y0 = g[1];
+        if (g[2] > x1) x1 = g[2];
+        if (g[3] > y1) y1 = g[3];
+    }
+    const size_t count = hi - lo;
+    if (count <= 8) {
+        auto& nd = idx->bvh_nodes[static_cast<size_t>(node_id)];
+        nd.minx = x0; nd.miny = y0; nd.maxx = x1; nd.maxy = y1;
+        nd.left = -static_cast<int32_t>(lo + 1);
+        nd.right = static_cast<int32_t>(count);
+        return node_id;
+    }
+    const bool split_x = (x1 - x0) >= (y1 - y0);
+    const size_t mid = lo + count / 2;
+    std::nth_element(
+        idx->bvh_prims.begin() + static_cast<ptrdiff_t>(lo),
+        idx->bvh_prims.begin() + static_cast<ptrdiff_t>(mid),
+        idx->bvh_prims.begin() + static_cast<ptrdiff_t>(hi),
+        [ab, split_x](Py_ssize_t a, Py_ssize_t b) noexcept {
+            const double ca = split_x ? (ab[4 * a] + ab[4 * a + 2]) : (ab[4 * a + 1] + ab[4 * a + 3]);
+            const double cb = split_x ? (ab[4 * b] + ab[4 * b + 2]) : (ab[4 * b + 1] + ab[4 * b + 3]);
+            return ca < cb;
+        });
+    const int32_t lc = build_flat_bvh_rec(idx, lo, mid);
+    const int32_t rc = build_flat_bvh_rec(idx, mid, hi);
+    auto& nd = idx->bvh_nodes[static_cast<size_t>(node_id)];
+    nd.minx = x0; nd.miny = y0; nd.maxx = x1; nd.maxy = y1;
+    nd.left = lc;
+    nd.right = rc;
+    return node_id;
+}
+
+static inline bool layer_geom_contains_xy(void* ctx, GeosLayerIndex* idx, Py_ssize_t ci, double x, double y) noexcept {
+    const int fc = flat_geom_contains_xy(idx, ci, x, y);
+    if (fc >= 0) [[likely]] {
+        return fc == 1;
+    }
+    const void* pg = idx->get_or_prepare(ctx, ci);
+    return pg != nullptr && g_geos.prep_contains_xy(ctx, pg, x, y) == 1;
+}
 
 void geos_layer_index_destructor(PyObject* cap) {
     auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
@@ -1162,48 +1562,40 @@ void geos_layer_index_destructor(PyObject* cap) {
     delete idx;
 }
 
-struct LayerQueryHits {
-    std::vector<Py_ssize_t>* out;
-};
-
-void layer_strtree_query_cb(void* item, void* userdata) noexcept {
-    auto* ud = static_cast<LayerQueryHits*>(userdata);
-    const auto idx = static_cast<Py_ssize_t>(reinterpret_cast<uintptr_t>(item) - 1u);
-    ud->out->push_back(idx);
-}
-
-struct LayerNearestUD {
-    void* ctx;
-    const void* pt_g;
-    const GeosLayerIndex* index;
-};
-
-int layer_strtree_nearest_cb(const void* a, const void* b, double* dist, void* userdata) noexcept {
-    const auto* ud = static_cast<const LayerNearestUD*>(userdata);
-    const void* ga = (a == nullptr)
-        ? ud->pt_g
-        : ud->index->raw_geoms[static_cast<size_t>(reinterpret_cast<uintptr_t>(a) - 1u)];
-    const void* gb = (b == nullptr)
-        ? ud->pt_g
-        : ud->index->raw_geoms[static_cast<size_t>(reinterpret_cast<uintptr_t>(b) - 1u)];
-    return g_geos.distance(ud->ctx, ga, gb, dist);
-}
-
-// Collect AABB-hitting candidate indices into `cands` (sorted ascending when n <= 256; caller sorts if needed).
+// Collect AABB-hitting candidate indices into `cands` using pure-C++ BVH or 8-wide block AABBs (ZERO GEOS calls!).
 void layer_collect_point_candidates(
-    void* ctx, GeosLayerIndex* idx, double x, double y, std::vector<Py_ssize_t>& cands) noexcept {
+    void* /*ctx*/, GeosLayerIndex* idx, double x, double y, std::vector<Py_ssize_t>& cands) noexcept {
     cands.clear();
-    const Py_ssize_t n = idx->n;
-    if (idx->strtree != nullptr && g_geos.strtree_query != nullptr) {
-        void* pt_g = make_point_geos(ctx, x, y);
-        if (pt_g) {
-            LayerQueryHits ud{&cands};
-            g_geos.strtree_query(ctx, idx->strtree, pt_g, &layer_strtree_query_cb, &ud);
-            g_geos.geom_destroy(ctx, pt_g);
-            return;
-        }
-    }
     const double* ab = idx->aabbs.data();
+    if (!idx->bvh_nodes.empty()) {
+        int32_t stack[64];
+        int sp = 0;
+        stack[sp++] = 0;
+        const auto* nodes = idx->bvh_nodes.data();
+        const auto* prims = idx->bvh_prims.data();
+        while (sp > 0) {
+            const auto& nd = nodes[stack[--sp]];
+            if (x < nd.minx || x > nd.maxx || y < nd.miny || y > nd.maxy) continue;
+            if (nd.left < 0) {
+                const size_t start = static_cast<size_t>(-(nd.left + 1));
+                const size_t end = start + static_cast<size_t>(nd.right);
+                for (size_t k = start; k < end; ++k) {
+                    const Py_ssize_t i = prims[k];
+                    const double* gi = ab + 4 * i;
+                    if (x >= gi[0] && x <= gi[2] && y >= gi[1] && y <= gi[3]) {
+                        cands.push_back(i);
+                    }
+                }
+            } else {
+                if (sp + 2 <= 64) {
+                    stack[sp++] = nd.right;
+                    stack[sp++] = nd.left;
+                }
+            }
+        }
+        return;
+    }
+    const Py_ssize_t n = idx->n;
     const double* bab = idx->blk_aabbs.data();
     const Py_ssize_t n_blk = (n + 7) / 8;
     for (Py_ssize_t b = 0; b < n_blk; ++b) {
@@ -1238,40 +1630,53 @@ bool layer_nearest_point_raw(
     if (idx->n_valid == 0 || !std::isfinite(x) || !std::isfinite(y)) {
         return false;
     }
+    void* pt_g = nullptr;
+    auto eval_dist = [&](Py_ssize_t ci, double& out_d) noexcept -> bool {
+        if (flat_geom_dist_xy(idx, ci, x, y, out_d)) [[likely]] {
+            return true;
+        }
+        const void* g = idx->raw_geoms[static_cast<size_t>(ci)];
+        if (!g) return false;
+        if (!pt_g) {
+            pt_g = make_point_geos(ctx, x, y);
+            if (!pt_g) return false;
+        }
+        return g_geos.distance(ctx, pt_g, g, &out_d) != 0;
+    };
+    auto cleanup_pt = [&]() noexcept {
+        if (pt_g) {
+            g_geos.geom_destroy(ctx, pt_g);
+            pt_g = nullptr;
+        }
+    };
+
     thread_local std::vector<Py_ssize_t> cands;
     layer_collect_point_candidates(ctx, idx, x, y, cands);
-    void* pt_g = nullptr;
     if (!cands.empty()) {
-        if (cands.size() > 1 && idx->strtree != nullptr) {
+        if (cands.size() > 1 && !idx->bvh_nodes.empty()) {
             std::sort(cands.begin(), cands.end());
         }
         for (size_t pos = 0; pos < cands.size(); ++pos) {
             const Py_ssize_t ci = cands[pos];
-            const void* pg = idx->get_or_prepare(ctx, ci);
-            if (pg && g_geos.prep_contains_xy(ctx, pg, x, y) == 1) {
+            if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
                 if (pos == 0) {
+                    cleanup_pt();
                     out_idx = ci;
                     out_dist = 0.0;
                     return true;
                 }
                 // Check earlier AABB-hitting candidates (ascending row index) for boundary touch (dist == 0.0)
-                // so tie-breaking matches pandas.sort_values stable row order.
-                pt_g = make_point_geos(ctx, x, y);
-                if (pt_g) {
-                    for (size_t prev = 0; prev < pos; ++prev) {
-                        const Py_ssize_t pi = cands[prev];
-                        const void* g = idx->raw_geoms[static_cast<size_t>(pi)];
-                        if (!g) continue;
-                        double d = 0.0;
-                        if (g_geos.distance(ctx, pt_g, g, &d) && d == 0.0) {
-                            g_geos.geom_destroy(ctx, pt_g);
-                            out_idx = pi;
-                            out_dist = 0.0;
-                            return true;
-                        }
+                for (size_t prev = 0; prev < pos; ++prev) {
+                    const Py_ssize_t pi = cands[prev];
+                    double d = 0.0;
+                    if (eval_dist(pi, d) && d == 0.0) {
+                        cleanup_pt();
+                        out_idx = pi;
+                        out_dist = 0.0;
+                        return true;
                     }
-                    g_geos.geom_destroy(ctx, pt_g);
                 }
+                cleanup_pt();
                 out_idx = ci;
                 out_dist = 0.0;
                 return true;
@@ -1279,75 +1684,17 @@ bool layer_nearest_point_raw(
         }
     }
 
-    pt_g = make_point_geos(ctx, x, y);
-    if (!pt_g) {
-        return false;
-    }
-
-    if (idx->strtree != nullptr && g_geos.strtree_nearest_generic != nullptr) {
-        LayerNearestUD ud{ctx, pt_g, idx};
-        const void* hit = g_geos.strtree_nearest_generic(
-            ctx, idx->strtree, nullptr, pt_g, &layer_strtree_nearest_cb, &ud);
-        if (!hit) {
-            g_geos.geom_destroy(ctx, pt_g);
-            return false;
-        }
-        Py_ssize_t best_i = static_cast<Py_ssize_t>(reinterpret_cast<uintptr_t>(hit) - 1u);
-        double best_d = std::numeric_limits<double>::quiet_NaN();
-        const int ok = g_geos.distance(ctx, pt_g, idx->raw_geoms[static_cast<size_t>(best_i)], &best_d);
-        if (!ok || !std::isfinite(best_d)) {
-            g_geos.geom_destroy(ctx, pt_g);
-            return false;
-        }
-        // Verify stable ascending row-index tie-breaking against any geometry at exact distance == best_d
-        if (g_geos.strtree_query != nullptr && best_i > 0) {
-            const double pad = best_d + 1e-9 * std::fmax(1.0, std::fmax(best_d, std::fmax(std::fabs(x), std::fabs(y))));
-            void* box_g = make_box_geos(ctx, x, y, 0.0, 2.0 * pad, 2.0 * pad, true);
-            if (box_g) {
-                thread_local std::vector<Py_ssize_t> tie_cands;
-                tie_cands.clear();
-                LayerQueryHits q_ud{&tie_cands};
-                g_geos.strtree_query(ctx, idx->strtree, box_g, &layer_strtree_query_cb, &q_ud);
-                g_geos.geom_destroy(ctx, box_g);
-                for (Py_ssize_t ti : tie_cands) {
-                    if (ti >= best_i) continue;
-                    const void* g = idx->raw_geoms[static_cast<size_t>(ti)];
-                    if (!g) continue;
-                    double d = 0.0;
-                    if (g_geos.distance(ctx, pt_g, g, &d) && (d < best_d || (d == best_d && ti < best_i))) {
-                        best_d = d;
-                        best_i = ti;
-                    }
-                }
-            }
-        }
-        g_geos.geom_destroy(ctx, pt_g);
-        out_idx = best_i;
-        out_dist = best_d;
-        return true;
-    }
-
-    // Small/medium layer (n <= 256): exact underflow-safe AABB branch-and-bound with stable tie-breaking.
-    thread_local std::vector<std::pair<double, Py_ssize_t>> cand_d;
-    cand_d.clear();
-    const Py_ssize_t n = idx->n;
-    const double* ab = idx->aabbs.data();
-    const double* bab = idx->blk_aabbs.data();
-    const Py_ssize_t n_blk = (n + 7) / 8;
-
-    // First pass: check any AABB-containing geometries in ascending row order (catches boundary touch d == 0.0).
     double best_d = std::numeric_limits<double>::infinity();
     Py_ssize_t best_i = -1;
+    // Check AABB-containing candidates first (catches exact boundary touch d == 0.0 in ascending row order).
     for (Py_ssize_t ci : cands) {
-        const void* g = idx->raw_geoms[static_cast<size_t>(ci)];
-        if (!g) continue;
         double d = 0.0;
-        if (g_geos.distance(ctx, pt_g, g, &d)) {
+        if (eval_dist(ci, d)) {
             if (d < best_d || (d == best_d && (best_i < 0 || ci < best_i))) {
                 best_d = d;
                 best_i = ci;
                 if (best_d == 0.0) {
-                    g_geos.geom_destroy(ctx, pt_g);
+                    cleanup_pt();
                     out_idx = best_i;
                     out_dist = 0.0;
                     return true;
@@ -1355,6 +1702,70 @@ bool layer_nearest_point_raw(
             }
         }
     }
+
+    const double* ab = idx->aabbs.data();
+    if (!idx->bvh_nodes.empty()) {
+        // Pure-C++ BVH branch-and-bound nearest query with exact ascending row-index tie-breaking (ZERO GEOSPoint!).
+        struct StackItem { int32_t node; double lb; };
+        StackItem stack[128];
+        int sp = 0;
+        const auto* nodes = idx->bvh_nodes.data();
+        const auto* prims = idx->bvh_prims.data();
+        const double root_lb = point_aabb_dist_exact(x, y, nodes[0].minx, nodes[0].miny, nodes[0].maxx, nodes[0].maxy);
+        if (root_lb <= best_d) {
+            stack[sp++] = StackItem{0, root_lb};
+        }
+        while (sp > 0) {
+            const auto item = stack[--sp];
+            if (item.lb > best_d) continue;
+            const auto& nd = nodes[item.node];
+            if (nd.left < 0) {
+                const size_t start = static_cast<size_t>(-(nd.left + 1));
+                const size_t end = start + static_cast<size_t>(nd.right);
+                for (size_t k = start; k < end; ++k) {
+                    const Py_ssize_t i = prims[k];
+                    const double* gi = ab + 4 * i;
+                    if (x >= gi[0] && x <= gi[2] && y >= gi[1] && y <= gi[3]) continue;
+                    const double lb = point_aabb_dist_exact(x, y, gi[0], gi[1], gi[2], gi[3]);
+                    if (lb > best_d) continue;
+                    double d = 0.0;
+                    if (eval_dist(i, d)) {
+                        if (d < best_d || (d == best_d && (best_i < 0 || i < best_i))) {
+                            best_d = d;
+                            best_i = i;
+                        }
+                    }
+                }
+            } else {
+                const auto& nl = nodes[nd.left];
+                const auto& nr = nodes[nd.right];
+                const double lbl = point_aabb_dist_exact(x, y, nl.minx, nl.miny, nl.maxx, nl.maxy);
+                const double lbr = point_aabb_dist_exact(x, y, nr.minx, nr.miny, nr.maxx, nr.maxy);
+                // Push farther child first so closer child is popped & tightens best_d first!
+                if (lbl <= lbr) {
+                    if (lbr <= best_d && sp < 128) stack[sp++] = StackItem{nd.right, lbr};
+                    if (lbl <= best_d && sp < 128) stack[sp++] = StackItem{nd.left, lbl};
+                } else {
+                    if (lbl <= best_d && sp < 128) stack[sp++] = StackItem{nd.left, lbl};
+                    if (lbr <= best_d && sp < 128) stack[sp++] = StackItem{nd.right, lbr};
+                }
+            }
+        }
+        cleanup_pt();
+        if (best_i < 0 || !std::isfinite(best_d)) {
+            return false;
+        }
+        out_idx = best_i;
+        out_dist = best_d;
+        return true;
+    }
+
+    // Small layer (n <= 64): exact underflow-safe AABB branch-and-bound with stable tie-breaking.
+    thread_local std::vector<std::pair<double, Py_ssize_t>> cand_d;
+    cand_d.clear();
+    const Py_ssize_t n = idx->n;
+    const double* bab = idx->blk_aabbs.data();
+    const Py_ssize_t n_blk = (n + 7) / 8;
 
     for (Py_ssize_t b = 0; b < n_blk; ++b) {
         const double* bb = bab + 4 * b;
@@ -1367,7 +1778,6 @@ bool layer_nearest_point_raw(
         for (Py_ssize_t i = i0; i < i1; ++i) {
             if (!idx->raw_geoms[static_cast<size_t>(i)]) continue;
             const double* gi = ab + 4 * i;
-            // Skip geometries already evaluated in `cands` via exact AABB containment (never via d2 == 0.0).
             if (x >= gi[0] && x <= gi[2] && y >= gi[1] && y <= gi[3]) {
                 continue;
             }
@@ -1383,14 +1793,14 @@ bool layer_nearest_point_raw(
             break;
         }
         double d = 0.0;
-        if (g_geos.distance(ctx, pt_g, idx->raw_geoms[static_cast<size_t>(ci)], &d)) {
+        if (eval_dist(ci, d)) {
             if (d < best_d || (d == best_d && (best_i < 0 || ci < best_i))) {
                 best_d = d;
                 best_i = ci;
             }
         }
     }
-    g_geos.geom_destroy(ctx, pt_g);
+    cleanup_pt();
     if (best_i < 0 || !std::isfinite(best_d)) {
         return false;
     }
@@ -1428,6 +1838,10 @@ PyObject* py_geos_layer_index_create_c(PyObject* /*self*/, PyObject* args) {
     idx->raw_geoms.assign(static_cast<size_t>(n), nullptr);
     idx->preps.assign(static_cast<size_t>(n), nullptr);
     idx->aabbs.assign(static_cast<size_t>(4 * n), std::numeric_limits<double>::quiet_NaN());
+    idx->geom_spans.assign(static_cast<size_t>(n), FlatGeomSpan{});
+    idx->polys.reserve(static_cast<size_t>(n));
+    idx->rings.reserve(static_cast<size_t>(n));
+    idx->ring_xy.reserve(static_cast<size_t>(n) * 32);
     const Py_ssize_t n_blk = (n + 7) / 8;
     idx->blk_aabbs.assign(static_cast<size_t>(4 * n_blk), std::numeric_limits<double>::quiet_NaN());
 
@@ -1450,6 +1864,7 @@ PyObject* py_geos_layer_index_create_c(PyObject* /*self*/, PyObject* args) {
         idx->aabbs[4 * static_cast<size_t>(i) + 1] = y0;
         idx->aabbs[4 * static_cast<size_t>(i) + 2] = x1;
         idx->aabbs[4 * static_cast<size_t>(i) + 3] = y1;
+        extract_flat_geom(ctx, raw, idx, idx->geom_spans[static_cast<size_t>(i)]);
         ++n_valid;
     }
     idx->n_valid = n_valid;
@@ -1479,21 +1894,15 @@ PyObject* py_geos_layer_index_create_c(PyObject* /*self*/, PyObject* args) {
         }
     }
 
-    if (n_valid > 256 && g_geos.strtree_create && g_geos.strtree_insert && g_geos.strtree_destroy) {
-        void* tree = g_geos.strtree_create(ctx, 10);
-        if (tree) {
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                const void* g = idx->raw_geoms[static_cast<size_t>(i)];
-                if (g) {
-                    g_geos.strtree_insert(
-                        ctx, tree, g, reinterpret_cast<void*>(static_cast<uintptr_t>(i + 1)));
-                }
+    if (n_valid > 64) {
+        idx->bvh_prims.reserve(static_cast<size_t>(n_valid));
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (idx->raw_geoms[static_cast<size_t>(i)] != nullptr) {
+                idx->bvh_prims.push_back(i);
             }
-            if (g_geos.strtree_build) {
-                g_geos.strtree_build(ctx, tree);
-            }
-            idx->strtree = tree;
         }
+        idx->bvh_nodes.reserve(static_cast<size_t>(n_valid) / 3 + 16);
+        (void)build_flat_bvh_rec(idx, 0, idx->bvh_prims.size());
     }
 
     PyObject* cap = PyCapsule_New(idx, kGeosLayerIndexCapsuleName, geos_layer_index_destructor);
@@ -1523,8 +1932,7 @@ PyObject* py_geos_layer_contains_xy_c(PyObject* /*self*/, PyObject* args) {
     thread_local std::vector<Py_ssize_t> cands;
     layer_collect_point_candidates(ctx, idx, x, y, cands);
     for (Py_ssize_t ci : cands) {
-        const void* pg = idx->get_or_prepare(ctx, ci);
-        if (pg && g_geos.prep_contains_xy(ctx, pg, x, y) == 1) {
+        if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
             Py_RETURN_TRUE;
         }
     }
@@ -1547,12 +1955,11 @@ PyObject* py_geos_layer_containing_indices_xy_c(PyObject* /*self*/, PyObject* ar
     void* ctx = g_geos.py_init_ctx();
     thread_local std::vector<Py_ssize_t> cands;
     layer_collect_point_candidates(ctx, idx, x, y, cands);
-    if (cands.size() > 1 && idx->strtree != nullptr) {
+    if (cands.size() > 1 && !idx->bvh_nodes.empty()) {
         std::sort(cands.begin(), cands.end());
     }
     for (Py_ssize_t ci : cands) {
-        const void* pg = idx->get_or_prepare(ctx, ci);
-        if (pg && g_geos.prep_contains_xy(ctx, pg, x, y) == 1) {
+        if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
             PyObject* py_i = PyLong_FromSsize_t(ci);
             if (!py_i) {
                 Py_DECREF(res);
@@ -1625,6 +2032,117 @@ PyObject* py_geos_layer_distances_xy_batch_c(PyObject* /*self*/, PyObject* args)
     }
     PyBuffer_Release(&out_view);
     Py_RETURN_NONE;
+}
+
+PyObject* py_geos_layer_contains_xy_batch_c(PyObject* /*self*/, PyObject* args) {
+    PyObject* cap = nullptr;
+    PyObject* xs_obj = nullptr;
+    PyObject* ys_obj = nullptr;
+    PyObject* out_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOO", &cap, &xs_obj, &ys_obj, &out_obj)) {
+        return nullptr;
+    }
+    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
+    if (!idx) return nullptr;
+    ScopedBuffer xs_buf, ys_buf;
+    Py_buffer out_view{};
+    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) {
+        return nullptr;
+    }
+    if (PyObject_GetBuffer(out_obj, &out_view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) {
+        return nullptr;
+    }
+    const Py_ssize_t m = xs_buf.view.shape[0];
+    if (ys_buf.view.shape[0] != m || out_view.shape[0] != m || out_view.itemsize != 1) {
+        PyBuffer_Release(&out_view);
+        PyErr_SetString(PyExc_ValueError, "xs, ys, out uint8 length mismatch");
+        return nullptr;
+    }
+    const auto* xs = static_cast<const double*>(xs_buf.view.buf);
+    const auto* ys = static_cast<const double*>(ys_buf.view.buf);
+    auto* out = static_cast<uint8_t*>(out_view.buf);
+    if (idx->n_valid == 0) {
+        if (m > 0) std::memset(out, 0, static_cast<size_t>(m));
+        PyBuffer_Release(&out_view);
+        Py_RETURN_NONE;
+    }
+    void* ctx = g_geos.py_init_ctx();
+    thread_local std::vector<Py_ssize_t> cands;
+    for (Py_ssize_t k = 0; k < m; ++k) {
+        const double x = xs[k], y = ys[k];
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            out[k] = 0;
+            continue;
+        }
+        layer_collect_point_candidates(ctx, idx, x, y, cands);
+        uint8_t hit = 0;
+        for (Py_ssize_t ci : cands) {
+            if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
+                hit = 1;
+                break;
+            }
+        }
+        out[k] = hit;
+    }
+    PyBuffer_Release(&out_view);
+    Py_RETURN_NONE;
+}
+
+PyObject* py_geos_layer_containing_indices_xy_batch_c(PyObject* /*self*/, PyObject* args) {
+    PyObject* cap = nullptr;
+    PyObject* xs_obj = nullptr;
+    PyObject* ys_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OOO", &cap, &xs_obj, &ys_obj)) {
+        return nullptr;
+    }
+    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
+    if (!idx) return nullptr;
+    ScopedBuffer xs_buf, ys_buf;
+    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) {
+        return nullptr;
+    }
+    const Py_ssize_t m = xs_buf.view.shape[0];
+    if (ys_buf.view.shape[0] != m) {
+        PyErr_SetString(PyExc_ValueError, "xs, ys length mismatch");
+        return nullptr;
+    }
+    PyObject* out_list = PyList_New(m);
+    if (!out_list) return nullptr;
+    void* ctx = (idx->n_valid > 0) ? g_geos.py_init_ctx() : nullptr;
+    thread_local std::vector<Py_ssize_t> cands;
+    thread_local std::vector<Py_ssize_t> hits;
+    for (Py_ssize_t k = 0; k < m; ++k) {
+        hits.clear();
+        const double x = static_cast<const double*>(xs_buf.view.buf)[k];
+        const double y = static_cast<const double*>(ys_buf.view.buf)[k];
+        if (idx->n_valid > 0 && std::isfinite(x) && std::isfinite(y)) {
+            layer_collect_point_candidates(ctx, idx, x, y, cands);
+            if (cands.size() > 1 && !idx->bvh_nodes.empty()) {
+                std::sort(cands.begin(), cands.end());
+            }
+            for (Py_ssize_t ci : cands) {
+                if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
+                    hits.push_back(ci);
+                }
+            }
+        }
+        PyObject* sub = PyList_New(static_cast<Py_ssize_t>(hits.size()));
+        if (!sub) {
+            Py_DECREF(out_list);
+            return nullptr;
+        }
+        for (size_t j = 0; j < hits.size(); ++j) {
+            PyObject* py_i = PyLong_FromSsize_t(hits[j]);
+            if (!py_i) {
+                Py_DECREF(sub);
+                Py_DECREF(out_list);
+                return nullptr;
+            }
+            PyList_SET_ITEM(sub, static_cast<Py_ssize_t>(j), py_i);
+        }
+        PyList_SET_ITEM(out_list, k, sub);
+    }
+    return out_list;
 }
 
 }  // namespace nuplan_fast

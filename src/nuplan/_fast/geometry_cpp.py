@@ -16,6 +16,8 @@ from nuplan.common.actor_state.state_representation import Point2D, StateSE2
 
 _LOAD_LOCK = threading.Lock()
 _LOADED = False
+_RAW_LOADED = False
+_RAW_MOD: Optional[ModuleType] = None
 _MOD: Optional[ModuleType] = None
 _GEOS_READY: Optional[bool] = None
 _SCIPY_USES_DE_BOOR: Optional[bool] = None
@@ -35,6 +37,28 @@ def scipy_interp1d_uses_de_boor() -> bool:
     global _SCIPY_USES_DE_BOOR
     val = _SCIPY_USES_DE_BOOR
     if val is None:
+        import importlib.util
+        import os
+        import sys
+
+        if "scipy.interpolate" not in sys.modules:
+            try:
+                spec = importlib.util.find_spec("scipy")
+                if spec is not None and spec.origin is not None:
+                    interp_py = os.path.join(os.path.dirname(spec.origin), "interpolate", "_interpolate.py")
+                    with open(interp_py, "r", encoding="utf-8") as fh:
+                        src = fh.read()
+                    idx = src.find("def _call_linear(")
+                    if idx >= 0:
+                        snippet = src[idx : idx + 1200]
+                        if "(x_hi - x_new)/(x_hi - x_lo)" in snippet or "de Boor" in snippet:
+                            _SCIPY_USES_DE_BOOR = True
+                            return True
+                        if "slope * (x_new - x_lo)" in snippet:
+                            _SCIPY_USES_DE_BOOR = False
+                            return False
+            except OSError:
+                pass
         from scipy.interpolate import interp1d
 
         x_pts = np.array([6.0, 7.5], dtype=np.float64)
@@ -47,18 +71,47 @@ def scipy_interp1d_uses_de_boor() -> bool:
     return val
 
 
+def get_fast_sim_cpp_raw() -> Optional[ModuleType]:
+    """Return ``_fast_sim_cpp`` without eagerly importing ``scipy.interpolate`` or initializing GEOS.
+
+    Intended for SQLite-only and pure-C++ callers that never depend on SciPy's ``interp1d`` slope mode.
+    """
+    if not is_fast_cpp_enabled():
+        return None
+    global _RAW_LOADED, _RAW_MOD
+    if not _RAW_LOADED:
+        with _LOAD_LOCK:
+            if not _RAW_LOADED:
+                try:
+                    from nuplan._fast import _fast_sim_cpp as imported_mod  # type: ignore[attr-defined]
+
+                    _RAW_MOD = imported_mod
+                except ImportError:
+                    _RAW_MOD = None
+                _RAW_LOADED = True
+    return _RAW_MOD
+
+
 def get_fast_sim_cpp() -> Optional[ModuleType]:
     """Return the compiled ``_fast_sim_cpp`` extension if available and enabled, else ``None``."""
     if not is_fast_cpp_enabled():
         return None
-    global _LOADED, _MOD, _GEOS_READY
+    global _LOADED, _MOD, _GEOS_READY, _RAW_LOADED, _RAW_MOD
     if not _LOADED:
         with _LOAD_LOCK:
             if not _LOADED:
                 mod: Optional[ModuleType] = None
                 geos_ready = False
                 try:
-                    from nuplan._fast import _fast_sim_cpp as imported_mod  # type: ignore[attr-defined]
+                    if _RAW_LOADED:
+                        imported_mod = _RAW_MOD
+                        if imported_mod is None:
+                            raise ImportError("_fast_sim_cpp unavailable")
+                    else:
+                        from nuplan._fast import _fast_sim_cpp as imported_mod  # type: ignore[attr-defined]
+
+                        _RAW_MOD = imported_mod
+                        _RAW_LOADED = True
 
                     fn = getattr(imported_mod, "geos_bridge_available", None)
                     geos_ready = bool(fn()) if fn is not None else False

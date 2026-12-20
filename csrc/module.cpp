@@ -1142,6 +1142,10 @@ NB_MODULE(_fast_sim_cpp, m) {
           "Fast C++20 nearest (index, distance) point query on a GeosLayerIndex.");
     m.def("geos_layer_distances_xy_batch_c", &call_legacy<py_geos_layer_distances_xy_batch_c>,
           "Batch C++20 nearest-geometry distance query for float64 (xs, ys) arrays on a GeosLayerIndex.");
+    m.def("geos_layer_contains_xy_batch_c", &call_legacy<py_geos_layer_contains_xy_batch_c>,
+          "Batch C++20 point-in-layer containment query for float64 (xs, ys) arrays into uint8 buffer.");
+    m.def("geos_layer_containing_indices_xy_batch_c", &call_legacy<py_geos_layer_containing_indices_xy_batch_c>,
+          "Batch C++20 sorted containing geometry indices query for float64 (xs, ys) arrays.");
     m.def("corridor_query_nearest_geos", &call_legacy<py_corridor_query_nearest_geos>,
           "End-to-end C++20 corridor prefilter + lazy GEOS materialization + exact nearest query.");
     m.def("corridor_query_nearest_path_geos", &call_legacy<py_corridor_query_nearest_path_geos>,

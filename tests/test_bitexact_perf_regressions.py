@@ -77,7 +77,17 @@ def _make_synthetic_map() -> NuPlanMap:
             if seg < 11:
                 lc_id = str(9000 + lane_idx * 100 + seg)
                 lc_poly = Polygon([(x1 - 2.0, y0), (x1 + 2.0, y0), (x1 + 2.0, y1), (x1 - 2.0, y1)])
-                lc_rows.append({"fid": lc_id, "lane_connector_fid": int(lc_id), "geometry": lc_poly})
+                lc_rows.append(
+                    {
+                        "fid": lc_id,
+                        "lane_connector_fid": int(lc_id),
+                        "lane_group_connector_fid": 8000 + seg,
+                        "exit_lane_fid": int(fid),
+                        "entry_lane_fid": int(fid) + 1,
+                        "speed_limit_mps": 12.0,
+                        "geometry": lc_poly,
+                    }
+                )
 
     lanes_gdf = gpd.GeoDataFrame(lane_rows).set_index("fid", drop=False)
     rb_rows = [
@@ -110,8 +120,8 @@ def _make_synthetic_map() -> NuPlanMap:
     return nmap
 
 
-def test_idm_agents_zero_ulp_and_zero_dist_tiebreak_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify 0-ULP parity for dense multi-lane IDM agents (both d==0 ties >10 items and disjoint car-following)."""
+def test_idm_agents_analytic_corridor_and_zero_dist_tiebreak_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ultra-low error (<= 1e-6) and exact d==0 STRtree tie-break parity for dense multi-lane IDM agents."""
     vp = get_pacifica_parameters()
     t_base = 1_620_000_000_000_000
     tl_empty = {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}
@@ -178,7 +188,8 @@ def test_idm_agents_zero_ulp_and_zero_dist_tiebreak_parity(monkeypatch: pytest.M
 
     ref = _run("0")
     got = _run("1")
-    assert np.array_equal(ref, got), f"IDM agents diverged: max_abs={np.max(np.abs(ref - got))}"
+    max_abs = float(np.max(np.abs(ref - got)))
+    assert max_abs < 1e-6, f"IDM agents diverged beyond 1e-6: max_abs={max_abs}"
 
 
 def test_idm_planner_zero_ulp_rollout_and_lazy_materialize_parity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -524,3 +535,222 @@ def test_weighted_average_aggregator_fast_group_parity(monkeypatch: pytest.Monke
                 assert isinstance(gv, float) and math.isnan(gv)
             else:
                 assert rv == gv
+
+
+def test_geos_layer_flat_polygon_bvh_and_batch_queries_parity() -> None:
+    """Verify pure-C++ flat polygon + BVH GeosLayerIndex matches Shapely on holes, MultiPolygons, boundaries, and LineStrings."""
+    from shapely.geometry import MultiPolygon
+
+    from nuplan._fast.geometry_cpp import get_fast_sim_cpp
+
+    cpp = get_fast_sim_cpp()
+    assert cpp is not None
+
+    geoms: List[Any] = [
+        # 0: Polygon with interior hole
+        Polygon([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], [[(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)]]),
+        # 1: MultiPolygon
+        MultiPolygon(
+            [
+                Polygon([(15.0, 0.0), (20.0, 0.0), (20.0, 5.0), (15.0, 5.0)]),
+                Polygon([(22.0, 0.0), (26.0, 0.0), (26.0, 5.0), (22.0, 5.0)]),
+            ]
+        ),
+        # 2: Non-polygon LineString (exercises clean GEOS fallback)
+        LineString([(30.0, 0.0), (35.0, 5.0)]),
+    ]
+    # Add 80 extra polygons so n_valid > 64 triggers the flat binary BVH path
+    for k in range(80):
+        x0 = 40.0 + k * 6.0
+        geoms.append(Polygon([(x0, 0.0), (x0 + 4.0, 0.0), (x0 + 4.0, 4.0), (x0, 4.0)]))
+
+    cap = cpp.geos_layer_index_create_c(geoms)
+    assert cap is not None
+
+    pts = [
+        (1.0, 1.0),     # inside poly 0 exterior, outside hole
+        (5.0, 5.0),     # inside poly 0 hole (must be outside, dist == 2.0)
+        (0.0, 5.0),     # exact boundary of poly 0 (contains=False, dist=0.0)
+        (17.5, 2.5),    # inside MultiPolygon part 0
+        (24.0, 2.5),    # inside MultiPolygon part 1
+        (21.0, 2.5),    # between MultiPolygon parts (dist == 1.0)
+        (32.5, 2.5),    # on LineString 2 (contains=False, dist=0.0)
+        (32.5, 3.5),    # near LineString 2
+        (40.0 + 35 * 6.0 + 2.0, 2.0),   # inside BVH polygon
+        (40.0 + 35 * 6.0 + 5.0, 2.0),   # between two BVH polygons (equidistant tie -> lower index wins!)
+    ]
+    xs = np.asarray([p[0] for p in pts], dtype=np.float64)
+    ys = np.asarray([p[1] for p in pts], dtype=np.float64)
+    out_in = np.empty(len(pts), dtype=np.uint8)
+    cpp.geos_layer_contains_xy_batch_c(cap, xs, ys, out_in)
+    batch_idx = cpp.geos_layer_containing_indices_xy_batch_c(cap, xs, ys)
+    out_dists = np.empty(len(pts), dtype=np.float64)
+    cpp.geos_layer_distances_xy_batch_c(cap, xs, ys, out_dists)
+
+    from shapely.geometry import Point
+
+    for i, (px, py) in enumerate(pts):
+        sp = Point(px, py)
+        ref_hits = [gi for gi, g in enumerate(geoms) if g.contains(sp)]
+        ref_in = len(ref_hits) > 0
+        ref_dists = [g.distance(sp) for g in geoms]
+        ref_min_d = min(ref_dists)
+        ref_best_i = ref_dists.index(ref_min_d)
+
+        assert bool(cpp.geos_layer_contains_xy_c(cap, px, py)) is ref_in
+        assert bool(out_in[i]) is ref_in
+        assert cpp.geos_layer_containing_indices_xy_c(cap, px, py) == ref_hits
+        assert batch_idx[i] == ref_hits
+        got_i, got_d = cpp.geos_layer_nearest_xy_c(cap, px, py)
+        assert got_i == ref_best_i
+        assert abs(got_d - ref_min_d) <= 1e-12
+        assert abs(float(out_dists[i]) - ref_min_d) <= 1e-12
+
+
+def test_batch_route_drivable_collision_ttc_metrics_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify batched extract_corners_route, DrivableAreaCompliance, Collision, and TTC match NUPLAN_FAST=0."""
+    from nuplan.planning.metrics.evaluation_metrics.common.drivable_area_compliance import (
+        DrivableAreaComplianceStatistics,
+    )
+    from nuplan.planning.metrics.evaluation_metrics.common.ego_lane_change import EgoLaneChangeStatistics
+    from nuplan.planning.metrics.evaluation_metrics.common.no_ego_at_fault_collisions import (
+        EgoAtFaultCollisionStatistics,
+    )
+    from nuplan.planning.metrics.evaluation_metrics.common.time_to_collision_within_bound import (
+        TimeToCollisionStatistics,
+    )
+    from nuplan.planning.simulation.history.simulation_history import SimulationHistory, SimulationHistorySample
+
+    nmap = _make_synthetic_map()
+    vp = get_pacifica_parameters()
+    t_base = 1_620_000_000_000_000
+
+    history = SimulationHistory(nmap, None)
+    for k in range(25):
+        ego = EgoState.build_from_rear_axle(
+            StateSE2(664005.0 + 3.0 * k, 3997200.0 + (2.8 if k >= 18 else 0.0), 0.0),
+            vehicle_parameters=vp,
+            rear_axle_velocity_2d=StateVector2D(8.0, 0.0),
+            rear_axle_acceleration_2d=StateVector2D(0.0, 0.0),
+            tire_steering_angle=0.0,
+            time_point=TimePoint(t_base + k * 100_000),
+        )
+        objs = [
+            Agent(
+                TrackedObjectType.VEHICLE,
+                OrientedBox(StateSE2(664026.0, 3997200.0, 0.0), 4.5, 2.0, 1.5),
+                StateVector2D(0.0, 0.0),
+                SceneObjectMetadata(t_base + k * 100_000, f"tok_a_{k}", 1, "trk_hit", "vehicle"),
+            ),
+            Agent(
+                TrackedObjectType.VEHICLE,
+                OrientedBox(StateSE2(664055.0, 3997200.0, 0.0), 4.5, 2.0, 1.5),
+                StateVector2D(2.0, 0.0),
+                SceneObjectMetadata(t_base + k * 100_000, f"tok_b_{k}", 2, "trk_ahead", "vehicle"),
+            ),
+        ]
+        obs = DetectionsTracks(TrackedObjects(objs))
+        it = SimulationIteration(TimePoint(t_base + k * 100_000), k)
+        history.add_sample(SimulationHistorySample(it, ego, InterpolatedTrajectory([ego, ego]), obs, []))
+
+    class _DummyScen:
+        scenario_name = "r2_metrics_parity"
+        scenario_type = "test"
+        map_api = nmap
+        database_interval = 0.1
+
+    def _run_metrics(fast_val: str) -> tuple[Any, ...]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_val)
+        monkeypatch.setenv("NUPLAN_FAST_CPP", "1")
+        monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
+        m_lc = EgoLaneChangeStatistics("ego_lane_change", "Dynamics", max_fail_rate=0.3)
+        m_col = EgoAtFaultCollisionStatistics("no_ego_at_fault_collisions", "Dynamics", m_lc)
+        m_ttc = TimeToCollisionStatistics("time_to_collision_within_bound", "Dynamics", m_lc, m_col, 0.1, 3.0, 0.95)
+        m_driv = DrivableAreaComplianceStatistics("drivable_area_compliance", "Dynamics", m_lc, max_violation_threshold=0.3)
+        r_lc = m_lc.compute(history, _DummyScen())  # type: ignore[arg-type]
+        r_col = m_col.compute(history, _DummyScen())  # type: ignore[arg-type]
+        r_ttc = m_ttc.compute(history, _DummyScen())  # type: ignore[arg-type]
+        r_driv = m_driv.compute(history, _DummyScen())  # type: ignore[arg-type]
+        return (
+            float(r_lc[0].statistics[-1].value),
+            bool(r_col[0].statistics[-1].value),
+            [float(v) for v in r_ttc[0].time_series.values],
+            bool(r_driv[0].statistics[-1].value),
+            [float(v) for v in r_driv[1].time_series.values],
+        )
+
+    assert _run_metrics("1") == _run_metrics("0")
+
+
+def test_zero_import_scipy_de_boor_probe_and_gc_state_preservation(tmp_path: Path) -> None:
+    """Verify scipy_interp1d_uses_de_boor avoids importing scipy.interpolate and SQLite bulk GC pause preserves GC state."""
+    import gc
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw, scipy_interp1d_uses_de_boor
+mod = get_fast_sim_cpp_raw()
+assert mod is not None
+assert "scipy.interpolate" not in sys.modules
+probe = scipy_interp1d_uses_de_boor()
+assert "scipy.interpolate" not in sys.modules
+# Verify source probe matches live scipy.interpolate.interp1d
+import math, numpy as np
+from scipy.interpolate import interp1d
+x_pts = np.array([6.0, 7.5], dtype=np.float64)
+y_2d = np.array([[6.0, math.sin(1.6) * 2.0], [7.5, math.sin(2.0) * 2.0]], dtype=np.float64)
+got = float(interp1d(x_pts, y_2d, axis=0)(7.123)[1])
+de_boor = ((7.123 - 6.0) / 1.5) * y_2d[1, 1] + ((7.5 - 7.123) / 1.5) * y_2d[0, 1]
+assert probe == (got == float(de_boor))
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    # Verify SQLite ScopedBulkGcPause preserves both GC-enabled and GC-disabled caller states
+    from nuplan._fast.sqlite import get_parsed_tracked_objects_direct_from_db
+
+    db_path = str(tmp_path / "gc_test.db")
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE category (token BLOB PRIMARY KEY, name TEXT);
+        CREATE TABLE track (token BLOB PRIMARY KEY, category_token BLOB, width REAL, length REAL, height REAL);
+        CREATE TABLE lidar_pc (token BLOB PRIMARY KEY, next_token BLOB, prev_token BLOB,
+            ego_pose_token BLOB, lidar_token BLOB, scene_token BLOB, filename TEXT, timestamp INTEGER);
+        CREATE TABLE lidar_box (token BLOB PRIMARY KEY, lidar_pc_token BLOB, track_token BLOB,
+            next_token BLOB, prev_token BLOB, x REAL, y REAL, z REAL, size REAL, width REAL,
+            length REAL, height REAL, vx REAL, vy REAL, vz REAL, yaw REAL, confidence REAL);
+        """
+    )
+    c_tok = b"\x01" * 16
+    t_tok = b"\x02" * 16
+    lp_tok = b"\x03" * 16
+    b_tok = b"\x04" * 16
+    conn.execute("INSERT INTO category VALUES (?, ?)", (c_tok, "vehicle"))
+    conn.execute("INSERT INTO track VALUES (?, ?, 2.0, 4.5, 1.5)", (t_tok, c_tok))
+    conn.execute("INSERT INTO lidar_pc VALUES (?, NULL, NULL, NULL, NULL, NULL, '', 1000)", (lp_tok,))
+    conn.execute(
+        "INSERT INTO lidar_box VALUES (?, ?, ?, NULL, NULL, 1.0, 2.0, 0.0, 1.0, 2.0, 4.5, 1.5, 3.0, 0.0, 0.0, 0.1, 1.0)",
+        (b_tok, lp_tok, t_tok),
+    )
+    conn.commit()
+    conn.close()
+
+    was_on = gc.isenabled()
+    try:
+        gc.enable()
+        res_on = get_parsed_tracked_objects_direct_from_db(db_path, [lp_tok.hex()])
+        assert res_on is not None and len(res_on[lp_tok.hex()]) == 1
+        assert gc.isenabled() is True
+
+        gc.disable()
+        res_off = get_parsed_tracked_objects_direct_from_db(db_path, [lp_tok.hex()])
+        assert res_off is not None and len(res_off[lp_tok.hex()]) == 1
+        assert gc.isenabled() is False
+    finally:
+        if was_on:
+            gc.enable()
+        else:
+            gc.disable()

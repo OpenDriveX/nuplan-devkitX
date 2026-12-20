@@ -164,5 +164,7 @@ PyObject* py_geos_layer_contains_xy_c(PyObject* self, PyObject* args);
 PyObject* py_geos_layer_containing_indices_xy_c(PyObject* self, PyObject* args);
 PyObject* py_geos_layer_nearest_xy_c(PyObject* self, PyObject* args);
 PyObject* py_geos_layer_distances_xy_batch_c(PyObject* self, PyObject* args);
+PyObject* py_geos_layer_contains_xy_batch_c(PyObject* self, PyObject* args);
+PyObject* py_geos_layer_containing_indices_xy_batch_c(PyObject* self, PyObject* args);
 
 }  // namespace nuplan_fast

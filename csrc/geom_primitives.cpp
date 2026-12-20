@@ -1021,24 +1021,14 @@ PyObject* py_find_new_collisions_algo_c(PyObject* /*self*/, PyObject* args) {
 
     for (Py_ssize_t i = 0; i < n_objs; ++i) {
         PyObject* obj = items[i];
-        PyObject* meta = PyObject_GetAttr(obj, g_geos.str_metadata);
-        if (!meta) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
-        PyObject* tok = PyObject_GetAttr(meta, g_geos.str_track_token);
-        Py_DECREF(meta);
-        if (!tok) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
-        const int is_col = PySet_Contains(collided_set, tok);
-        if (is_col < 0) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
-        if (is_col > 0) { Py_DECREF(tok); continue; }
-
         PyObject* box = PyObject_GetAttr(obj, g_geos.str_box);
-        if (!box) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+        if (!box) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
         double tx = 0.0, ty = 0.0, th = 0.0, tw = 0.0, tl = 0.0;
         const bool ok_box = read_oriented_box(box, tx, ty, th, tw, tl);
         Py_DECREF(box);
-        if (!ok_box) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+        if (!ok_box) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
         if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(th) ||
             !std::isfinite(tw) || !std::isfinite(tl)) [[unlikely]] {
-            Py_DECREF(tok);
             continue;
         }
 
@@ -1049,24 +1039,34 @@ PyObject* py_find_new_collisions_algo_c(PyObject* /*self*/, PyObject* args) {
         const double r_bound_sq = r_bound * r_bound;
         const double d_sq = ddx * ddx + ddy * ddy;
         if (!(std::fabs(ddx) <= r_bound && std::fabs(ddy) <= r_bound) ||
-            (std::isfinite(r_bound_sq) && std::isfinite(d_sq) ? !(d_sq <= r_bound_sq) : !(std::hypot(ddx, ddy) <= r_bound))) {
-            Py_DECREF(tok);
+            (std::isfinite(r_bound_sq) && std::isfinite(d_sq) ? !(d_sq <= r_bound_sq) : !(std::hypot(ddx, ddy) <= r_bound))) [[likely]] {
             continue;
         }
-        if (obb_fast_intersects(ex, ey, uex, uey, hxe, hye, tx, ty, std::cos(th), std::sin(th), 0.5 * atl, 0.5 * atw)) {
-            PyObject* pair = PyTuple_New(2);
-            if (!pair) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
-            PyTuple_SET_ITEM(pair, 0, tok);
-            Py_INCREF(obj);
-            PyTuple_SET_ITEM(pair, 1, obj);
-            if (PyList_Append(hits, pair) != 0) {
-                Py_DECREF(pair); Py_DECREF(hits); Py_DECREF(fast_seq);
-                return nullptr;
-            }
-            Py_DECREF(pair);
-        } else {
-            Py_DECREF(tok);
+        if (!obb_fast_intersects(ex, ey, uex, uey, hxe, hye, tx, ty, std::cos(th), std::sin(th), 0.5 * atl, 0.5 * atw)) {
+            continue;
         }
+
+        // Only read metadata/track_token and probe collided_set for actual OBB collisions (~0.01% of boxes!)
+        PyObject* meta = PyObject_GetAttr(obj, g_geos.str_metadata);
+        if (!meta) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+        PyObject* tok = PyObject_GetAttr(meta, g_geos.str_track_token);
+        Py_DECREF(meta);
+        if (!tok) { Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+        if (PySet_GET_SIZE(collided_set) > 0) {
+            const int is_col = PySet_Contains(collided_set, tok);
+            if (is_col < 0) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+            if (is_col > 0) { Py_DECREF(tok); continue; }
+        }
+        PyObject* pair = PyTuple_New(2);
+        if (!pair) { Py_DECREF(tok); Py_DECREF(hits); Py_DECREF(fast_seq); return nullptr; }
+        PyTuple_SET_ITEM(pair, 0, tok);
+        Py_INCREF(obj);
+        PyTuple_SET_ITEM(pair, 1, obj);
+        if (PyList_Append(hits, pair) != 0) {
+            Py_DECREF(pair); Py_DECREF(hits); Py_DECREF(fast_seq);
+            return nullptr;
+        }
+        Py_DECREF(pair);
     }
     Py_DECREF(fast_seq);
     return hits;
@@ -1128,19 +1128,13 @@ PyObject* py_compute_ttc_frame_algo_c(PyObject* /*self*/, PyObject* args) {
     PyObject** items = PySequence_Fast_ITEMS(fast_seq);
 
     Py_ssize_t best_step_idx = n_steps;
+    const bool has_collided = (PySet_GET_SIZE(collided_set) > 0);
+    auto* agent_tp = PyType_Check(agent_cls) ? reinterpret_cast<PyTypeObject*>(agent_cls) : nullptr;
+    static PyTypeObject* s_vec_tp = nullptr;
+    static Py_ssize_t s_vec_ox = -1, s_vec_oy = -1;
 
     for (Py_ssize_t i = 0; i < n_objs; ++i) {
         PyObject* obj = items[i];
-        PyObject* meta = PyObject_GetAttr(obj, g_geos.str_metadata);
-        if (!meta) { Py_DECREF(fast_seq); return nullptr; }
-        PyObject* tok = PyObject_GetAttr(meta, g_geos.str_track_token);
-        Py_DECREF(meta);
-        if (!tok) { Py_DECREF(fast_seq); return nullptr; }
-        const int is_collided = PySet_Contains(collided_set, tok);
-        Py_DECREF(tok);
-        if (is_collided < 0) { Py_DECREF(fast_seq); return nullptr; }
-        if (is_collided > 0) continue;
-
         PyObject* box = PyObject_GetAttr(obj, g_geos.str_box);
         if (!box) { Py_DECREF(fast_seq); return nullptr; }
         double tx = 0.0, ty = 0.0, th = 0.0, tw = 0.0, tl = 0.0;
@@ -1187,17 +1181,68 @@ PyObject* py_compute_ttc_frame_algo_c(PyObject* /*self*/, PyObject* args) {
         }
         if (!keep) continue;
 
+        // Check collided_set only for angle-passing tracks when collided_set is non-empty!
+        if (has_collided) {
+            PyObject* meta = PyObject_GetAttr(obj, g_geos.str_metadata);
+            if (!meta) { Py_DECREF(fast_seq); return nullptr; }
+            PyObject* tok = PyObject_GetAttr(meta, g_geos.str_track_token);
+            Py_DECREF(meta);
+            if (!tok) { Py_DECREF(fast_seq); return nullptr; }
+            const int is_collided = PySet_Contains(collided_set, tok);
+            Py_DECREF(tok);
+            if (is_collided < 0) { Py_DECREF(fast_seq); return nullptr; }
+            if (is_collided > 0) continue;
+        }
+
         double tspd = 0.0;
-        if (PyObject_IsInstance(obj, agent_cls) == 1) {
+        const bool is_ag = (agent_tp != nullptr && Py_TYPE(obj) == agent_tp) || (PyObject_IsInstance(obj, agent_cls) == 1);
+        if (is_ag) {
             PyObject* vel = PyObject_GetAttr(obj, g_geos.str_velocity);
             if (!vel) { Py_DECREF(fast_seq); return nullptr; }
-            PyObject* ovx = PyObject_GetAttr(vel, g_geos.str_ux);
-            PyObject* ovy = PyObject_GetAttr(vel, g_geos.str_uy);
-            Py_DECREF(vel);
-            if (!ovx || !ovy) { Py_XDECREF(ovx); Py_XDECREF(ovy); Py_DECREF(fast_seq); return nullptr; }
-            const double vx = PyFloat_AsDouble(ovx);
-            const double vy = PyFloat_AsDouble(ovy);
-            Py_DECREF(ovx); Py_DECREF(ovy);
+            double vx = 0.0, vy = 0.0;
+            bool got_v = false;
+#if defined(Py_T_OBJECT_EX)
+            PyTypeObject* vtp = Py_TYPE(vel);
+            if (s_vec_tp == nullptr) {
+                auto probe_v = [&](PyObject* attr) noexcept -> Py_ssize_t {
+                    PyObject* d = PyObject_GetAttr(reinterpret_cast<PyObject*>(vtp), attr);
+                    if (!d) { PyErr_Clear(); return -1; }
+                    Py_ssize_t off = -1;
+                    if (Py_TYPE(d) == &PyMemberDescr_Type) {
+                        const auto* md = reinterpret_cast<const PyMemberDescrObject*>(d);
+                        if (md->d_member && md->d_member->type == Py_T_OBJECT_EX && md->d_member->flags == 0 && md->d_member->offset > 0) {
+                            off = md->d_member->offset;
+                        }
+                    }
+                    Py_DECREF(d);
+                    return off;
+                };
+                const Py_ssize_t ox = probe_v(g_geos.str_ux);
+                const Py_ssize_t oy = probe_v(g_geos.str_uy);
+                if (ox > 0 && oy > 0) { s_vec_tp = vtp; s_vec_ox = ox; s_vec_oy = oy; }
+            }
+            if (vtp == s_vec_tp && s_vec_tp != nullptr) [[likely]] {
+                PyObject* ovx = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(vel) + s_vec_ox);
+                PyObject* ovy = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(vel) + s_vec_oy);
+                if (ovx && ovy) [[likely]] {
+                    vx = PyFloat_CheckExact(ovx) ? PyFloat_AS_DOUBLE(ovx) : PyFloat_AsDouble(ovx);
+                    vy = PyFloat_CheckExact(ovy) ? PyFloat_AS_DOUBLE(ovy) : PyFloat_AsDouble(ovy);
+                    Py_DECREF(vel);
+                    if (PyErr_Occurred()) { Py_DECREF(fast_seq); return nullptr; }
+                    got_v = true;
+                }
+            }
+#endif
+            if (!got_v) {
+                PyObject* ovx = PyObject_GetAttr(vel, g_geos.str_ux);
+                PyObject* ovy = PyObject_GetAttr(vel, g_geos.str_uy);
+                Py_DECREF(vel);
+                if (!ovx || !ovy) { Py_XDECREF(ovx); Py_XDECREF(ovy); Py_DECREF(fast_seq); return nullptr; }
+                vx = PyFloat_AsDouble(ovx);
+                vy = PyFloat_AsDouble(ovy);
+                Py_DECREF(ovx); Py_DECREF(ovy);
+                if (PyErr_Occurred()) { Py_DECREF(fast_seq); return nullptr; }
+            }
             if (!std::isfinite(vx) || !std::isfinite(vy)) [[unlikely]] {
                 continue;
             }

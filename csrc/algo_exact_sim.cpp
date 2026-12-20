@@ -868,6 +868,85 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
     bool needs_unwrap = false;
     double prev_h = 0.0;
 
+    static PyTypeObject* s_tp_tp = nullptr;
+    static Py_ssize_t s_tp_off = -1;
+    static PyTypeObject* s_se2_tp = nullptr;
+    static Py_ssize_t s_se2_ox = -1, s_se2_oy = -1, s_se2_oh = -1;
+    static PyTypeObject* s_vec_tp = nullptr;
+    static Py_ssize_t s_vec_ox = -1, s_vec_oy = -1;
+
+    auto probe_slot = [](PyTypeObject* tp, PyObject* attr) noexcept -> Py_ssize_t {
+#if defined(Py_T_OBJECT_EX)
+        PyObject* d = PyObject_GetAttr(reinterpret_cast<PyObject*>(tp), attr);
+        if (!d) { PyErr_Clear(); return -1; }
+        Py_ssize_t off = -1;
+        if (Py_TYPE(d) == &PyMemberDescr_Type) {
+            const auto* md = reinterpret_cast<const PyMemberDescrObject*>(d);
+            if (md->d_member && md->d_member->type == Py_T_OBJECT_EX && md->d_member->flags == 0 && md->d_member->offset > 0) {
+                off = md->d_member->offset;
+            }
+        }
+        Py_DECREF(d);
+        return off;
+#else
+        (void)tp; (void)attr;
+        return -1;
+#endif
+    };
+    auto to_f64 = [](PyObject* o, double& out) noexcept -> bool {
+        if (PyFloat_CheckExact(o)) [[likely]] {
+            out = PyFloat_AS_DOUBLE(o);
+            return true;
+        }
+        out = PyFloat_AsDouble(o);
+        return !(out == -1.0 && PyErr_Occurred());
+    };
+    auto read_se2_fast = [&](PyObject* obj, double& ox, double& oy, double& oh) noexcept -> bool {
+        PyTypeObject* tp = Py_TYPE(obj);
+        if (s_se2_tp == nullptr) {
+            const Py_ssize_t a = probe_slot(tp, g_geos.str_x);
+            const Py_ssize_t b = probe_slot(tp, g_geos.str_y);
+            const Py_ssize_t c = probe_slot(tp, g_geos.str_heading);
+            if (a > 0 && b > 0 && c > 0) { s_se2_tp = tp; s_se2_ox = a; s_se2_oy = b; s_se2_oh = c; }
+        }
+        if (tp == s_se2_tp && s_se2_tp != nullptr) [[likely]] {
+            PyObject* vx = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(obj) + s_se2_ox);
+            PyObject* vy = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(obj) + s_se2_oy);
+            PyObject* vh = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(obj) + s_se2_oh);
+            if (vx && vy && vh) [[likely]] {
+                return to_f64(vx, ox) && to_f64(vy, oy) && to_f64(vh, oh);
+            }
+        }
+        PyObject* px = PyObject_GetAttr(obj, g_geos.str_x);
+        PyObject* py = px ? PyObject_GetAttr(obj, g_geos.str_y) : nullptr;
+        PyObject* ph = py ? PyObject_GetAttr(obj, g_geos.str_heading) : nullptr;
+        if (!px || !py || !ph) { Py_XDECREF(px); Py_XDECREF(py); Py_XDECREF(ph); return false; }
+        const bool ok = to_f64(px, ox) && to_f64(py, oy) && to_f64(ph, oh);
+        Py_DECREF(px); Py_DECREF(py); Py_DECREF(ph);
+        return ok;
+    };
+    auto read_vec_fast = [&](PyObject* obj, double& ox, double& oy) noexcept -> bool {
+        PyTypeObject* tp = Py_TYPE(obj);
+        if (s_vec_tp == nullptr) {
+            const Py_ssize_t a = probe_slot(tp, g_geos.str_ux);
+            const Py_ssize_t b = probe_slot(tp, g_geos.str_uy);
+            if (a > 0 && b > 0) { s_vec_tp = tp; s_vec_ox = a; s_vec_oy = b; }
+        }
+        if (tp == s_vec_tp && s_vec_tp != nullptr) [[likely]] {
+            PyObject* vx = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(obj) + s_vec_ox);
+            PyObject* vy = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(obj) + s_vec_oy);
+            if (vx && vy) [[likely]] {
+                return to_f64(vx, ox) && to_f64(vy, oy);
+            }
+        }
+        PyObject* px = PyObject_GetAttr(obj, g_geos.str_ux);
+        PyObject* py = px ? PyObject_GetAttr(obj, g_geos.str_uy) : nullptr;
+        if (!px || !py) { Py_XDECREF(px); Py_XDECREF(py); return false; }
+        const bool ok = to_f64(px, ox) && to_f64(py, oy);
+        Py_DECREF(px); Py_DECREF(py);
+        return ok;
+    };
+
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* pt = items[i];
         if (ego_tp != nullptr && Py_TYPE(pt) != ego_tp) [[unlikely]] {
@@ -882,12 +961,29 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
         }
         PyObject* tp = PyObject_GetAttr(pt, g_geos.str_time_point);
         if (!tp) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
-        PyObject* t_obj = PyObject_GetAttr(tp, g_geos.str_time_us);
+        PyObject* t_obj = nullptr;
+        if (s_tp_tp == nullptr) {
+            const Py_ssize_t o = probe_slot(Py_TYPE(tp), g_geos.str_time_us);
+            if (o > 0) { s_tp_tp = Py_TYPE(tp); s_tp_off = o; }
+        }
+        if (Py_TYPE(tp) == s_tp_tp && s_tp_tp != nullptr) [[likely]] {
+            t_obj = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(tp) + s_tp_off);
+            Py_XINCREF(t_obj);
+        }
+        if (!t_obj) {
+            t_obj = PyObject_GetAttr(tp, g_geos.str_time_us);
+        }
         Py_DECREF(tp);
         if (!t_obj) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
         const long long t_us = PyLong_AsLongLong(t_obj);
-        Py_DECREF(t_obj);
-        if (t_us == -1 && PyErr_Occurred()) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
+        if (t_us == -1 && PyErr_Occurred()) { Py_DECREF(t_obj); Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
+        // Reuse exact PyLong object directly in times_list (zero PyLong_FromLongLong allocation!)
+        PyObject* t_py = PyLong_CheckExact(t_obj) ? t_obj : PyLong_FromLongLong(t_us);
+        if (t_py != t_obj) {
+            Py_DECREF(t_obj);
+            if (!t_py) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
+        }
+        PyList_SET_ITEM(times_list, i, t_py);
 
         PyObject* cf = PyObject_GetAttr(pt, g_geos.str_car_footprint);
         if (!cf) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
@@ -902,7 +998,6 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
                 ra_borrowed = PyDict_GetItem(*dptr, g_geos.str_rear_axle);
             }
             if (ra_borrowed == nullptr) {
-                // Compute bit-exact algo_exact rear_axle directly from cf._center & cf._vehicle_parameters (zero @property call!)
                 PyObject* center = nullptr;
                 PyObject* vp = nullptr;
 #if PY_VERSION_HEX >= 0x030D0000
@@ -914,27 +1009,17 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
                 if (center && vp) {
 #endif
                     PyObject* or_obj = PyObject_GetAttr(vp, s_rear_axle_to_center);
-                    PyObject* ocx = or_obj ? PyObject_GetAttr(center, g_geos.str_x) : nullptr;
-                    PyObject* ocy = ocx ? PyObject_GetAttr(center, g_geos.str_y) : nullptr;
-                    PyObject* och = ocy ? PyObject_GetAttr(center, g_geos.str_heading) : nullptr;
-                    if (or_obj && ocx && ocy && och) {
-                        const double r = PyFloat_AsDouble(or_obj);
-                        const double cx = PyFloat_AsDouble(ocx);
-                        const double cy = PyFloat_AsDouble(ocy);
-                        const double ch = PyFloat_AsDouble(och);
-                        if (!PyErr_Occurred()) {
-                            const double neg_r = -r;
-                            rx = cx + neg_r * std::cos(ch);
-                            ry = cy + neg_r * std::sin(ch);
-                            rh = ch;
-                            got_ra_direct = true;
-                        } else {
-                            PyErr_Clear();
-                        }
+                    double r = 0.0, cx = 0.0, cy = 0.0, ch = 0.0;
+                    if (or_obj && to_f64(or_obj, r) && read_se2_fast(center, cx, cy, ch)) {
+                        const double neg_r = -r;
+                        rx = cx + neg_r * std::cos(ch);
+                        ry = cy + neg_r * std::sin(ch);
+                        rh = ch;
+                        got_ra_direct = true;
                     } else {
                         PyErr_Clear();
                     }
-                    Py_XDECREF(or_obj); Py_XDECREF(ocx); Py_XDECREF(ocy); Py_XDECREF(och);
+                    Py_XDECREF(or_obj);
                 } else {
                     PyErr_Clear();
                 }
@@ -962,18 +1047,11 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
                 if (!ra_owned) { Py_DECREF(cf); Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
                 ra = ra_owned;
             }
-            PyObject* ox = PyObject_GetAttr(ra, g_geos.str_x);
-            PyObject* oy = PyObject_GetAttr(ra, g_geos.str_y);
-            PyObject* oh = PyObject_GetAttr(ra, g_geos.str_heading);
+            const bool ok_ra = read_se2_fast(ra, rx, ry, rh);
             Py_XDECREF(ra_owned);
-            if (!ox || !oy || !oh) {
-                Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
+            if (!ok_ra) {
                 Py_DECREF(cf); Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
             }
-            rx = PyFloat_AsDouble(ox);
-            ry = PyFloat_AsDouble(oy);
-            rh = PyFloat_AsDouble(oh);
-            Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh);
         } else {
             Py_XDECREF(ra_owned);
         }
@@ -988,30 +1066,20 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
             Py_XDECREF(rv); Py_XDECREF(racc);
             Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
         }
-        PyObject* ovx = PyObject_GetAttr(rv, g_geos.str_ux);
-        PyObject* ovy = PyObject_GetAttr(rv, g_geos.str_uy);
-        PyObject* oax = PyObject_GetAttr(racc, g_geos.str_ux);
-        PyObject* oay = PyObject_GetAttr(racc, g_geos.str_uy);
+        double vx = 0.0, vy = 0.0, ax = 0.0, ay = 0.0, tsa = 0.0;
+        const bool ok_va = read_vec_fast(rv, vx, vy) && read_vec_fast(racc, ax, ay);
         Py_DECREF(rv); Py_DECREF(racc);
+        if (!ok_va) {
+            Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
+        }
         PyObject* otsa = PyObject_GetAttr(pt, g_geos.str_tire_steering_angle);
-        if (!ovx || !ovy || !oax || !oay || !otsa) {
-            Py_XDECREF(ovx); Py_XDECREF(ovy); Py_XDECREF(oax); Py_XDECREF(oay); Py_XDECREF(otsa);
+        if (!otsa || !to_f64(otsa, tsa)) {
+            Py_XDECREF(otsa);
             Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
         }
-        const double vx = PyFloat_AsDouble(ovx);
-        const double vy = PyFloat_AsDouble(ovy);
-        const double ax = PyFloat_AsDouble(oax);
-        const double ay = PyFloat_AsDouble(oay);
-        const double tsa = PyFloat_AsDouble(otsa);
-        Py_DECREF(ovx); Py_DECREF(ovy); Py_DECREF(oax); Py_DECREF(oay); Py_DECREF(otsa);
-        if (PyErr_Occurred()) {
-            Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
-        }
+        Py_DECREF(otsa);
 
         times_us[i] = static_cast<int64_t>(t_us);
-        PyObject* t_py = PyLong_FromLongLong(t_us);
-        if (!t_py) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
-        PyList_SET_ITEM(times_list, i, t_py);
 
         double* row = linear + 8 * i;
         row[0] = static_cast<double>(t_us);

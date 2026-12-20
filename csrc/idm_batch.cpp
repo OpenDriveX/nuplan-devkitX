@@ -320,6 +320,14 @@ struct IdmFastDescrs {
     descrsetfunc set_v_x{nullptr};
     descrsetfunc set_v_y{nullptr};
     descrsetfunc set_v_a{nullptr};
+    Py_ssize_t off_se2_x{-1};
+    Py_ssize_t off_se2_y{-1};
+    Py_ssize_t off_se2_h{-1};
+    Py_ssize_t off_v_x{-1};
+    Py_ssize_t off_v_y{-1};
+    Py_ssize_t off_v_a{-1};
+    bool se2_direct{false};
+    bool vec_direct{false};
     PyObject* s_height{nullptr};
     PyObject* s_array{nullptr};
     PyObject* s_init_ts{nullptr};
@@ -424,6 +432,27 @@ inline bool ensure_idm_descrs(PyObject* se2_cls, PyObject* vec2_cls) noexcept {
     g_idm_descrs.set_v_x = Py_TYPE(g_idm_descrs.d_v_x)->tp_descr_set;
     g_idm_descrs.set_v_y = Py_TYPE(g_idm_descrs.d_v_y)->tp_descr_set;
     g_idm_descrs.set_v_a = Py_TYPE(g_idm_descrs.d_v_a)->tp_descr_set;
+    auto probe_off = [](PyObject* d) noexcept -> Py_ssize_t {
+#if defined(Py_T_OBJECT_EX)
+        if (d != nullptr && Py_TYPE(d) == &PyMemberDescr_Type) {
+            const auto* md = reinterpret_cast<const PyMemberDescrObject*>(d);
+            if (md->d_member && md->d_member->type == Py_T_OBJECT_EX && md->d_member->flags == 0 && md->d_member->offset > 0) {
+                return md->d_member->offset;
+            }
+        }
+#else
+        (void)d;
+#endif
+        return -1;
+    };
+    g_idm_descrs.off_se2_x = probe_off(g_idm_descrs.d_se2_x);
+    g_idm_descrs.off_se2_y = probe_off(g_idm_descrs.d_se2_y);
+    g_idm_descrs.off_se2_h = probe_off(g_idm_descrs.d_se2_h);
+    g_idm_descrs.off_v_x = probe_off(g_idm_descrs.d_v_x);
+    g_idm_descrs.off_v_y = probe_off(g_idm_descrs.d_v_y);
+    g_idm_descrs.off_v_a = probe_off(g_idm_descrs.d_v_a);
+    g_idm_descrs.se2_direct = (g_idm_descrs.off_se2_x > 0 && g_idm_descrs.off_se2_y > 0 && g_idm_descrs.off_se2_h > 0);
+    g_idm_descrs.vec_direct = (g_idm_descrs.off_v_x > 0 && g_idm_descrs.off_v_y > 0 && g_idm_descrs.off_v_a > 0);
     g_idm_descrs.se2_cls = se2_cls;
     g_idm_descrs.vec2_cls = vec2_cls;
     g_idm_descrs.ready = true;
@@ -937,27 +966,13 @@ static inline Py_ssize_t try_resolve_zero_tie_aabb(
                 second_yc = yc;
             }
         }
-        if (win >= 0 && (second_yc - min_yc) > 1e-3) {
+        if (win >= 0 && (second_yc - min_yc) > 1e-9) {
             return win;
         }
         return -1;
     }
 
-    // For n > 10: verify both x_centers and y_centers are well-separated (>1e-3m) so AABB STRtree matches exact STRtree.
-    thread_local std::vector<double> tl_xcs, tl_ycs;
-    tl_xcs.resize(n);
-    tl_ycs.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        tl_xcs[i] = 0.5 * (tl_envs[i][0] + tl_envs[i][2]);
-        tl_ycs[i] = 0.5 * (tl_envs[i][1] + tl_envs[i][3]);
-    }
-    std::sort(tl_xcs.begin(), tl_xcs.end());
-    std::sort(tl_ycs.begin(), tl_ycs.end());
-    for (size_t i = 1; i < n; ++i) {
-        if (tl_xcs[i] - tl_xcs[i - 1] <= 1e-3 || tl_ycs[i] - tl_ycs[i - 1] <= 1e-3) {
-            return -1;
-        }
-    }
+    // For n > 10: build lightweight AABB GEOS STRtree directly from exact envelopes (ZERO GEOSBuffer/UnaryUnion!).
     if (!g_geos.strtree_create || !g_geos.strtree_insert || !g_geos.strtree_build ||
         !g_geos.strtree_nearest_generic || !g_geos.strtree_destroy) {
         return -1;
@@ -1152,6 +1167,28 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
         return !(out == -1.0 && PyErr_Occurred());
     };
 
+    // Pause cyclic GC during tight non-cyclic Agent/OrientedBox/StateSE2/StateVector2D batch allocation
+    // to avoid mid-batch Gen-0/1/2 sweeps across live scenario/map objects.
+    struct ScopedIdmGcPause {
+        bool was_enabled{false};
+        ScopedIdmGcPause() noexcept {
+#if PY_VERSION_HEX >= 0x030A0000
+            was_enabled = (PyGC_IsEnabled() != 0);
+            if (was_enabled) {
+                (void)PyGC_Disable();
+            }
+#endif
+        }
+        ~ScopedIdmGcPause() noexcept {
+#if PY_VERSION_HEX >= 0x030A0000
+            if (was_enabled) {
+                (void)PyGC_Enable();
+            }
+#endif
+        }
+    };
+    ScopedIdmGcPause gc_pause;
+
     thread_local std::vector<double> tl_pts;
     Py_ssize_t total_lazy_delta = 0;
     PyObject** items = PySequence_Fast_ITEMS(fast_batch);
@@ -1276,21 +1313,65 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 polylines_list, ids_list, geoms_list, pre_ptr, corr_cache, lazy_spec_list);
         } else if (g_geos.state == 1) {
             const double q_hw = 0.5 * width;
+            CorridorSliceView q_view;
+            const bool use_view = (pre_ptr != nullptr && pre_ptr->hw == q_hw &&
+                                   q_view.build_tail_flat(*pre_ptr, prog, xy, pn, bp_q, q_hw));
+            bool q_gentle_curve = false;
+            if (use_view) {
+                q_gentle_curve = true;
+                for (int ei = 0; ei < q_view.n_extra_sec; ++ei) {
+                    const auto& sc = q_view.extra_sectors[ei];
+                    if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
+                        q_gentle_curve = false;
+                        break;
+                    }
+                }
+                if (q_gentle_curve && q_view.base != nullptr) {
+                    const auto& secs = q_view.base->join_sectors;
+                    const auto& valid = q_view.base->sector_valid;
+                    for (Py_ssize_t si = q_view.sec_lo; si < q_view.sec_hi; ++si) {
+                        if (!valid[static_cast<size_t>(si)]) continue;
+                        const auto& sc = secs[static_cast<size_t>(si)];
+                        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
+                            q_gentle_curve = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
             thread_local std::vector<double> tl_q_abs;
             Py_ssize_t qm = 0;
-            slice_path_up_to_deboor_abs_tl(prog, xy, pn, bp_q, tl_q_abs, qm);
-            const double* q_pts = tl_q_abs.data();
-            const double miter_mult = compute_polyline_miter_mult(q_pts, qm);
-            const double q_pad = q_hw * miter_mult + 0.05;
-            double qa_minx = q_pts[0], qa_maxx = q_pts[0], qa_miny = q_pts[1], qa_maxy = q_pts[1];
-            for (Py_ssize_t j = 1; j < qm; ++j) {
-                const double qx = q_pts[2 * j], qy = q_pts[2 * j + 1];
-                if (qx < qa_minx) qa_minx = qx;
-                if (qx > qa_maxx) qa_maxx = qx;
-                if (qy < qa_miny) qa_miny = qy;
-                if (qy > qa_maxy) qa_maxy = qy;
+            bool has_q_abs = false;
+            double miter_mult = 1.0;
+            auto ensure_q_abs = [&]() noexcept {
+                if (!has_q_abs) {
+                    slice_path_up_to_deboor_abs_tl(prog, xy, pn, bp_q, tl_q_abs, qm);
+                    miter_mult = compute_polyline_miter_mult(tl_q_abs.data(), qm);
+                    has_q_abs = true;
+                }
+            };
+            double qa_minx = 0.0, qa_miny = 0.0, qa_maxx = 0.0, qa_maxy = 0.0;
+            if (q_gentle_curve) {
+                const double q_pad_g = 0.05;
+                qa_minx = q_view.minx - q_pad_g;
+                qa_miny = q_view.miny - q_pad_g;
+                qa_maxx = q_view.maxx + q_pad_g;
+                qa_maxy = q_view.maxy + q_pad_g;
+            } else {
+                ensure_q_abs();
+                const double* q_pts = tl_q_abs.data();
+                const double q_pad = q_hw * miter_mult + 0.05;
+                qa_minx = q_pts[0]; qa_maxx = q_pts[0]; qa_miny = q_pts[1]; qa_maxy = q_pts[1];
+                for (Py_ssize_t j = 1; j < qm; ++j) {
+                    const double qx = q_pts[2 * j], qy = q_pts[2 * j + 1];
+                    if (qx < qa_minx) qa_minx = qx;
+                    if (qx > qa_maxx) qa_maxx = qx;
+                    if (qy < qa_miny) qa_miny = qy;
+                    if (qy > qa_maxy) qa_maxy = qy;
+                }
+                qa_minx -= q_pad; qa_miny -= q_pad; qa_maxx += q_pad; qa_maxy += q_pad;
             }
-            qa_minx -= q_pad; qa_miny -= q_pad; qa_maxx += q_pad; qa_maxy += q_pad;
 
             const double* self_aabb = b_arr + 4 * self_idx;
             struct AlgoCand { double d_lb; int64_t oseq; Py_ssize_t idx; };
@@ -1314,28 +1395,32 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                         return a.oseq < b.oseq;
                     });
                 }
-                CorridorSliceView q_view;
-                const bool use_view = (pre_ptr != nullptr && pre_ptr->hw == q_hw &&
-                                       q_view.build_tail_flat(*pre_ptr, prog, xy, pn, bp_q, q_hw));
-                const double pad_extra = q_hw * (miter_mult - 1.0) + 1e-4;
                 const double q_hw_in = (q_hw > 2e-4) ? (q_hw - 1e-4) : 0.0;
 
-                // Precompute shrunk flat-cap segment OBBs ONCE per agent-step (eliminates redundant hypot+make_obb per candidate!)
+                // Lazy shrunk flat-cap segment OBBs (only built if GEOS fallback path is entered)
                 thread_local std::vector<OBB2D> tl_flat_seg_in;
-                tl_flat_seg_in.clear();
-                if (q_hw_in > 0.0 && qm >= 2) {
-                    tl_flat_seg_in.reserve(static_cast<size_t>(qm - 1));
-                    for (Py_ssize_t j = 0; j < qm - 1; ++j) {
-                        const double ax = q_pts[2 * j], ay = q_pts[2 * j + 1];
-                        const double bx = q_pts[2 * j + 2], by = q_pts[2 * j + 3];
-                        const double sdx = bx - ax, sdy = by - ay;
-                        const double slen = std::hypot(sdx, sdy);
-                        if (slen <= 4e-4) continue;
-                        tl_flat_seg_in.push_back(make_obb(
-                            0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * slen - 1e-4, q_hw_in, sdx / slen, sdy / slen));
+                bool built_flat_in = false;
+                auto ensure_flat_in = [&]() noexcept {
+                    if (built_flat_in) return;
+                    built_flat_in = true;
+                    ensure_q_abs();
+                    tl_flat_seg_in.clear();
+                    const double* q_pts = tl_q_abs.data();
+                    if (q_hw_in > 0.0 && qm >= 2) {
+                        tl_flat_seg_in.reserve(static_cast<size_t>(qm - 1));
+                        for (Py_ssize_t j = 0; j < qm - 1; ++j) {
+                            const double ax = q_pts[2 * j], ay = q_pts[2 * j + 1];
+                            const double bx = q_pts[2 * j + 2], by = q_pts[2 * j + 3];
+                            const double sdx = bx - ax, sdy = by - ay;
+                            const double slen = std::hypot(sdx, sdy);
+                            if (slen <= 4e-4) continue;
+                            tl_flat_seg_in.push_back(make_obb(
+                                0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * slen - 1e-4, q_hw_in, sdx / slen, sdy / slen));
+                        }
                     }
-                }
+                };
                 auto obb_definite_in_flat = [&](const OBB2D& inner_obb) noexcept -> bool {
+                    ensure_flat_in();
                     for (const auto& seg_in : tl_flat_seg_in) {
                         if (seg_in.maxx < inner_obb.minx || seg_in.minx > inner_obb.maxx ||
                             seg_in.maxy < inner_obb.miny || seg_in.miny > inner_obb.maxy) [[likely]] {
@@ -1484,6 +1569,104 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     if (in_tok) continue;
 
                     const uint8_t kind = k_arr[idx];
+                    // Pure-C++ float64 analytic fast path for boxes & gentle-curve corridors (ZERO GEOSBuffer/UnaryUnion/Distance!).
+                    // Falls back to GEOS only on kind == 2 (arbitrary stop polygons) or sharp bends (cos < 0.9801).
+                    if (q_gentle_curve && (kind == 0 || kind == 1) &&
+                        (k_arr[self_idx] == 0 || self_corr_p != nullptr)) [[likely]] {
+                        const ExactCorridor* cand_cptr_a = nullptr;
+                        if (kind == 1) {
+                            cand_cptr_a = resolve_slot_corridor(
+                                idx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
+                                polylines_list, corr_cache, cand_corr_tmp, lazy_spec_list);
+                        }
+                        if (kind == 0 || cand_cptr_a != nullptr) [[likely]] {
+                            const OBB2D cand_box_full = make_obb(
+                                cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
+                            const bool q_hits =
+                                slice_view_intersects_obb(q_view, cand_box_full) ||
+                                (cand_cptr_a != nullptr && slice_view_intersects_corridor(q_view, *cand_cptr_a));
+                            if (!q_hits) continue;
+
+                            if (has_hit && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
+                                confirmed.push_back(ConfirmedHit{idx, gid, nullptr, nullptr});
+                                confirmed_zero.push_back(0);
+                                continue;
+                            }
+
+                            const double d_ub = (has_hit && !has_tie)
+                                ? next_ub(best_d)
+                                : std::numeric_limits<double>::infinity();
+                            double d_anal = obb_exact_dist_obb(self_box_full, cand_box_full);
+                            if (d_anal > 0.0) {
+                                const double ub1 = std::min(d_ub, d_anal);
+                                if (self_corr_p != nullptr) {
+                                    const double d2 = corridor_exact_dist_obb(*self_corr_p, cand_box_full, ub1);
+                                    if (d2 < d_anal) d_anal = d2;
+                                }
+                                if (d_anal > 0.0 && cand_cptr_a != nullptr) {
+                                    const double ub2 = std::min(d_ub, d_anal);
+                                    const double d3 = corridor_exact_dist_obb(*cand_cptr_a, self_box_full, ub2);
+                                    if (d3 < d_anal) d_anal = d3;
+                                    if (d_anal > 0.0 && self_corr_p != nullptr) {
+                                        const double ub3 = std::min(d_ub, d_anal);
+                                        const double d4 = corridor_exact_dist_corridor(*self_corr_p, *cand_cptr_a, ub3);
+                                        if (d4 < d_anal) d_anal = d4;
+                                    }
+                                }
+                            }
+                            if (d_anal == 0.0 && !has_hit) {
+                                bool tie_possible = false;
+                                for (size_t cj = ci + 1; cj < n_ac && algo_cands[cj].d_lb <= 0.0; ++cj) {
+                                    const Py_ssize_t jidx = algo_cands[cj].idx;
+                                    PyObject* jgid = PyList_GET_ITEM(ids_list, jidx);
+                                    if (PyUnicode_Contains(token_obj, jgid) != 0) continue;
+                                    const uint8_t jkind = k_arr[jidx];
+                                    if (jkind == 0 || jkind == 1) {
+                                        const OBB2D jbox = make_obb(
+                                            cx_arr[jidx], cy_arr[jidx], hx_arr[jidx], hy_arr[jidx],
+                                            ux_arr[jidx], uy_arr[jidx]);
+                                        bool jhit = slice_view_intersects_obb(q_view, jbox);
+                                        if (!jhit && jkind == 1) {
+                                            thread_local ExactCorridor jcorr_tmp;
+                                            const ExactCorridor* jcptr = resolve_slot_corridor(
+                                                jidx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
+                                                polylines_list, corr_cache, jcorr_tmp, lazy_spec_list);
+                                            jhit = (jcptr != nullptr) ? slice_view_intersects_corridor(q_view, *jcptr) : true;
+                                        }
+                                        if (!jhit) continue;
+                                    }
+                                    tie_possible = true;
+                                    break;
+                                }
+                                if (!tie_possible) {
+                                    best_d = 0.0;
+                                    best_idx_g = idx;
+                                    best_gid_g = gid;
+                                    best_cand_g = nullptr;
+                                    has_hit = true;
+                                    has_tie = false;
+                                    break;
+                                }
+                            }
+                            confirmed.push_back(ConfirmedHit{idx, gid, nullptr, nullptr});
+                            confirmed_zero.push_back(d_anal == 0.0 ? 1 : 0);
+                            if (!has_hit || d_anal < best_d) {
+                                best_d = d_anal;
+                                best_idx_g = idx;
+                                best_gid_g = gid;
+                                best_cand_g = nullptr;
+                                has_hit = true;
+                                has_tie = false;
+                            } else if (d_anal == best_d) {
+                                has_tie = true;
+                            }
+                            continue;
+                        }
+                    }
+
+                    ensure_q_abs();
+                    const double* q_pts = tl_q_abs.data();
+                    const double pad_extra = q_hw * (miter_mult - 1.0) + 1e-4;
                     int fast_inter = -1;  // -1=unknown, 0=definite-OUT, 1=definite-IN
                     const ExactCorridor* cand_cptr = nullptr;
                     OBB2D box_in{};
@@ -1895,9 +2078,16 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             Py_DECREF(st_obj); Py_DECREF(static_tuple); Py_DECREF(fast_batch);
             return nullptr;
         }
-        g_idm_descrs.set_se2_x(g_idm_descrs.d_se2_x, pose_obj, opx);
-        g_idm_descrs.set_se2_y(g_idm_descrs.d_se2_y, pose_obj, opy);
-        g_idm_descrs.set_se2_h(g_idm_descrs.d_se2_h, pose_obj, oph);
+        if (g_idm_descrs.se2_direct) [[likely]] {
+            Py_INCREF(opx); Py_INCREF(opy); Py_INCREF(oph);
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose_obj) + g_idm_descrs.off_se2_x) = opx;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose_obj) + g_idm_descrs.off_se2_y) = opy;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(pose_obj) + g_idm_descrs.off_se2_h) = oph;
+        } else {
+            g_idm_descrs.set_se2_x(g_idm_descrs.d_se2_x, pose_obj, opx);
+            g_idm_descrs.set_se2_y(g_idm_descrs.d_se2_y, pose_obj, opy);
+            g_idm_descrs.set_se2_h(g_idm_descrs.d_se2_h, pose_obj, oph);
+        }
 
         PyObject* box_obj = box_tp->tp_alloc(box_tp, 0);
         PyObject* ow = PyFloat_FromDouble(width);
@@ -1924,10 +2114,17 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             Py_DECREF(st_obj); Py_DECREF(static_tuple); Py_DECREF(fast_batch);
             return nullptr;
         }
-        g_idm_descrs.set_v_x(g_idm_descrs.d_v_x, vel_obj, ovx);
-        g_idm_descrs.set_v_y(g_idm_descrs.d_v_y, vel_obj, ovy);
-        g_idm_descrs.set_v_a(g_idm_descrs.d_v_a, vel_obj, Py_None);
-        Py_DECREF(ovx); Py_DECREF(ovy);
+        if (g_idm_descrs.vec_direct) [[likely]] {
+            Py_INCREF(Py_None);
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vel_obj) + g_idm_descrs.off_v_x) = ovx;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vel_obj) + g_idm_descrs.off_v_y) = ovy;
+            *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(vel_obj) + g_idm_descrs.off_v_a) = Py_None;
+        } else {
+            g_idm_descrs.set_v_x(g_idm_descrs.d_v_x, vel_obj, ovx);
+            g_idm_descrs.set_v_y(g_idm_descrs.d_v_y, vel_obj, ovy);
+            g_idm_descrs.set_v_a(g_idm_descrs.d_v_a, vel_obj, Py_None);
+            Py_DECREF(ovx); Py_DECREF(ovy);
+        }
 
         PyObject* ag_obj = ag_tp->tp_alloc(ag_tp, 0);
         PyObject* empty_preds = ag_obj ? PyList_New(0) : nullptr;
@@ -2036,39 +2233,19 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 slot_c.fp_w = width;
                 slot_c.fp_l = length;
                 slot_c.has_fp_spec = true;
-                // Compute exact flat-cap + box envelope (matches GEOSGeom_getEnvelope to ~1e-6m when miter_mult<=1.01!)
-                double bc_env[8];
-                const double m_env = compute_polyline_miter_mult(tl_abs_upd.data(), pm);
-                if (pm >= 2 && m_env <= 1.01 && fill_box_corners_algo(px, py, ph, width, length, bc_env)) {
-                    double ex0 = bc_env[0], ex1 = bc_env[0], ey0 = bc_env[1], ey1 = bc_env[1];
-                    for (int k = 1; k < 4; ++k) {
-                        if (bc_env[2 * k] < ex0) ex0 = bc_env[2 * k];
-                        if (bc_env[2 * k] > ex1) ex1 = bc_env[2 * k];
-                        if (bc_env[2 * k + 1] < ey0) ey0 = bc_env[2 * k + 1];
-                        if (bc_env[2 * k + 1] > ey1) ey1 = bc_env[2 * k + 1];
-                    }
-                    for (Py_ssize_t j = 0; j < pm - 1; ++j) {
-                        const double ax = tl_abs_upd[2 * j], ay = tl_abs_upd[2 * j + 1];
-                        const double bx = tl_abs_upd[2 * j + 2], by = tl_abs_upd[2 * j + 3];
-                        const double dx = bx - ax, dy = by - ay;
-                        const double L = std::sqrt(dx * dx + dy * dy);
-                        if (L <= 1e-12) continue;
-                        const double ux = hw * dx / L, uy = hw * dy / L;
-                        const double xs[4] = {ax - uy, ax + uy, bx - uy, bx + uy};
-                        const double ys[4] = {ay + ux, ay - ux, by + ux, by - ux};
-                        for (int k = 0; k < 4; ++k) {
-                            if (xs[k] < ex0) ex0 = xs[k];
-                            if (xs[k] > ex1) ex1 = xs[k];
-                            if (ys[k] < ey0) ey0 = ys[k];
-                            if (ys[k] > ey1) ey1 = ys[k];
-                        }
-                    }
-                    slot_c.fp_env[0] = ex0; slot_c.fp_env[1] = ey0;
-                    slot_c.fp_env[2] = ex1; slot_c.fp_env[3] = ey1;
-                    slot_c.has_fp_env = true;
+                // Compute flat-cap + box envelope directly from ExactCorridor AABB + rotated box AABB (O(1)!)
+                const double bx0 = px - ex, bx1 = px + ex;
+                const double by0 = py - ey, by1 = py + ey;
+                if (slot_c.has_corr) {
+                    slot_c.fp_env[0] = std::min(bx0, slot_c.corr.ox + slot_c.corr.loc_minx);
+                    slot_c.fp_env[1] = std::min(by0, slot_c.corr.oy + slot_c.corr.loc_miny);
+                    slot_c.fp_env[2] = std::max(bx1, slot_c.corr.ox + slot_c.corr.loc_maxx);
+                    slot_c.fp_env[3] = std::max(by1, slot_c.corr.oy + slot_c.corr.loc_maxy);
                 } else {
-                    slot_c.has_fp_env = false;
+                    slot_c.fp_env[0] = bx0; slot_c.fp_env[1] = by0;
+                    slot_c.fp_env[2] = bx1; slot_c.fp_env[3] = by1;
                 }
+                slot_c.has_fp_env = true;
             } else {
                 slot_c.has_fp_spec = false;
                 slot_c.has_fp_env = false;
@@ -2163,40 +2340,60 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
     auto* hdgs = static_cast<double*>(hdgs_buf.view.buf);
     auto* ctrs = static_cast<double*>(ctrs_buf.view.buf);
 
-    // 1. Ego projection onto full N-point baseline linestring (106-bit DD in math_exact; 0-ULP GEOSProject_r in algo_exact)
+    // 1. Ego projection onto full N-point baseline linestring (106-bit DD in math_exact; fast C++ float64 in algo_exact)
     double ego_p = 0.0;
     bool projected_geos = false;
     if constexpr (!MathExact) {
-        if (g_geos.state == 1 && g_geos.project != nullptr) {
-            void* ctx_p = g_geos.py_init_ctx();
-            if (ls_geom_obj != nullptr && ls_geom_obj != Py_None) {
-                void* ls_g = nullptr;
-                if (g_geos.py_get_geom(ls_geom_obj, &ls_g) && ls_g != nullptr) {
-                    projected_geos = geos_project_xy_raw(ctx_p, ls_g, ego_cx0, ego_cy0, ego_p);
+        std::span<const double> proj_xy_span = xy_buf.as_const_span<double>();
+        if (ls_xy_obj != nullptr && ls_xy_obj != Py_None) {
+            if (!ls_xy_buf.acquire(ls_xy_obj)) {
+                return nullptr;
+            }
+            if (ls_xy_buf.view.ndim == 2 && ls_xy_buf.view.shape[0] >= 2 && ls_xy_buf.view.shape[1] == 2) {
+                proj_xy_span = ls_xy_buf.as_const_span<double>();
+            }
+        }
+        const Py_ssize_t n_ls = static_cast<Py_ssize_t>(proj_xy_span.size() / 2);
+        if (n_ls >= 2) {
+            const double* lxy = proj_xy_span.data();
+            const bool use_prog = (lxy == xy && n_ls == pn);
+            double best_d2 = std::numeric_limits<double>::infinity();
+            Py_ssize_t best_i = 0;
+            double best_t = 0.0;
+            for (Py_ssize_t i = 0; i < n_ls - 1; ++i) {
+                const double ax = lxy[2 * i], ay = lxy[2 * i + 1];
+                const double bx = lxy[2 * i + 2], by = lxy[2 * i + 3];
+                const double dx = bx - ax, dy = by - ay;
+                const double l2 = dx * dx + dy * dy;
+                double t = 0.0;
+                if (l2 > 0.0) {
+                    t = ((ego_cx0 - ax) * dx + (ego_cy0 - ay) * dy) / l2;
+                    if (t < 0.0) t = 0.0;
+                    else if (t > 1.0) t = 1.0;
+                }
+                const double px = ax + t * dx - ego_cx0;
+                const double py = ay + t * dy - ego_cy0;
+                const double d2 = px * px + py * py;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_i = i;
+                    best_t = t;
                 }
             }
-            if (!projected_geos) {
-                std::span<const double> proj_xy_span = xy_buf.as_const_span<double>();
-                if (ls_xy_obj != nullptr && ls_xy_obj != Py_None) {
-                    if (!ls_xy_buf.acquire(ls_xy_obj)) {
-                        return nullptr;
-                    }
-                    if (ls_xy_buf.view.ndim == 2 && ls_xy_buf.view.shape[0] >= 2 && ls_xy_buf.view.shape[1] == 2) {
-                        proj_xy_span = ls_xy_buf.as_const_span<double>();
-                    }
+            if (use_prog) {
+                ego_p = prog[best_i] + best_t * (prog[best_i + 1] - prog[best_i]);
+            } else {
+                double cum_s = 0.0;
+                for (Py_ssize_t i = 0; i < best_i; ++i) {
+                    const double dx = lxy[2 * i + 2] - lxy[2 * i];
+                    const double dy = lxy[2 * i + 3] - lxy[2 * i + 1];
+                    cum_s += std::sqrt(dx * dx + dy * dy);
                 }
-                const unsigned int n_pts_ls = static_cast<unsigned int>(proj_xy_span.size() / 2);
-                if (n_pts_ls >= 2) {
-                    void* cs = make_coordseq_xy(ctx_p, proj_xy_span.data(), n_pts_ls);
-                    if (cs) {
-                        void* tmp_ls = g_geos.create_linestring(ctx_p, cs);
-                        if (tmp_ls) {
-                            projected_geos = geos_project_xy_raw(ctx_p, tmp_ls, ego_cx0, ego_cy0, ego_p);
-                            g_geos.geom_destroy(ctx_p, tmp_ls);
-                        }
-                    }
-                }
+                const double dx = lxy[2 * best_i + 2] - lxy[2 * best_i];
+                const double dy = lxy[2 * best_i + 3] - lxy[2 * best_i + 1];
+                ego_p = cum_s + best_t * std::sqrt(dx * dx + dy * dy);
             }
+            projected_geos = true;
         }
     }
     if (!projected_geos) {
@@ -2326,7 +2523,8 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
         } else {
             const double dx0 = ego_cx0 - ox;
             const double dy0 = ego_cy0 - oy;
-            in_rad = std::sqrt(dx0 * dx0 + dy0 * dy0) < occ_radius;
+            in_rad = (std::fabs(dx0) < occ_radius && std::fabs(dy0) < occ_radius &&
+                      (dx0 * dx0 + dy0 * dy0) < occ_radius * occ_radius);
         }
         if (!in_rad) [[likely]] {
             continue;
@@ -2556,15 +2754,42 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
             const double e_py = utm_aabb_pad(cur_ego_obb.miny, cur_ego_obb.maxy);
             thread_local std::vector<double> tl_q_abs_p;
             Py_ssize_t qm_p = 0;
+            bool has_q_abs_p = false;
             double seg_pad_p = 0.0;
             double aabb_pad_p = 0.0;
+            bool p_gentle_curve = false;
             if constexpr (!MathExact) {
                 if (geos_ctx != nullptr) {
-                    slice_path_range_deboor_abs_tl(prog, xy, pn, sp, ep, tl_q_abs_p, qm_p);
-                    const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), qm_p);
-                    seg_pad_p = q_hw * (miter_p - 1.0) + 1e-4;
-                    const double max_m_p = (miter_p > 1.4142135623730951) ? miter_p : 1.4142135623730951;
-                    aabb_pad_p = q_hw * (max_m_p - 1.0) + 1e-3;
+                    p_gentle_curve = true;
+                    for (int ei = 0; ei < q_view.n_extra_sec; ++ei) {
+                        const auto& sc = q_view.extra_sectors[ei];
+                        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
+                            p_gentle_curve = false;
+                            break;
+                        }
+                    }
+                    if (p_gentle_curve && q_view.base != nullptr) {
+                        const auto& secs = q_view.base->join_sectors;
+                        const auto& valid = q_view.base->sector_valid;
+                        for (Py_ssize_t si = q_view.sec_lo; si < q_view.sec_hi; ++si) {
+                            if (!valid[static_cast<size_t>(si)]) continue;
+                            const auto& sc = secs[static_cast<size_t>(si)];
+                            if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
+                                p_gentle_curve = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (p_gentle_curve) {
+                        aabb_pad_p = 1e-3;
+                    } else {
+                        slice_path_range_deboor_abs_tl(prog, xy, pn, sp, ep, tl_q_abs_p, qm_p);
+                        has_q_abs_p = true;
+                        const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), qm_p);
+                        seg_pad_p = q_hw * (miter_p - 1.0) + 1e-4;
+                        const double max_m_p = (miter_p > 1.4142135623730951) ? miter_p : 1.4142135623730951;
+                        aabb_pad_p = q_hw * (max_m_p - 1.0) + 1e-3;
+                    }
                 }
             }
             const double q_minx = std::min(q_view.minx - aabb_pad_p, cur_ego_obb.minx - e_px);
@@ -2657,49 +2882,70 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                     const OBB2D ego_in = has_ego_in
                         ? make_obb(cur_cx, cur_cy, ego_hl - 1e-4, q_hw - 1e-4, std::cos(cur_h), std::sin(cur_h))
                         : OBB2D{};
-                    const double* qp_abs = tl_q_abs_p.data();
 
-                    // Two tight endpoint square OBBs for GEOS cap_style=square (avoids inflating all interior segments!)
+                    auto ensure_q_abs_p = [&]() noexcept {
+                        if (!has_q_abs_p) {
+                            slice_path_range_deboor_abs_tl(prog, xy, pn, sp, ep, tl_q_abs_p, qm_p);
+                            const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), qm_p);
+                            seg_pad_p = q_hw * (miter_p - 1.0) + 1e-4;
+                            has_q_abs_p = true;
+                        }
+                    };
+
+                    // Two tight endpoint square OBBs for sharp-curve GEOS cap_style=square
+                    // (Note: q_view itself already includes square_caps=true for gentle curves!)
                     bool has_ep_sq = false;
                     OBB2D ep0_sq{}, ep1_sq{};
-                    if (qm_p >= 2) {
-                        double u0x = 1.0, u0y = 0.0, u1x = 1.0, u1y = 0.0;
-                        for (Py_ssize_t j = 0; j < qm_p - 1; ++j) {
-                            const double dx = qp_abs[2 * j + 2] - qp_abs[2 * j];
-                            const double dy = qp_abs[2 * j + 3] - qp_abs[2 * j + 1];
-                            const double len = std::hypot(dx, dy);
-                            if (len > 1e-12) { u0x = dx / len; u0y = dy / len; has_ep_sq = true; break; }
-                        }
-                        for (Py_ssize_t j = qm_p - 2; j >= 0; --j) {
-                            const double dx = qp_abs[2 * j + 2] - qp_abs[2 * j];
-                            const double dy = qp_abs[2 * j + 3] - qp_abs[2 * j + 1];
-                            const double len = std::hypot(dx, dy);
-                            if (len > 1e-12) { u1x = dx / len; u1y = dy / len; break; }
-                        }
-                        if (has_ep_sq) {
-                            const double sq_h = q_hw + 1e-4;
-                            ep0_sq = make_obb(qp_abs[0], qp_abs[1], sq_h, sq_h, u0x, u0y);
-                            ep1_sq = make_obb(qp_abs[2 * (qm_p - 1)], qp_abs[2 * (qm_p - 1) + 1], sq_h, sq_h, u1x, u1y);
+                    if (!p_gentle_curve) {
+                        ensure_q_abs_p();
+                        const double* qp_abs = tl_q_abs_p.data();
+                        if (qm_p >= 2) {
+                            double u0x = 1.0, u0y = 0.0, u1x = 1.0, u1y = 0.0;
+                            for (Py_ssize_t j = 0; j < qm_p - 1; ++j) {
+                                const double dx = qp_abs[2 * j + 2] - qp_abs[2 * j];
+                                const double dy = qp_abs[2 * j + 3] - qp_abs[2 * j + 1];
+                                const double len = std::hypot(dx, dy);
+                                if (len > 1e-12) { u0x = dx / len; u0y = dy / len; has_ep_sq = true; break; }
+                            }
+                            for (Py_ssize_t j = qm_p - 2; j >= 0; --j) {
+                                const double dx = qp_abs[2 * j + 2] - qp_abs[2 * j];
+                                const double dy = qp_abs[2 * j + 3] - qp_abs[2 * j + 1];
+                                const double len = std::hypot(dx, dy);
+                                if (len > 1e-12) { u1x = dx / len; u1y = dy / len; break; }
+                            }
+                            if (has_ep_sq) {
+                                const double sq_h = q_hw + 1e-4;
+                                ep0_sq = make_obb(qp_abs[0], qp_abs[1], sq_h, sq_h, u0x, u0y);
+                                ep1_sq = make_obb(qp_abs[2 * (qm_p - 1)], qp_abs[2 * (qm_p - 1) + 1], sq_h, sq_h, u1x, u1y);
+                            }
                         }
                     }
 
-                    // Precompute shrunk square-cap segment OBBs ONCE per planner step!
+                    // Lazy shrunk square-cap segment OBBs (only built if sharp-curve GEOS path runs)
                     thread_local std::vector<OBB2D> tl_sq_seg_in;
-                    tl_sq_seg_in.clear();
-                    if (q_hw_in > 0.0 && qm_p >= 2) {
-                        tl_sq_seg_in.reserve(static_cast<size_t>(qm_p - 1));
-                        for (Py_ssize_t j = 0; j < qm_p - 1; ++j) {
-                            const double ax = qp_abs[2 * j], ay = qp_abs[2 * j + 1];
-                            const double bx = qp_abs[2 * j + 2], by = qp_abs[2 * j + 3];
-                            const double sdx = bx - ax, sdy = by - ay;
-                            const double slen = std::hypot(sdx, sdy);
-                            if (slen <= 1e-9) continue;
-                            tl_sq_seg_in.push_back(make_obb(
-                                0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * slen, q_hw_in, sdx / slen, sdy / slen));
+                    bool built_sq_in = false;
+                    auto ensure_sq_in = [&]() noexcept {
+                        if (built_sq_in) return;
+                        built_sq_in = true;
+                        ensure_q_abs_p();
+                        tl_sq_seg_in.clear();
+                        const double* qp_abs = tl_q_abs_p.data();
+                        if (q_hw_in > 0.0 && qm_p >= 2) {
+                            tl_sq_seg_in.reserve(static_cast<size_t>(qm_p - 1));
+                            for (Py_ssize_t j = 0; j < qm_p - 1; ++j) {
+                                const double ax = qp_abs[2 * j], ay = qp_abs[2 * j + 1];
+                                const double bx = qp_abs[2 * j + 2], by = qp_abs[2 * j + 3];
+                                const double sdx = bx - ax, sdy = by - ay;
+                                const double slen = std::hypot(sdx, sdy);
+                                if (slen <= 1e-9) continue;
+                                tl_sq_seg_in.push_back(make_obb(
+                                    0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * slen, q_hw_in, sdx / slen, sdy / slen));
+                            }
                         }
-                    }
+                    };
                     auto obb_definite_in_square = [&](const OBB2D& inner_obb) noexcept -> bool {
                         if (has_ego_in && obb_intersects_obb_slack(ego_in, inner_obb, -1e-6)) return true;
+                        ensure_sq_in();
                         for (const auto& seg_in : tl_sq_seg_in) {
                             if (seg_in.maxx < inner_obb.minx || seg_in.minx > inner_obb.maxx ||
                                 seg_in.maxy < inner_obb.miny || seg_in.miny > inner_obb.maxy) [[likely]] {
@@ -2718,7 +2964,17 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                     };
 
                     double ego_corners[8];
-                    const bool has_ego_corners = fill_box_corners_algo(cur_cx, cur_cy, cur_h, ego_w, ego_l, ego_corners);
+                    bool has_ego_corners_init = false;
+                    bool has_ego_corners = false;
+                    auto ensure_ego_corners = [&]() noexcept -> bool {
+                        if (!has_ego_corners_init) {
+                            has_ego_corners_init = true;
+                            has_ego_corners = fill_box_corners_algo(cur_cx, cur_cy, cur_h, ego_w, ego_l, ego_corners);
+                        }
+                        return has_ego_corners;
+                    };
+                    thread_local std::vector<uint8_t> p_conf_zero;
+                    p_conf_zero.clear();
 
                     for (const auto& c : tl_cands) {
                         if (found && !has_tie && c.d_lb > best_d) break;
@@ -2726,6 +2982,36 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                         int fast_inter = -1;  // -1=unknown, 0=definite-OUT, 1=definite-IN
                         if (!c.is_poly) {
                             auto& entry = tl_obs[c.idx];
+                            // Pure-C++ analytic fast path for gentle curves (ZERO GEOSBuffer/UnaryUnion/Distance!)
+                            if (p_gentle_curve) [[likely]] {
+                                if (found && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
+                                    if (slice_view_intersects_obb(q_view, entry.obb)) {
+                                        p_confirmed.push_back(ConfirmedHit{static_cast<Py_ssize_t>(c.idx), nullptr, nullptr, nullptr});
+                                        p_conf_meta.emplace_back(false, c.idx);
+                                        p_conf_zero.push_back(0);
+                                    }
+                                    continue;
+                                }
+                                const double d_anal = obb_exact_dist_obb(cur_ego_obb, entry.obb);
+                                if (found && !has_tie && d_anal > best_d + 1e-3) continue;
+                                const bool hits = (d_anal == 0.0) || slice_view_intersects_obb(q_view, entry.obb);
+                                if (!hits) continue;
+                                const Py_ssize_t orig_ord = static_cast<Py_ssize_t>(c.idx);
+                                p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, nullptr});
+                                p_conf_meta.emplace_back(false, c.idx);
+                                p_conf_zero.push_back(d_anal == 0.0 ? 1 : 0);
+                                if (!found || d_anal < best_d) {
+                                    best_d = d_anal;
+                                    found = true;
+                                    best_is_poly = false;
+                                    best_i = c.idx;
+                                    best_cand_g = nullptr;
+                                    has_tie = false;
+                                } else if (d_anal == best_d) {
+                                    has_tie = true;
+                                }
+                                continue;
+                            }
                             const double d_anal = obb_exact_dist_obb(cur_ego_obb, entry.obb);
                             if (found && !has_tie && d_anal > best_d + 1e-3) continue;
                             const double hxi = 0.5 * entry.length, hyi = 0.5 * entry.width;
@@ -2752,7 +3038,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                 double d_exact_box = -1.0;
                                 if (has_ego_in && has_box_in && obb_intersects_obb_slack(ego_in, box_in, -1e-6)) {
                                     d_exact_box = 0.0;
-                                } else if (d_anal > 1e-3 && has_ego_corners) {
+                                } else if (d_anal > 1e-3 && ensure_ego_corners()) {
                                     double obs_corners[8];
                                     if (fill_box_corners_algo(entry.cx, entry.cy, entry.heading, entry.width, entry.length, obs_corners)) {
                                         d_exact_box = geos_box_box_dist_exact(ego_corners, obs_corners);
@@ -2762,6 +3048,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                     const Py_ssize_t orig_ord = static_cast<Py_ssize_t>(c.idx);
                                     p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, nullptr});
                                     p_conf_meta.emplace_back(false, c.idx);
+                                    p_conf_zero.push_back(d_exact_box == 0.0 ? 1 : 0);
                                     if (!found || d_exact_box < best_d) {
                                         best_d = d_exact_box;
                                         found = true;
@@ -2786,8 +3073,9 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
 
                         if (fast_inter < 0) {
                             if (!q_poly_g) {
+                                ensure_q_abs_p();
                                 q_poly_g = make_idm_footprint_geos(
-                                    geos_ctx, qp_abs, qm_p, q_hw, cur_cx, cur_cy, cur_h, ego_w, ego_l, 3, false);
+                                    geos_ctx, tl_q_abs_p.data(), qm_p, q_hw, cur_cx, cur_cy, cur_h, ego_w, ego_l, 3, false);
                             }
                             if (!q_poly_g || g_geos.intersects(geos_ctx, cand_g, q_poly_g) != 1) {
                                 continue;
@@ -2806,6 +3094,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                             : static_cast<Py_ssize_t>(c.idx);
                         p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, cand_g});
                         p_conf_meta.emplace_back(c.is_poly, c.idx);
+                        p_conf_zero.push_back(d_g == 0.0 ? 1 : 0);
                         if (!found || d_g < best_d) {
                             best_d = d_g;
                             found = true;
@@ -2820,39 +3109,125 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
 
                     if (found) {
                         if (has_tie && p_confirmed.size() > 1) {
-                            if (!ego_g) {
-                                ego_g = make_box_geos(geos_ctx, cur_cx, cur_cy, cur_h, ego_w, ego_l, false);
-                            }
-                            for (size_t k = 0; k < p_confirmed.size(); ++k) {
-                                if (p_confirmed[k].cand_g == nullptr && !p_conf_meta[k].first) {
-                                    p_confirmed[k].cand_g = get_obs_geos(tl_obs[p_conf_meta[k].second]);
+                            bool resolved_fast_tie = false;
+                            if (best_d == 0.0) {
+                                bool all_boxes = true;
+                                for (size_t k = 0; k < p_confirmed.size(); ++k) {
+                                    if (p_conf_meta[k].first) { all_boxes = false; break; }
+                                }
+                                if (all_boxes && p_confirmed.size() <= 10) {
+                                    // Single GEOS STRtree leaf (n<=10): sorted by y_center of box AABB!
+                                    double min_yc = std::numeric_limits<double>::infinity();
+                                    size_t win_k = 0;
+                                    bool any_z = false;
+                                    for (size_t k = 0; k < p_confirmed.size(); ++k) {
+                                        if (!p_conf_zero[k]) continue;
+                                        const auto& e = tl_obs[p_conf_meta[k].second];
+                                        const double yc = 0.5 * (e.obb.miny + e.obb.maxy);
+                                        if (!any_z || yc < min_yc) {
+                                            min_yc = yc;
+                                            win_k = k;
+                                            any_z = true;
+                                        }
+                                    }
+                                    if (any_z) {
+                                        best_is_poly = false;
+                                        best_i = p_conf_meta[win_k].second;
+                                        best_cand_g = nullptr;
+                                        resolved_fast_tie = true;
+                                    }
+                                } else if (all_boxes && g_geos.strtree_create && g_geos.strtree_insert &&
+                                           g_geos.strtree_build && g_geos.strtree_nearest_generic && g_geos.strtree_destroy) {
+                                    // n > 10 box tie: exact AABB STRtree (ZERO make_box_geos / GEOSDistance calls!)
+                                    const size_t nc = p_confirmed.size();
+                                    thread_local std::vector<ZeroTieItem> p_items;
+                                    p_items.resize(nc);
+                                    for (size_t k = 0; k < nc; ++k) {
+                                        p_items[k] = ZeroTieItem{
+                                            static_cast<Py_ssize_t>(k),
+                                            p_confirmed[k].slot_idx,
+                                            static_cast<int64_t>(p_confirmed[k].slot_idx),
+                                            p_conf_zero[k] != 0
+                                        };
+                                    }
+                                    std::sort(p_items.begin(), p_items.end(), [](const ZeroTieItem& a, const ZeroTieItem& b) noexcept {
+                                        return a.oseq < b.oseq;
+                                    });
+                                    void* tree = g_geos.strtree_create(geos_ctx, 10);
+                                    if (tree) {
+                                        thread_local std::vector<void*> p_env_g;
+                                        p_env_g.clear();
+                                        p_env_g.reserve(nc + 1);
+                                        bool ok_t = true;
+                                        for (size_t k = 0; k < nc; ++k) {
+                                            const auto& e = tl_obs[p_conf_meta[static_cast<size_t>(p_items[k].orig_pos)].second];
+                                            const double eb[4] = {e.obb.minx, e.obb.miny, e.obb.maxx, e.obb.maxy};
+                                            void* eg = make_aabb_geos(geos_ctx, eb);
+                                            if (!eg) { ok_t = false; break; }
+                                            p_env_g.push_back(eg);
+                                            g_geos.strtree_insert(geos_ctx, tree, eg, &p_items[k]);
+                                        }
+                                        const double qb[4] = {cur_ego_obb.minx, cur_ego_obb.miny, cur_ego_obb.maxx, cur_ego_obb.maxy};
+                                        void* q_eg = ok_t ? make_aabb_geos(geos_ctx, qb) : nullptr;
+                                        if (q_eg) p_env_g.push_back(q_eg);
+                                        if (ok_t && q_eg && g_geos.strtree_build(geos_ctx, tree)) {
+                                            ZeroTieItem q_item{-1, -1, 0, false};
+                                            const void* best_ptr = g_geos.strtree_nearest_generic(
+                                                geos_ctx, tree, &q_item, q_eg, &strtree_zero_tie_dist_cb, nullptr);
+                                            if (best_ptr) {
+                                                const size_t wk = static_cast<size_t>(static_cast<const ZeroTieItem*>(best_ptr)->orig_pos);
+                                                best_is_poly = false;
+                                                best_i = p_conf_meta[wk].second;
+                                                best_cand_g = nullptr;
+                                                resolved_fast_tie = true;
+                                            }
+                                        }
+                                        g_geos.strtree_destroy(geos_ctx, tree);
+                                        for (void* g : p_env_g) g_geos.geom_destroy(geos_ctx, g);
+                                        p_env_g.clear();
+                                    }
                                 }
                             }
-                            // Keep parallel meta in sync by encoding slot_idx as index into p_conf_meta
-                            // while sorting by orig_ord in a small index permutation.
-                            std::vector<size_t> perm(p_confirmed.size());
-                            std::iota(perm.begin(), perm.end(), 0);
-                            std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) noexcept {
-                                return p_confirmed[a].slot_idx < p_confirmed[b].slot_idx;
-                            });
-                            std::vector<ConfirmedHit> sorted_conf;
-                            sorted_conf.reserve(p_confirmed.size());
-                            for (size_t k = 0; k < perm.size(); ++k) {
-                                ConfirmedHit ch = p_confirmed[perm[k]];
-                                ch.slot_idx = static_cast<Py_ssize_t>(k);
-                                sorted_conf.push_back(ch);
-                            }
-                            const Py_ssize_t w = resolve_geos_strtree_tie(geos_ctx, ego_g, sorted_conf, nullptr);
-                            if (w >= 0 && static_cast<size_t>(w) < perm.size()) {
-                                const size_t orig_k = perm[static_cast<size_t>(w)];
-                                best_is_poly = p_conf_meta[orig_k].first;
-                                best_i = p_conf_meta[orig_k].second;
-                                best_cand_g = p_confirmed[orig_k].cand_g;
+                            if (!resolved_fast_tie) {
+                                if (!ego_g) {
+                                    ego_g = make_box_geos(geos_ctx, cur_cx, cur_cy, cur_h, ego_w, ego_l, false);
+                                }
+                                for (size_t k = 0; k < p_confirmed.size(); ++k) {
+                                    if (p_confirmed[k].cand_g == nullptr && !p_conf_meta[k].first) {
+                                        p_confirmed[k].cand_g = get_obs_geos(tl_obs[p_conf_meta[k].second]);
+                                    }
+                                }
+                                std::vector<size_t> perm(p_confirmed.size());
+                                std::iota(perm.begin(), perm.end(), 0);
+                                std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) noexcept {
+                                    return p_confirmed[a].slot_idx < p_confirmed[b].slot_idx;
+                                });
+                                std::vector<ConfirmedHit> sorted_conf;
+                                sorted_conf.reserve(p_confirmed.size());
+                                for (size_t k = 0; k < perm.size(); ++k) {
+                                    ConfirmedHit ch = p_confirmed[perm[k]];
+                                    ch.slot_idx = static_cast<Py_ssize_t>(k);
+                                    sorted_conf.push_back(ch);
+                                }
+                                const Py_ssize_t w = resolve_geos_strtree_tie(geos_ctx, ego_g, sorted_conf, nullptr);
+                                if (w >= 0 && static_cast<size_t>(w) < perm.size()) {
+                                    const size_t orig_k = perm[static_cast<size_t>(w)];
+                                    best_is_poly = p_conf_meta[orig_k].first;
+                                    best_i = p_conf_meta[orig_k].second;
+                                    best_cand_g = p_confirmed[orig_k].cand_g;
+                                }
                             }
                         }
                         double nd = best_d;
                         if (ego_g != nullptr && best_cand_g != nullptr) {
                             geos_nearest_dist_raw(geos_ctx, ego_g, best_cand_g, nd);
+                        } else if (!best_is_poly && best_d > 1e-3 && ensure_ego_corners()) {
+                            // Refine single winning disjoint box distance to 0-ULP GEOS parity (~20 ns)
+                            const auto& win_e = tl_obs[best_i];
+                            double obs_corners[8];
+                            if (fill_box_corners_algo(win_e.cx, win_e.cy, win_e.heading, win_e.width, win_e.length, obs_corners)) {
+                                nd = geos_box_box_dist_exact(ego_corners, obs_corners);
+                            }
                         }
                         best_d = nd;
                     }

@@ -795,6 +795,18 @@ def fast_compute_ttc_algo(
     }
     collided_track_ids: Set[str] = set()
 
+    # Pre-batch INTERSECTION containment for all ego rear-axle poses in one C++ call!
+    inter_mask: Optional[npt.NDArray[np.uint8]] = None
+    batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None)
+    if batch_in_fn is not None and n_frames > 0:
+        ixs = np.empty(n_frames, dtype=np.float64)
+        iys = np.empty(n_frames, dtype=np.float64)
+        for i_f, st in enumerate(ego_states):
+            ra_f = st.rear_axle
+            ixs[i_f] = float(ra_f.x)
+            iys[i_f] = float(ra_f.y)
+        inter_mask = batch_in_fn(ixs, iys, SemanticMapLayer.INTERSECTION)
+
     for idx, (ego_state, ts, ego_spd, obs) in enumerate(
         zip(ego_states, ego_timestamps, ego_velocities, observations)
     ):
@@ -809,9 +821,12 @@ def fast_compute_ttc_algo(
         if spd_f <= stopped_speed_threshold or steps.shape[0] == 0:
             continue
         ego_ra = ego_state.rear_axle
-        include_lateral = (ts_int not in common_set) or map_api.is_in_layer(
-            ego_ra, layer=SemanticMapLayer.INTERSECTION
-        )
+        if ts_int not in common_set:
+            include_lateral = True
+        elif inter_mask is not None:
+            include_lateral = bool(inter_mask[idx])
+        else:
+            include_lateral = map_api.is_in_layer(ego_ra, layer=SemanticMapLayer.INTERSECTION)
         ego_box = ego_state.car_footprint.oriented_box
         ec = ego_box._center
         objs = obs.tracked_objects.tracked_objects

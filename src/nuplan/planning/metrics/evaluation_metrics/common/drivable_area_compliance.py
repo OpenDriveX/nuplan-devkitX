@@ -3,6 +3,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from shapely.geometry import Point
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.actor_state.state_representation import Point2D
 
 from nuplan.common.maps.abstract_map import AbstractMap
@@ -133,6 +134,43 @@ class DrivableAreaComplianceStatistics(MetricBase):
 
         corners_in_drivable_area = []
         far_from_drivable_area = False
+
+        batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None) if is_fast_enabled() else None
+        if batch_in_fn is not None and len(all_ego_corners) > 0:
+            # Batch-query DRIVABLE_AREA for all corners lacking a lane/lane-connector route object in one C++ call!
+            q_xs: List[float] = []
+            q_ys: List[float] = []
+            q_pos: List[Tuple[int, int]] = []
+            for step_i, (ego_corners, corners_objs) in enumerate(zip(all_ego_corners, corners_lane_lane_connector_list)):
+                for c_ind, obj in enumerate(corners_objs):
+                    if not obj:
+                        c = ego_corners[c_ind]
+                        q_xs.append(float(c.x))
+                        q_ys.append(float(c.y))
+                        q_pos.append((step_i, c_ind))
+            batch_hits = None
+            if q_xs:
+                batch_hits = batch_in_fn(
+                    np.asarray(q_xs, dtype=np.float64),
+                    np.asarray(q_ys, dtype=np.float64),
+                    SemanticMapLayer.DRIVABLE_AREA,
+                )
+            if not q_xs or batch_hits is not None:
+                outside_per_step: List[List[int]] = [[] for _ in range(len(all_ego_corners))]
+                if batch_hits is not None:
+                    for k, (step_i, c_ind) in enumerate(q_pos):
+                        if not batch_hits[k]:
+                            outside_per_step[step_i].append(c_ind)
+                for step_i, (ego_corners, center_lane_lane_connector) in enumerate(zip(all_ego_corners, center_route)):
+                    outside_inds = outside_per_step[step_i]
+                    not_in_drivable_area = len(outside_inds) > 0
+                    if not far_from_drivable_area and not_in_drivable_area:
+                        far_from_drivable_area = any(
+                            self.is_corner_far_from_drivable_area(map_api, center_lane_lane_connector, ego_corners[ind])
+                            for ind in outside_inds
+                        )
+                    corners_in_drivable_area.append(float(not not_in_drivable_area))
+                return corners_in_drivable_area, far_from_drivable_area
 
         for ego_corners, corners_lane_lane_connector, center_lane_lane_connector in zip(
             all_ego_corners, corners_lane_lane_connector_list, center_route
