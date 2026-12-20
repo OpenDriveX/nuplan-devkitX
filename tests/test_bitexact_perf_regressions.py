@@ -403,7 +403,29 @@ def test_nuplan_map_fast_dispatch_and_invalidation_parity(monkeypatch: pytest.Mo
         assert [[o.id for o in nmap.get_all_map_objects(p, SemanticMapLayer.LANE)] for p in pts] == ref_lanes
         assert [[o.id for o in nmap.get_all_map_objects(p, SemanticMapLayer.LANE_CONNECTOR)] for p in pts] == ref_lcs
 
-    # Mutate _vector_map entry and verify automatic dispatch invalidation
+    # Mutate cached GeoDataFrames IN PLACE (df.drop(..., inplace=True) keeps df identity while replacing _mgr)
+    # and verify both _fast_dispatch / _fast_lc_dispatch and _fast_map_cache invalidate cleanly.
+    driv_df = nmap._vector_map["drivable_area"]
+    driv_df.drop("d_1000", inplace=True)
+    lc_df = nmap._vector_map["gen_lane_connectors_scaled_width_polygons"]
+    lc_df.drop("9000", inplace=True)
+    p_driv_dropped = Point2D(664015.0, 3997200.0)
+    p_lc_dropped = Point2D(664040.0, 3997200.0)
+
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    ref_in_after = nmap.is_in_layer(p_driv_dropped, SemanticMapLayer.DRIVABLE_AREA)
+    ref_near_after = nmap.get_distance_to_nearest_map_object(p_driv_dropped, SemanticMapLayer.DRIVABLE_AREA)
+    ref_lc_after = [o.id for o in nmap.get_all_map_objects(p_lc_dropped, SemanticMapLayer.LANE_CONNECTOR)]
+
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    monkeypatch.setenv("NUPLAN_FAST_CPP", "1")
+    assert ref_in_after is False
+    assert nmap.is_in_layer(p_driv_dropped, SemanticMapLayer.DRIVABLE_AREA) is False
+    assert nmap.get_distance_to_nearest_map_object(p_driv_dropped, SemanticMapLayer.DRIVABLE_AREA) == ref_near_after
+    assert [o.id for o in nmap.get_all_map_objects(p_lc_dropped, SemanticMapLayer.LANE_CONNECTOR)] == ref_lc_after
+    assert ref_lc_after == []
+
+    # Mutate _vector_map entry by replacing DataFrame and verify automatic dispatch invalidation
     empty_driv = gpd.GeoDataFrame(columns=["fid", "geometry"]).set_index("fid", drop=False)
     nmap._vector_map["drivable_area"] = empty_driv
     assert nmap.is_in_layer(pts[0], SemanticMapLayer.DRIVABLE_AREA) is False

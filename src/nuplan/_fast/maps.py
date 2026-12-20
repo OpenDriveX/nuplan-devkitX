@@ -217,11 +217,18 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
 
 
 def _get_fast_layer_cache(df: Any) -> Dict[str, Any]:
-    """Attach a non-propagating transient cache dict directly on a GeoDataFrame instance."""
+    """Attach a non-propagating transient cache dict directly on a GeoDataFrame instance.
+
+    Invalidates automatically if pandas replaces ``df._mgr`` via an ``inplace=True`` mutation.
+    """
     cache = df.__dict__.get("_fast_map_cache")
+    mgr = getattr(df, "_mgr", None)
     if cache is None:
-        cache = {}
+        cache = {"_mgr_ref": mgr}
         object.__setattr__(df, "_fast_map_cache", cache)
+    elif mgr is not None and cache.get("_mgr_ref") is not mgr:
+        cache.clear()
+        cache["_mgr_ref"] = mgr
     return cache
 
 

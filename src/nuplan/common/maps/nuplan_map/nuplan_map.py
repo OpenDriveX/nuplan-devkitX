@@ -138,13 +138,6 @@ class NuPlanMap(AbstractMap):
 
         return raster_map
 
-    @staticmethod
-    def _df_fast_len(df: Any) -> int:
-        mgr = getattr(df, "_mgr", None)
-        if mgr is not None:
-            return len(mgr.axes[1])
-        return len(df)
-
     def _resolve_fast_dispatch(self, layer: SemanticMapLayer) -> Optional[Tuple[Any, ...]]:
         """Resolve and cache a direct C++/lazy dispatch handle for ``layer``, invalidated on ``_vector_map`` mutation."""
         dispatch = self.__dict__.get("_fast_dispatch")
@@ -156,9 +149,9 @@ class NuPlanMap(AbstractMap):
             vec_ref = entry[1]
             cur_vec = self._vector_map.get(entry[0])
             if cur_vec is vec_ref:
-                axes1 = entry[12]
-                if axes1 is not None:
-                    if len(axes1) == entry[2]:
+                cached_mgr = entry[12]
+                if cached_mgr is not None:
+                    if cur_vec._mgr is cached_mgr and len(cached_mgr.axes[1]) == entry[2]:
                         return entry
                 elif vec_ref is None or len(vec_ref) == entry[2]:
                     return entry
@@ -193,11 +186,10 @@ class NuPlanMap(AbstractMap):
         if cap is not None:
             fids = get_fid_array(layer_obj)
             mgr = getattr(cur_vec, "_mgr", None) if cur_vec is not None else None
-            axes1 = mgr.axes[1] if mgr is not None else None
             entry = (
                 layer_name,
                 cur_vec,
-                len(axes1) if axes1 is not None else len(layer_obj),
+                len(mgr.axes[1]) if mgr is not None else len(layer_obj),
                 1,
                 cpp.geos_layer_contains_xy_c,
                 cpp.geos_layer_nearest_xy_c,
@@ -207,7 +199,7 @@ class NuPlanMap(AbstractMap):
                 self._map_objects[layer],
                 getattr(cpp, "geos_layer_contains_xy_batch_c", None),
                 getattr(cpp, "geos_layer_containing_indices_xy_batch_c", None),
-                axes1,
+                mgr,
             )
             dispatch[layer] = entry
             return entry
@@ -586,27 +578,34 @@ class NuPlanMap(AbstractMap):
     def _resolve_fast_lc_dispatch(self) -> Optional[Tuple[Any, ...]]:
         lc_disp = self.__dict__.get("_fast_lc_dispatch")
         cur_vec = self._vector_map.get(self._LANE_CONNECTOR_POLYGON_LAYER)
-        if lc_disp is not None and lc_disp[0] is cur_vec and (cur_vec is None or self._df_fast_len(cur_vec) == lc_disp[1]):
-            return lc_disp
+        if lc_disp is not None and lc_disp[0] is cur_vec:
+            cached_mgr = lc_disp[7]
+            if cached_mgr is not None:
+                if cur_vec._mgr is cached_mgr and len(cached_mgr.axes[1]) == lc_disp[1]:
+                    return lc_disp
+            elif cur_vec is None or len(cur_vec) == lc_disp[1]:
+                return lc_disp
         lane_connectors_df = self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
         cur_vec = self._vector_map.get(self._LANE_CONNECTOR_POLYGON_LAYER)
         if isinstance(lane_connectors_df, _LazyGpkgLayerBase) and hasattr(
             lane_connectors_df, "containing_col_strs_xy"
         ):
-            lc_disp = (cur_vec, 0, 2, lane_connectors_df.containing_col_strs_xy, None, None, None)
+            lc_disp = (cur_vec, 0, 2, lane_connectors_df.containing_col_strs_xy, None, None, None, None)
             self._fast_lc_dispatch = lc_disp
             return lc_disp
         cpp, cap = get_layer_geos_index(lane_connectors_df)
         if cap is not None:
             lc_str_list = [str(x) for x in fast_get_col_list(lane_connectors_df, "lane_connector_fid")]
+            mgr = getattr(cur_vec, "_mgr", None) if cur_vec is not None else None
             lc_disp = (
                 cur_vec,
-                self._df_fast_len(lane_connectors_df),
+                len(mgr.axes[1]) if mgr is not None else len(lane_connectors_df),
                 1,
                 cpp.geos_layer_containing_indices_xy_c,
                 cap,
                 lc_str_list,
                 getattr(cpp, "geos_layer_containing_indices_xy_batch_c", None),
+                mgr,
             )
             self._fast_lc_dispatch = lc_disp
             return lc_disp
