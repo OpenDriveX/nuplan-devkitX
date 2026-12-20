@@ -461,15 +461,15 @@ def test_sqlite_hoisted_batch_and_dim_cache_parity(monkeypatch: pytest.MonkeyPat
 
 
 def test_weighted_average_aggregator_fast_group_parity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify fast _group_scenario_metrics NumPy masking matches upstream DataFrame filtering bit-for-bit."""
+    """Verify fast _group_scenario_metrics NumPy masking executes and matches upstream filtering bit-for-bit."""
     df = pd.DataFrame(
         {
-            "scenario": ["s1", "s2", "s3", "s4"],
-            "log_name": ["l1", "l1", "l2", "l2"],
-            "planner_name": ["p1", "p1", "p1", "p1"],
-            "scenario_type": ["type_a", "type_b", "type_a", "type_b"],
-            "num_scenarios": [1, 1, 1, 1],
-            "metric_score": [0.9, 0.5, 0.7, np.nan],
+            "scenario_name": ["s1", "s2", "s3", "s4", "s1", "s5"],
+            "log_name": ["l1", "l1", "l2", "l2", "l1", "l3"],
+            "planner_name": ["p1", "p1", "p1", "p1", "p2", "p2"],
+            "scenario_type": ["type_a", "type_b", "type_a", "type_b", "type_a", "type_c"],
+            "num_scenarios": [1, 1, 1, 1, 1, 1],
+            "metric_score": [0.9, 0.5, 0.7, np.nan, 0.25, 0.8],
         }
     )
     mdf = MetricStatisticsDataFrame(metric_statistic_name="ego_progress", metric_statistics_dataframe=df)
@@ -481,18 +481,46 @@ def test_weighted_average_aggregator_fast_group_parity(monkeypatch: pytest.Monke
         multiple_metrics=[],
     )
 
+    for planner, expected_len in (("p1", 4), ("p2", 2)):
+        monkeypatch.setenv("NUPLAN_FAST", "0")
+        ref = agg._group_scenario_metrics({"ego_progress": mdf}, planner)
+        assert len(ref) == expected_len
+
+        monkeypatch.setenv("NUPLAN_FAST", "1")
+        # Verify the direct metric_statistics_dataframe NumPy fast path executes without calling query_scenarios
+        def _fail_query(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("fast path unexpectedly fell back to query_scenarios")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mdf, "query_scenarios", _fail_query)
+            got = agg._group_scenario_metrics({"ego_progress": mdf}, planner)
+
+        assert len(got) == expected_len
+        assert list(ref.keys()) == list(got.keys())
+        for k in ref:
+            assert list(ref[k].keys()) == list(got[k].keys())
+            for sub_k in ref[k]:
+                rv, gv = ref[k][sub_k], got[k][sub_k]
+                if isinstance(rv, float) and math.isnan(rv):
+                    assert isinstance(gv, float) and math.isnan(gv)
+                else:
+                    assert rv == gv, f"Aggregator mismatch on {planner}/{k}/{sub_k}: {rv!r} vs {gv!r}"
+
+    # Verify single-planner full-mask branch as well
+    df_single = df[df["planner_name"] == "p1"].reset_index(drop=True)
+    mdf_single = MetricStatisticsDataFrame(metric_statistic_name="ego_progress", metric_statistics_dataframe=df_single)
     monkeypatch.setenv("NUPLAN_FAST", "0")
-    ref = agg._group_scenario_metrics({"ego_progress": mdf}, "p1")
-
+    ref_single = agg._group_scenario_metrics({"ego_progress": mdf_single}, "p1")
     monkeypatch.setenv("NUPLAN_FAST", "1")
-    got = agg._group_scenario_metrics({"ego_progress": mdf}, "p1")
-
-    assert list(ref.keys()) == list(got.keys())
-    for k in ref:
-        assert list(ref[k].keys()) == list(got[k].keys())
-        for sub_k in ref[k]:
-            rv, gv = ref[k][sub_k], got[k][sub_k]
+    with monkeypatch.context() as mp:
+        mp.setattr(mdf_single, "query_scenarios", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fallback")))
+        got_single = agg._group_scenario_metrics({"ego_progress": mdf_single}, "p1")
+    assert len(got_single) == 4
+    assert list(ref_single.keys()) == list(got_single.keys())
+    for k in ref_single:
+        for sub_k in ref_single[k]:
+            rv, gv = ref_single[k][sub_k], got_single[k][sub_k]
             if isinstance(rv, float) and math.isnan(rv):
                 assert isinstance(gv, float) and math.isnan(gv)
             else:
-                assert rv == gv, f"Aggregator mismatch on {k}/{sub_k}: {rv!r} vs {gv!r}"
+                assert rv == gv

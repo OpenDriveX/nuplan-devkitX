@@ -249,22 +249,40 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
         if is_fast_enabled():
             agg_type = self._aggregator_type
             for metric_name, metric_dataframe in metric_dataframes.items():
-                raw_df = getattr(metric_dataframe, '_dataframe', None)
-                if raw_df is not None and not raw_df.empty and 'planner_name' in raw_df.columns:
+                raw_df = getattr(metric_dataframe, 'metric_statistics_dataframe', None)
+                if (
+                    isinstance(raw_df, pandas.DataFrame)
+                    and not raw_df.empty
+                    and 'planner_name' in raw_df.columns
+                    and 'scenario_type' in raw_df.columns
+                    and 'log_name' in raw_df.columns
+                    and 'metric_score' in raw_df.columns
+                ):
                     planners_arr = raw_df['planner_name'].to_numpy()
                     mask = planners_arr == planner_name
                     if not mask.any():
                         continue
-                    idx_pos = np.flatnonzero(mask)
-                    n_hit = len(idx_pos)
-                    scen_names = (
-                        raw_df['scenario_name'].to_numpy()[idx_pos].tolist()
-                        if 'scenario_name' in raw_df.columns
-                        else [None] * n_hit
-                    )
-                    scen_types = raw_df['scenario_type'].to_numpy()[idx_pos].tolist()
-                    log_names = raw_df['log_name'].to_numpy()[idx_pos].tolist()
-                    scores = raw_df['metric_score'].to_numpy()[idx_pos].tolist()
+                    if mask.all():
+                        n_hit = len(raw_df)
+                        scen_names = (
+                            raw_df['scenario_name'].tolist()
+                            if 'scenario_name' in raw_df.columns
+                            else [None] * n_hit
+                        )
+                        scen_types = raw_df['scenario_type'].tolist()
+                        log_names = raw_df['log_name'].tolist()
+                        scores = raw_df['metric_score'].tolist()
+                    else:
+                        idx_pos = np.flatnonzero(mask)
+                        n_hit = len(idx_pos)
+                        scen_names = (
+                            raw_df['scenario_name'].to_numpy()[idx_pos].tolist()
+                            if 'scenario_name' in raw_df.columns
+                            else [None] * n_hit
+                        )
+                        scen_types = raw_df['scenario_type'].to_numpy()[idx_pos].tolist()
+                        log_names = raw_df['log_name'].to_numpy()[idx_pos].tolist()
+                        scores = raw_df['metric_score'].to_numpy()[idx_pos].tolist()
                     for scenario_name, scenario_type, log_name, score in zip(
                         scen_names, scen_types, log_names, scores
                     ):
