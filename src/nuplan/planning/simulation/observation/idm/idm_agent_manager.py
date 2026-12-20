@@ -144,26 +144,41 @@ class IDMAgentManager:
                 speed_limit = agent._route[-1].speed_limit_mps
                 if speed_limit is not None and speed_limit > 0.0:
                     agent._policy._target_velocity = speed_limit
-                pre_cap = getattr(path, "_fast_pre_segs_cap", None)
-                q_hw_ag = agent._fast_half_w
-                if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
-                    if build_pre is not None:
-                        pre_cap = build_pre(path._xy_arr, q_hw_ag)
-                        path._fast_pre_segs_cap = pre_cap
-                        path._fast_pre_segs_hw = q_hw_ag
-                lazy_tag = getattr(agent, "_fast_lazy_tag", None)
-                if lazy_tag is None:
-                    lazy_tag = ("idm_agent", agent)
-                    agent._fast_lazy_tag = lazy_tag
-                item = (
-                    agent_token,
-                    agent,
-                    path._progress_arr,
-                    path._xy_arr,
-                    getattr(path, "_h_raw_arr", path._h_unwrapped_arr),
-                    pre_cap,
-                    lazy_tag,
-                )
+                cached_batch = getattr(agent, "_fast_batch_cache", None)
+                if (
+                    cached_batch is not None
+                    and cached_batch[0] is path
+                    and cached_batch[1] == exact_mode
+                    and cached_batch[2] == agent._fast_half_w
+                ):
+                    item = cached_batch[3]
+                else:
+                    pre_cap = getattr(path, "_fast_pre_segs_cap", None)
+                    q_hw_ag = agent._fast_half_w
+                    if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
+                        if build_pre is not None:
+                            pre_cap = build_pre(path._xy_arr, q_hw_ag)
+                            path._fast_pre_segs_cap = pre_cap
+                            path._fast_pre_segs_hw = q_hw_ag
+                    lazy_tag = getattr(agent, "_fast_lazy_tag", None)
+                    if lazy_tag is None:
+                        lazy_tag = ("idm_agent", agent)
+                        agent._fast_lazy_tag = lazy_tag
+                    h_arr_use = (
+                        getattr(path, "_h_raw_arr", path._h_unwrapped_arr)
+                        if exact_mode
+                        else path._h_unwrapped_arr
+                    )
+                    item = (
+                        agent_token,
+                        agent,
+                        path._progress_arr,
+                        path._xy_arr,
+                        h_arr_use,
+                        pre_cap,
+                        lazy_tag,
+                    )
+                    agent._fast_batch_cache = (path, exact_mode, q_hw_ag, item)
                 if not stop_lines:
                     batch_items.append(item)
                     continue

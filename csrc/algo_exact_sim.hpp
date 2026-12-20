@@ -18,5 +18,7 @@ PyObject* py_idm_planner_rollout_c(PyObject* self, PyObject* args);
 PyObject* py_idm_post_step_upsert_c(PyObject* self, PyObject* args);
 PyObject* py_create_path_from_se2_c(PyObject* self, PyObject* args);
 PyObject* py_calculate_progress_exact_c(PyObject* self, PyObject* args);
+PyObject* py_materialize_lazy_rollout_c(PyObject* self, PyObject* args);
+PyObject* py_kinematic_bicycle_propagate_algo_c(PyObject* self, PyObject* args);
 
 }  // namespace nuplan_fast

@@ -2972,9 +2972,87 @@ struct CachedSlotCorridor {
     Py_ssize_t poly_n{0};
     uint64_t poly_ehw_bits{0};
     ExactCorridor corr;
+    // Lazy pure-C++ GEOS projected footprint cache for algo_exact IDM agents (zero Python allocs).
+    std::vector<double> fp_abs_pts;
+    double fp_px{0.0};
+    double fp_py{0.0};
+    double fp_ph{0.0};
+    double fp_w{0.0};
+    double fp_l{0.0};
+    double fp_env[4]{0.0, 0.0, 0.0, 0.0};
+    void* geos_fp{nullptr};
+    bool has_fp_spec{false};
+    bool has_fp_env{false};
     bool valid{false};
     bool has_corr{false};
     bool from_poly{false};
+
+    void clear_geos() noexcept {
+        if (geos_fp != nullptr) {
+            if (g_geos.state == 1 && g_geos.geom_destroy != nullptr && g_geos.py_init_ctx != nullptr) {
+                void* ctx = g_geos.py_init_ctx();
+                if (ctx != nullptr) {
+                    g_geos.geom_destroy(ctx, geos_fp);
+                }
+            }
+            geos_fp = nullptr;
+        }
+    }
+
+    CachedSlotCorridor() = default;
+    CachedSlotCorridor(const CachedSlotCorridor&) = delete;
+    CachedSlotCorridor& operator=(const CachedSlotCorridor&) = delete;
+    CachedSlotCorridor(CachedSlotCorridor&& o) noexcept
+        : stamp(o.stamp),
+          poly_h1(o.poly_h1),
+          poly_h2(o.poly_h2),
+          poly_n(o.poly_n),
+          poly_ehw_bits(o.poly_ehw_bits),
+          corr(std::move(o.corr)),
+          fp_abs_pts(std::move(o.fp_abs_pts)),
+          fp_px(o.fp_px),
+          fp_py(o.fp_py),
+          fp_ph(o.fp_ph),
+          fp_w(o.fp_w),
+          fp_l(o.fp_l),
+          fp_env{o.fp_env[0], o.fp_env[1], o.fp_env[2], o.fp_env[3]},
+          geos_fp(o.geos_fp),
+          has_fp_spec(o.has_fp_spec),
+          has_fp_env(o.has_fp_env),
+          valid(o.valid),
+          has_corr(o.has_corr),
+          from_poly(o.from_poly) {
+        o.geos_fp = nullptr;
+    }
+    CachedSlotCorridor& operator=(CachedSlotCorridor&& o) noexcept {
+        if (this != &o) {
+            clear_geos();
+            stamp = o.stamp;
+            poly_h1 = o.poly_h1;
+            poly_h2 = o.poly_h2;
+            poly_n = o.poly_n;
+            poly_ehw_bits = o.poly_ehw_bits;
+            corr = std::move(o.corr);
+            fp_abs_pts = std::move(o.fp_abs_pts);
+            fp_px = o.fp_px;
+            fp_py = o.fp_py;
+            fp_ph = o.fp_ph;
+            fp_w = o.fp_w;
+            fp_l = o.fp_l;
+            for (int k = 0; k < 4; ++k) fp_env[k] = o.fp_env[k];
+            geos_fp = o.geos_fp;
+            has_fp_spec = o.has_fp_spec;
+            has_fp_env = o.has_fp_env;
+            valid = o.valid;
+            has_corr = o.has_corr;
+            from_poly = o.from_poly;
+            o.geos_fp = nullptr;
+        }
+        return *this;
+    }
+    ~CachedSlotCorridor() noexcept {
+        clear_geos();
+    }
 };
 
 struct ExactCorridorCache {

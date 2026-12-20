@@ -286,6 +286,32 @@ bool geos_nearest_dist_raw(void* ctx, const void* g1, const void* g2, double& ou
     return true;
 }
 
+bool geos_project_xy_raw(void* ctx, const void* ls_g, double x, double y, double& out_dist) noexcept {
+    if (!g_geos.project || !ls_g) {
+        return false;
+    }
+    void* pt = nullptr;
+    if (g_geos.create_point_xy) {
+        pt = g_geos.create_point_xy(ctx, x, y);
+    } else if (g_geos.create_point) {
+        double xy[2] = {x, y};
+        void* cs = make_coordseq_xy(ctx, xy, 1);
+        if (cs) {
+            pt = g_geos.create_point(ctx, cs);
+        }
+    }
+    if (!pt) {
+        return false;
+    }
+    const double d = g_geos.project(ctx, ls_g, pt);
+    g_geos.geom_destroy(ctx, pt);
+    if (d < 0.0 || std::isnan(d)) {
+        return false;
+    }
+    out_dist = d;
+    return true;
+}
+
 bool ensure_geos_bridge() noexcept {
     if (g_geos.state != 0) {
         return g_geos.state == 1;
@@ -412,6 +438,7 @@ bool ensure_geos_bridge() noexcept {
     ok &= load_sym(g_geos.intersects, "GEOSIntersects_r");
     ok &= load_sym(g_geos.distance, "GEOSDistance_r");
     ok &= load_sym(g_geos.nearest_points, "GEOSNearestPoints_r");
+    load_sym(g_geos.project, "GEOSProject_r", false);
     load_sym(g_geos.strtree_create, "GEOSSTRtree_create_r", false);
     load_sym(g_geos.strtree_insert, "GEOSSTRtree_insert_r", false);
     load_sym(g_geos.strtree_build, "GEOSSTRtree_build_r", false);

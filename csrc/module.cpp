@@ -1170,6 +1170,10 @@ NB_MODULE(_fast_sim_cpp, m) {
           "Store an exact byte-matched square float64 matrix and its pinv in the LQR pinv cache.");
     m.def("init_fast_ego_trajectory_c", &call_legacy<py_init_fast_ego_trajectory_c>,
           "Fast C++20 extraction of EgoState trajectory into contiguous interpolation buffers.");
+    m.def("materialize_lazy_rollout_c", &call_legacy<py_materialize_lazy_rollout_c>,
+          "C++20 bulk materializer for lazy rollout EgoState trajectories.");
+    m.def("kinematic_bicycle_propagate_algo_c", &call_legacy<py_kinematic_bicycle_propagate_algo_c>,
+          "0-ULP C++20 algo_exact KinematicBicycleModel.propagate_state.");
     m.def("simple_planner_rollout_c", &call_legacy<py_simple_planner_rollout_c>,
           "Zero-EgoState C++20 straight-line rollout for SimplePlanner.");
     m.def("idm_planner_rollout_c", &call_legacy<py_idm_planner_rollout_c>,

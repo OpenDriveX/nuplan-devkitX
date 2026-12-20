@@ -46,16 +46,18 @@ class InterpolatedTrajectory(AbstractTrajectory):
         assert trajectory, "Trajectory can't be empty!"
         assert isinstance(trajectory[0], InterpolatableState)
         self._trajectory_class = trajectory[0].__class__
-        assert all(isinstance(point, self._trajectory_class) for point in trajectory)
         if len(trajectory) <= 1:
+            assert all(isinstance(point, self._trajectory_class) for point in trajectory)
             raise ValueError(f"There is not enough states in trajectory: {len(trajectory)}!")
 
         self._trajectory = trajectory
         self._fast_ego_enabled = is_fast_enabled() and self._trajectory_class is EgoState
 
         if self._fast_ego_enabled:
-            init_fast_ego_trajectory(self, trajectory)  # type: ignore[arg-type]
+            init_fast_ego_trajectory(self, trajectory, validate_cls=EgoState)  # type: ignore[arg-type]
             return
+
+        assert all(isinstance(point, self._trajectory_class) for point in trajectory)
 
         # Time points for interpolation axis
         time_series = [point.time_us for point in trajectory]

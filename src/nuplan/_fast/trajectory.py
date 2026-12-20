@@ -399,16 +399,19 @@ def fast_trim_path(path: Any, start: float, end: float) -> List[ProgressStateSE2
 # ---------------------------------------------------------------------------
 
 
-def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState]) -> None:
+def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState], validate_cls: Optional[Type[Any]] = None) -> None:
     """Populate fast EgoState interpolation arrays on an ``InterpolatedTrajectory`` instance."""
     n = len(trajectory)
     times_us = np.empty(n, dtype=np.int64)
     linear = np.empty((n, 8), dtype=np.float64)
     headings = np.empty(n, dtype=np.float64)
+    exact_mode = is_exact_math_mode()
     cpp = get_fast_sim_cpp()
     init_c = getattr(cpp, "init_fast_ego_trajectory_c", None) if cpp is not None else None
     if init_c is not None:
-        times_list, needs_unwrap = init_c(trajectory, times_us, linear, headings)
+        times_list, needs_unwrap = init_c(
+            trajectory, times_us, linear, headings, 1 if exact_mode else 0, validate_cls
+        )
         traj_obj._fast_times_us = times_us
         traj_obj._fast_times_f64 = linear[:, 0]
         traj_obj._fast_times_list = times_list
@@ -421,8 +424,10 @@ def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState]) -> None:
         traj_obj._lazy_ego_args = None
         traj_obj._function_interp_linear = None
         traj_obj._angular_interpolator = None
-        traj_obj._fast_init_exact = is_exact_math_mode()
+        traj_obj._fast_init_exact = exact_mode
         return
+    if validate_cls is not None:
+        assert all(isinstance(point, validate_cls) for point in trajectory)
     for idx, pt in enumerate(trajectory):
         t_us = int(pt._time_point.time_us)
         ra = pt.car_footprint.rear_axle
@@ -652,12 +657,30 @@ def ensure_lazy_ego_trajectory(traj_obj: Any) -> List[Any]:
             orig_exact = getattr(
                 traj_obj, "_fast_rollout_orig_exact", getattr(traj_obj, "_fast_init_exact", is_exact_math_mode())
             )
-            wb_lazy = float(vp.wheel_base) if (int_zero_acc_y and ang_states is None) else 1.0
             prev_av = (
                 float(first_ego._dynamic_car_state._angular_velocity)
                 if (int_zero_acc_y and ang_states is None and first_ego is not None)
                 else 0.0
             )
+            cpp = get_fast_sim_cpp()
+            mat_c = getattr(cpp, "materialize_lazy_rollout_c", None) if cpp is not None else None
+            if mat_c is not None:
+                traj_obj._trajectory = mat_c(
+                    first_ego,
+                    times_list,
+                    linear,
+                    headings,
+                    centers,
+                    np.ascontiguousarray(orig_xy),
+                    1 if orig_exact else 0,
+                    vp,
+                    ang_states,
+                    1 if int_zero_acc_y else 0,
+                    prev_av,
+                    (EgoState, CarFootprint, DynamicCarState, StateSE2, StateVector2D, TimePoint),
+                )
+                return traj_obj._trajectory
+            wb_lazy = float(vp.wheel_base) if (int_zero_acc_y and ang_states is None) else 1.0
             for k in range(start_k, n):
                 h = float(headings[k])
                 cf = _CF_NEW(CarFootprint)

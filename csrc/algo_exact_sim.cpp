@@ -817,16 +817,28 @@ PyObject* py_lqr_pinv_cache_put_c(PyObject* /*self*/, PyObject* args) {
 }
 
 // Fast C++20 extraction of EgoState trajectory into (times_us, linear[N,8], headings[N]).
+// Optional exact_mode (-1=property, 0=algo_exact, 1=math_exact) and ego_cls (type check) bypass Python @property overhead!
 // Returns (times_list, needs_unwrap_bool). When needs_unwrap is False, headings is already bit-exact to np.unwrap.
 PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
     PyObject* traj_obj = nullptr;
     PyObject* times_obj = nullptr;
     PyObject* linear_obj = nullptr;
     PyObject* headings_obj = nullptr;
-    if (!PyArg_ParseTuple(args, "OOOO", &traj_obj, &times_obj, &linear_obj, &headings_obj)) {
+    int exact_mode = -1;
+    PyObject* ego_cls = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOO|iO", &traj_obj, &times_obj, &linear_obj, &headings_obj, &exact_mode, &ego_cls)) {
         return nullptr;
     }
     ensure_interned_strings();
+    static PyObject* s_exact_rear_axle = nullptr;
+    static PyObject* s_vehicle_parameters = nullptr;
+    static PyObject* s_rear_axle_to_center = nullptr;
+    if (!s_exact_rear_axle) {
+        s_exact_rear_axle = PyUnicode_InternFromString("_exact_rear_axle");
+        s_vehicle_parameters = PyUnicode_InternFromString("_vehicle_parameters");
+        s_rear_axle_to_center = PyUnicode_InternFromString("rear_axle_to_center");
+    }
+
     PyObject* fast_traj = PySequence_Fast(traj_obj, "trajectory must be a sequence");
     if (!fast_traj) {
         return nullptr;
@@ -850,11 +862,24 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
     PyObject** items = PySequence_Fast_ITEMS(fast_traj);
+    PyTypeObject* ego_tp = (ego_cls != nullptr && ego_cls != Py_None && PyType_Check(ego_cls))
+        ? reinterpret_cast<PyTypeObject*>(ego_cls)
+        : nullptr;
     bool needs_unwrap = false;
     double prev_h = 0.0;
 
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* pt = items[i];
+        if (ego_tp != nullptr && Py_TYPE(pt) != ego_tp) [[unlikely]] {
+            if (PyObject_IsInstance(pt, ego_cls) != 1) {
+                Py_DECREF(times_list);
+                Py_DECREF(fast_traj);
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_AssertionError, "All trajectory states must match trajectory[0].__class__");
+                }
+                return nullptr;
+            }
+        }
         PyObject* tp = PyObject_GetAttr(pt, g_geos.str_time_point);
         if (!tp) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
         PyObject* t_obj = PyObject_GetAttr(tp, g_geos.str_time_us);
@@ -866,21 +891,93 @@ PyObject* py_init_fast_ego_trajectory_c(PyObject* /*self*/, PyObject* args) {
 
         PyObject* cf = PyObject_GetAttr(pt, g_geos.str_car_footprint);
         if (!cf) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
-        PyObject* ra = PyObject_GetAttr(cf, g_geos.str_rear_axle);
-        Py_DECREF(cf);
-        if (!ra) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
-        PyObject* ox = PyObject_GetAttr(ra, g_geos.str_x);
-        PyObject* oy = PyObject_GetAttr(ra, g_geos.str_y);
-        PyObject* oh = PyObject_GetAttr(ra, g_geos.str_heading);
-        Py_DECREF(ra);
-        if (!ox || !oy || !oh) {
-            Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
-            Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
+        double rx = 0.0, ry = 0.0, rh = 0.0;
+        PyObject* ra_owned = nullptr;
+        PyObject* ra_borrowed = nullptr;
+        bool got_ra_direct = false;
+
+        if (exact_mode == 0) {
+            PyObject** dptr = _PyObject_GetDictPtr(cf);
+            if (dptr != nullptr && *dptr != nullptr && PyDict_CheckExact(*dptr)) [[likely]] {
+                ra_borrowed = PyDict_GetItem(*dptr, g_geos.str_rear_axle);
+            }
+            if (ra_borrowed == nullptr) {
+                // Compute bit-exact algo_exact rear_axle directly from cf._center & cf._vehicle_parameters (zero @property call!)
+                PyObject* center = nullptr;
+                PyObject* vp = nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+                if (PyObject_GetOptionalAttr(cf, g_geos.str_center, &center) == 1 &&
+                    PyObject_GetOptionalAttr(cf, s_vehicle_parameters, &vp) == 1) {
+#else
+                center = PyObject_GetAttr(cf, g_geos.str_center);
+                vp = center ? PyObject_GetAttr(cf, s_vehicle_parameters) : nullptr;
+                if (center && vp) {
+#endif
+                    PyObject* or_obj = PyObject_GetAttr(vp, s_rear_axle_to_center);
+                    PyObject* ocx = or_obj ? PyObject_GetAttr(center, g_geos.str_x) : nullptr;
+                    PyObject* ocy = ocx ? PyObject_GetAttr(center, g_geos.str_y) : nullptr;
+                    PyObject* och = ocy ? PyObject_GetAttr(center, g_geos.str_heading) : nullptr;
+                    if (or_obj && ocx && ocy && och) {
+                        const double r = PyFloat_AsDouble(or_obj);
+                        const double cx = PyFloat_AsDouble(ocx);
+                        const double cy = PyFloat_AsDouble(ocy);
+                        const double ch = PyFloat_AsDouble(och);
+                        if (!PyErr_Occurred()) {
+                            const double neg_r = -r;
+                            rx = cx + neg_r * std::cos(ch);
+                            ry = cy + neg_r * std::sin(ch);
+                            rh = ch;
+                            got_ra_direct = true;
+                        } else {
+                            PyErr_Clear();
+                        }
+                    } else {
+                        PyErr_Clear();
+                    }
+                    Py_XDECREF(or_obj); Py_XDECREF(ocx); Py_XDECREF(ocy); Py_XDECREF(och);
+                } else {
+                    PyErr_Clear();
+                }
+                Py_XDECREF(center);
+                Py_XDECREF(vp);
+            }
+        } else if (exact_mode == 1) {
+#if PY_VERSION_HEX >= 0x030D0000
+            if (PyObject_GetOptionalAttr(cf, s_exact_rear_axle, &ra_owned) < 0) {
+                PyErr_Clear();
+                ra_owned = nullptr;
+            }
+#else
+            PyObject** dptr = _PyObject_GetDictPtr(cf);
+            if (dptr != nullptr && *dptr != nullptr && PyDict_CheckExact(*dptr)) {
+                ra_borrowed = PyDict_GetItem(*dptr, s_exact_rear_axle);
+            }
+#endif
         }
-        const double rx = PyFloat_AsDouble(ox);
-        const double ry = PyFloat_AsDouble(oy);
-        const double rh = PyFloat_AsDouble(oh);
-        Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh);
+
+        if (!got_ra_direct) {
+            PyObject* ra = ra_borrowed ? ra_borrowed : ra_owned;
+            if (ra == nullptr) {
+                ra_owned = PyObject_GetAttr(cf, g_geos.str_rear_axle);
+                if (!ra_owned) { Py_DECREF(cf); Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
+                ra = ra_owned;
+            }
+            PyObject* ox = PyObject_GetAttr(ra, g_geos.str_x);
+            PyObject* oy = PyObject_GetAttr(ra, g_geos.str_y);
+            PyObject* oh = PyObject_GetAttr(ra, g_geos.str_heading);
+            Py_XDECREF(ra_owned);
+            if (!ox || !oy || !oh) {
+                Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
+                Py_DECREF(cf); Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr;
+            }
+            rx = PyFloat_AsDouble(ox);
+            ry = PyFloat_AsDouble(oy);
+            rh = PyFloat_AsDouble(oh);
+            Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh);
+        } else {
+            Py_XDECREF(ra_owned);
+        }
+        Py_DECREF(cf);
 
         PyObject* dyn = PyObject_GetAttr(pt, g_geos.str_dynamic_car_state);
         if (!dyn) { Py_DECREF(times_list); Py_DECREF(fast_traj); return nullptr; }
@@ -2110,6 +2207,509 @@ PyObject* py_calculate_progress_exact_c(PyObject* /*self*/, PyObject* args) {
     }
     Py_DECREF(fast_states);
     return out;
+}
+
+namespace {
+
+struct EgoCtorCache {
+    bool ready{false};
+    PyObject* se2_cls{nullptr};
+    PyObject* vec2_cls{nullptr};
+    PyObject* tp_cls{nullptr};
+    PyObject* d_se2_x{nullptr};
+    PyObject* d_se2_y{nullptr};
+    PyObject* d_se2_h{nullptr};
+    PyObject* d_v_x{nullptr};
+    PyObject* d_v_y{nullptr};
+    PyObject* d_v_a{nullptr};
+    PyObject* d_tp_t{nullptr};
+    descrsetfunc set_se2_x{nullptr};
+    descrsetfunc set_se2_y{nullptr};
+    descrsetfunc set_se2_h{nullptr};
+    descrsetfunc set_v_x{nullptr};
+    descrsetfunc set_v_y{nullptr};
+    descrsetfunc set_v_a{nullptr};
+    descrsetfunc set_tp_t{nullptr};
+    PyObject* s_x{nullptr};
+    PyObject* s_y{nullptr};
+    PyObject* s_h{nullptr};
+    PyObject* s_ux{nullptr};
+    PyObject* s_uy{nullptr};
+    PyObject* s_uarray{nullptr};
+    PyObject* s_time_us{nullptr};
+    PyObject* s_center{nullptr};
+    PyObject* s_width{nullptr};
+    PyObject* s_length{nullptr};
+    PyObject* s_height{nullptr};
+    PyObject* s_vp{nullptr};
+    PyObject* s_ra{nullptr};
+    PyObject* s_era{nullptr};
+    PyObject* s_r2c{nullptr};
+    PyObject* s_av{nullptr};
+    PyObject* s_aa{nullptr};
+    PyObject* s_rv{nullptr};
+    PyObject* s_racc{nullptr};
+    PyObject* s_tsr{nullptr};
+    PyObject* s_cf{nullptr};
+    PyObject* s_dcs{nullptr};
+    PyObject* s_tsa{nullptr};
+    PyObject* s_auto{nullptr};
+    PyObject* s_tp{nullptr};
+    PyObject* f_zero{nullptr};
+    PyObject* i_zero{nullptr};
+};
+
+EgoCtorCache g_ego_ctor{};
+
+inline bool ensure_ego_ctor_cache(PyObject* se2_cls, PyObject* vec2_cls, PyObject* tp_cls) noexcept {
+    if (g_ego_ctor.ready && g_ego_ctor.se2_cls == se2_cls && g_ego_ctor.vec2_cls == vec2_cls && g_ego_ctor.tp_cls == tp_cls) [[likely]] {
+        return true;
+    }
+    if (!g_ego_ctor.s_x) {
+        g_ego_ctor.s_x = PyUnicode_InternFromString("x");
+        g_ego_ctor.s_y = PyUnicode_InternFromString("y");
+        g_ego_ctor.s_h = PyUnicode_InternFromString("heading");
+        g_ego_ctor.s_ux = PyUnicode_InternFromString("_x");
+        g_ego_ctor.s_uy = PyUnicode_InternFromString("_y");
+        g_ego_ctor.s_uarray = PyUnicode_InternFromString("_array");
+        g_ego_ctor.s_time_us = PyUnicode_InternFromString("time_us");
+        g_ego_ctor.s_center = PyUnicode_InternFromString("_center");
+        g_ego_ctor.s_width = PyUnicode_InternFromString("_width");
+        g_ego_ctor.s_length = PyUnicode_InternFromString("_length");
+        g_ego_ctor.s_height = PyUnicode_InternFromString("_height");
+        g_ego_ctor.s_vp = PyUnicode_InternFromString("_vehicle_parameters");
+        g_ego_ctor.s_ra = PyUnicode_InternFromString("rear_axle");
+        g_ego_ctor.s_era = PyUnicode_InternFromString("_exact_rear_axle");
+        g_ego_ctor.s_r2c = PyUnicode_InternFromString("_rear_axle_to_center_dist");
+        g_ego_ctor.s_av = PyUnicode_InternFromString("_angular_velocity");
+        g_ego_ctor.s_aa = PyUnicode_InternFromString("_angular_acceleration");
+        g_ego_ctor.s_rv = PyUnicode_InternFromString("_rear_axle_velocity_2d");
+        g_ego_ctor.s_racc = PyUnicode_InternFromString("_rear_axle_acceleration_2d");
+        g_ego_ctor.s_tsr = PyUnicode_InternFromString("_tire_steering_rate");
+        g_ego_ctor.s_cf = PyUnicode_InternFromString("_car_footprint");
+        g_ego_ctor.s_dcs = PyUnicode_InternFromString("_dynamic_car_state");
+        g_ego_ctor.s_tsa = PyUnicode_InternFromString("_tire_steering_angle");
+        g_ego_ctor.s_auto = PyUnicode_InternFromString("_is_in_auto_mode");
+        g_ego_ctor.s_tp = PyUnicode_InternFromString("_time_point");
+        g_ego_ctor.f_zero = PyFloat_FromDouble(0.0);
+        g_ego_ctor.i_zero = PyLong_FromLong(0);
+    }
+    Py_XDECREF(g_ego_ctor.d_se2_x); Py_XDECREF(g_ego_ctor.d_se2_y); Py_XDECREF(g_ego_ctor.d_se2_h);
+    Py_XDECREF(g_ego_ctor.d_v_x); Py_XDECREF(g_ego_ctor.d_v_y); Py_XDECREF(g_ego_ctor.d_v_a);
+    Py_XDECREF(g_ego_ctor.d_tp_t);
+    g_ego_ctor.d_se2_x = PyObject_GetAttr(se2_cls, g_ego_ctor.s_x);
+    g_ego_ctor.d_se2_y = PyObject_GetAttr(se2_cls, g_ego_ctor.s_y);
+    g_ego_ctor.d_se2_h = PyObject_GetAttr(se2_cls, g_ego_ctor.s_h);
+    g_ego_ctor.d_v_x = PyObject_GetAttr(vec2_cls, g_ego_ctor.s_ux);
+    g_ego_ctor.d_v_y = PyObject_GetAttr(vec2_cls, g_ego_ctor.s_uy);
+    g_ego_ctor.d_v_a = PyObject_GetAttr(vec2_cls, g_ego_ctor.s_uarray);
+    g_ego_ctor.d_tp_t = PyObject_GetAttr(tp_cls, g_ego_ctor.s_time_us);
+    if (!g_ego_ctor.d_se2_x || !g_ego_ctor.d_se2_y || !g_ego_ctor.d_se2_h ||
+        !g_ego_ctor.d_v_x || !g_ego_ctor.d_v_y || !g_ego_ctor.d_v_a || !g_ego_ctor.d_tp_t) {
+        g_ego_ctor.ready = false;
+        return false;
+    }
+    g_ego_ctor.set_se2_x = Py_TYPE(g_ego_ctor.d_se2_x)->tp_descr_set;
+    g_ego_ctor.set_se2_y = Py_TYPE(g_ego_ctor.d_se2_y)->tp_descr_set;
+    g_ego_ctor.set_se2_h = Py_TYPE(g_ego_ctor.d_se2_h)->tp_descr_set;
+    g_ego_ctor.set_v_x = Py_TYPE(g_ego_ctor.d_v_x)->tp_descr_set;
+    g_ego_ctor.set_v_y = Py_TYPE(g_ego_ctor.d_v_y)->tp_descr_set;
+    g_ego_ctor.set_v_a = Py_TYPE(g_ego_ctor.d_v_a)->tp_descr_set;
+    g_ego_ctor.set_tp_t = Py_TYPE(g_ego_ctor.d_tp_t)->tp_descr_set;
+    g_ego_ctor.se2_cls = se2_cls;
+    g_ego_ctor.vec2_cls = vec2_cls;
+    g_ego_ctor.tp_cls = tp_cls;
+    g_ego_ctor.ready = true;
+    return true;
+}
+
+inline PyObject* make_se2_fast(PyTypeObject* tp_se2, double x, double y, double h) noexcept {
+    PyObject* obj = tp_se2->tp_alloc(tp_se2, 0);
+    if (!obj) return nullptr;
+    PyObject* ox = PyFloat_FromDouble(x);
+    PyObject* oy = PyFloat_FromDouble(y);
+    PyObject* oh = PyFloat_FromDouble(h);
+    if (!ox || !oy || !oh ||
+        g_ego_ctor.set_se2_x(g_ego_ctor.d_se2_x, obj, ox) != 0 ||
+        g_ego_ctor.set_se2_y(g_ego_ctor.d_se2_y, obj, oy) != 0 ||
+        g_ego_ctor.set_se2_h(g_ego_ctor.d_se2_h, obj, oh) != 0) {
+        Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oh);
+        Py_DECREF(obj);
+        return nullptr;
+    }
+    Py_DECREF(ox); Py_DECREF(oy); Py_DECREF(oh);
+    return obj;
+}
+
+inline PyObject* make_vec2_fast(PyTypeObject* tp_vec2, PyObject* ox, PyObject* oy) noexcept {
+    PyObject* obj = tp_vec2->tp_alloc(tp_vec2, 0);
+    if (!obj) return nullptr;
+    if (g_ego_ctor.set_v_x(g_ego_ctor.d_v_x, obj, ox) != 0 ||
+        g_ego_ctor.set_v_y(g_ego_ctor.d_v_y, obj, oy) != 0 ||
+        g_ego_ctor.set_v_a(g_ego_ctor.d_v_a, obj, Py_None) != 0) {
+        Py_DECREF(obj);
+        return nullptr;
+    }
+    return obj;
+}
+
+inline PyObject* make_ego_state_full_fast(
+    PyTypeObject* tp_ego,
+    PyTypeObject* tp_cf,
+    PyTypeObject* tp_dcs,
+    PyTypeObject* tp_se2,
+    PyTypeObject* tp_vec2,
+    PyTypeObject* tp_tp,
+    double cx, double cy, double h,
+    double ra_x, double ra_y,
+    bool set_ra_key,
+    bool set_era_key,
+    double era_x, double era_y,
+    PyObject* w_obj, PyObject* l_obj, PyObject* h_obj, PyObject* vp_obj, PyObject* r_obj,
+    double vx, double vy, double ax, PyObject* ay_py,
+    double ang_v, double ang_a, double tsr, double tsa,
+    PyObject* t_us_obj) noexcept {
+    PyObject* center_se2 = make_se2_fast(tp_se2, cx, cy, h);
+    if (!center_se2) return nullptr;
+    PyObject* cf = tp_cf->tp_alloc(tp_cf, 0);
+    if (!cf) { Py_DECREF(center_se2); return nullptr; }
+    bool ok =
+        PyObject_GenericSetAttr(cf, g_ego_ctor.s_center, center_se2) == 0 &&
+        PyObject_GenericSetAttr(cf, g_ego_ctor.s_width, w_obj) == 0 &&
+        PyObject_GenericSetAttr(cf, g_ego_ctor.s_length, l_obj) == 0 &&
+        PyObject_GenericSetAttr(cf, g_ego_ctor.s_height, h_obj) == 0 &&
+        PyObject_GenericSetAttr(cf, g_ego_ctor.s_vp, vp_obj) == 0;
+    Py_DECREF(center_se2);
+    if (!ok) { Py_DECREF(cf); return nullptr; }
+
+    if (set_ra_key || set_era_key) {
+        PyObject* cf_dict = PyObject_GenericGetDict(cf, nullptr);
+        if (!cf_dict) { Py_DECREF(cf); return nullptr; }
+        if (set_ra_key) {
+            PyObject* ra_se2 = make_se2_fast(tp_se2, ra_x, ra_y, h);
+            if (!ra_se2 || PyDict_SetItem(cf_dict, g_ego_ctor.s_ra, ra_se2) != 0) {
+                Py_XDECREF(ra_se2); Py_DECREF(cf_dict); Py_DECREF(cf); return nullptr;
+            }
+            Py_DECREF(ra_se2);
+        }
+        if (set_era_key) {
+            PyObject* era_se2 = make_se2_fast(tp_se2, era_x, era_y, h);
+            if (!era_se2 || PyDict_SetItem(cf_dict, g_ego_ctor.s_era, era_se2) != 0) {
+                Py_XDECREF(era_se2); Py_DECREF(cf_dict); Py_DECREF(cf); return nullptr;
+            }
+            Py_DECREF(era_se2);
+        }
+        Py_DECREF(cf_dict);
+    }
+
+    PyObject* ovx = PyFloat_FromDouble(vx);
+    PyObject* ovy = (vy == 0.0 && !std::signbit(vy)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(vy);
+    PyObject* oax = (ax == 0.0 && !std::signbit(ax)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(ax);
+    PyObject* v_vec = (ovx && ovy) ? make_vec2_fast(tp_vec2, ovx, ovy) : nullptr;
+    PyObject* a_vec = (oax && ay_py) ? make_vec2_fast(tp_vec2, oax, ay_py) : nullptr;
+    Py_XDECREF(ovx); Py_XDECREF(ovy); Py_XDECREF(oax);
+    if (!v_vec || !a_vec) { Py_XDECREF(v_vec); Py_XDECREF(a_vec); Py_DECREF(cf); return nullptr; }
+
+    PyObject* oav = (ang_v == 0.0 && !std::signbit(ang_v)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(ang_v);
+    PyObject* oaa = (ang_a == 0.0 && !std::signbit(ang_a)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(ang_a);
+    PyObject* otsr = (tsr == 0.0 && !std::signbit(tsr)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(tsr);
+    PyObject* ndyn = (oav && oaa && otsr) ? tp_dcs->tp_alloc(tp_dcs, 0) : nullptr;
+    if (!ndyn) {
+        Py_XDECREF(oav); Py_XDECREF(oaa); Py_XDECREF(otsr);
+        Py_DECREF(v_vec); Py_DECREF(a_vec); Py_DECREF(cf); return nullptr;
+    }
+    ok =
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_r2c, r_obj) == 0 &&
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_av, oav) == 0 &&
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_aa, oaa) == 0 &&
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_rv, v_vec) == 0 &&
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_racc, a_vec) == 0 &&
+        PyObject_GenericSetAttr(ndyn, g_ego_ctor.s_tsr, otsr) == 0;
+    Py_DECREF(oav); Py_DECREF(oaa); Py_DECREF(otsr); Py_DECREF(v_vec); Py_DECREF(a_vec);
+    if (!ok) { Py_DECREF(ndyn); Py_DECREF(cf); return nullptr; }
+
+    PyObject* tp_obj = tp_tp->tp_alloc(tp_tp, 0);
+    if (!tp_obj || g_ego_ctor.set_tp_t(g_ego_ctor.d_tp_t, tp_obj, t_us_obj) != 0) {
+        Py_XDECREF(tp_obj); Py_DECREF(ndyn); Py_DECREF(cf); return nullptr;
+    }
+    PyObject* otsa = (tsa == 0.0 && !std::signbit(tsa)) ? (Py_INCREF(g_ego_ctor.f_zero), g_ego_ctor.f_zero) : PyFloat_FromDouble(tsa);
+    PyObject* ego = otsa ? tp_ego->tp_alloc(tp_ego, 0) : nullptr;
+    if (!ego) { Py_XDECREF(otsa); Py_DECREF(tp_obj); Py_DECREF(ndyn); Py_DECREF(cf); return nullptr; }
+    ok =
+        PyObject_GenericSetAttr(ego, g_ego_ctor.s_cf, cf) == 0 &&
+        PyObject_GenericSetAttr(ego, g_ego_ctor.s_dcs, ndyn) == 0 &&
+        PyObject_GenericSetAttr(ego, g_ego_ctor.s_tsa, otsa) == 0 &&
+        PyObject_GenericSetAttr(ego, g_ego_ctor.s_auto, Py_True) == 0 &&
+        PyObject_GenericSetAttr(ego, g_ego_ctor.s_tp, tp_obj) == 0;
+    Py_DECREF(otsa); Py_DECREF(tp_obj); Py_DECREF(ndyn); Py_DECREF(cf);
+    if (!ok) { Py_DECREF(ego); return nullptr; }
+    return ego;
+}
+
+}  // namespace
+
+// C++20 bulk materializer for lazy rollout InterpolatedTrajectory -> List[EgoState] (0-ULP identical to Python loop).
+PyObject* py_materialize_lazy_rollout_c(PyObject* /*self*/, PyObject* args) {
+    PyObject* first_ego = nullptr;
+    PyObject* times_list = nullptr;
+    PyObject* linear_obj = nullptr;
+    PyObject* headings_obj = nullptr;
+    PyObject* centers_obj = nullptr;
+    PyObject* orig_xy_obj = nullptr;
+    int orig_exact = 0;
+    PyObject* vp = nullptr;
+    PyObject* ang_states_obj = nullptr;
+    int int_zero_acc_y = 0;
+    double prev_av = 0.0;
+    PyObject* cls_tuple = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOiOOidO",
+            &first_ego, &times_list, &linear_obj, &headings_obj, &centers_obj,
+            &orig_xy_obj, &orig_exact, &vp, &ang_states_obj, &int_zero_acc_y, &prev_av, &cls_tuple)) {
+        return nullptr;
+    }
+    if (!PyList_Check(times_list) || !PyTuple_Check(cls_tuple) || PyTuple_GET_SIZE(cls_tuple) != 6) {
+        PyErr_SetString(PyExc_TypeError, "Invalid arguments to materialize_lazy_rollout_c");
+        return nullptr;
+    }
+    PyObject* cls_ego = PyTuple_GET_ITEM(cls_tuple, 0);
+    PyObject* cls_cf = PyTuple_GET_ITEM(cls_tuple, 1);
+    PyObject* cls_dcs = PyTuple_GET_ITEM(cls_tuple, 2);
+    PyObject* cls_se2 = PyTuple_GET_ITEM(cls_tuple, 3);
+    PyObject* cls_vec2 = PyTuple_GET_ITEM(cls_tuple, 4);
+    PyObject* cls_tp = PyTuple_GET_ITEM(cls_tuple, 5);
+    if (!ensure_ego_ctor_cache(cls_se2, cls_vec2, cls_tp)) {
+        return nullptr;
+    }
+    ScopedBuffer lin_buf, hdg_buf, ctr_buf, orig_buf, ang_buf;
+    if (!lin_buf.acquire(linear_obj) || !hdg_buf.acquire(headings_obj) ||
+        !ctr_buf.acquire(centers_obj) || !orig_buf.acquire(orig_xy_obj)) {
+        return nullptr;
+    }
+    const bool has_ang = (ang_states_obj != nullptr && ang_states_obj != Py_None);
+    if (has_ang && !ang_buf.acquire(ang_states_obj)) {
+        return nullptr;
+    }
+    const Py_ssize_t n = PyList_GET_SIZE(times_list);
+    const auto* lin = static_cast<const double*>(lin_buf.view.buf);
+    const auto* hdgs = static_cast<const double*>(hdg_buf.view.buf);
+    const auto* ctrs = static_cast<const double*>(ctr_buf.view.buf);
+    const auto* oxy = static_cast<const double*>(orig_buf.view.buf);
+    const Py_ssize_t oxy_stride = orig_buf.view.strides[0] / static_cast<Py_ssize_t>(sizeof(double));
+    const auto* ang = has_ang ? static_cast<const double*>(ang_buf.view.buf) : nullptr;
+
+    PyObject* w_obj = PyObject_GetAttrString(vp, "width");
+    PyObject* l_obj = PyObject_GetAttrString(vp, "length");
+    PyObject* h_obj = PyObject_GetAttrString(vp, "height");
+    PyObject* r_attr = PyObject_GetAttrString(vp, "rear_axle_to_center");
+    PyObject* wb_attr = (int_zero_acc_y && !has_ang) ? PyObject_GetAttrString(vp, "wheel_base") : nullptr;
+    if (!w_obj || !l_obj || !h_obj || !r_attr || (int_zero_acc_y && !has_ang && !wb_attr)) {
+        Py_XDECREF(w_obj); Py_XDECREF(l_obj); Py_XDECREF(h_obj); Py_XDECREF(r_attr); Py_XDECREF(wb_attr);
+        return nullptr;
+    }
+    const double r_val = PyFloat_AsDouble(r_attr);
+    const double wb_val = wb_attr ? PyFloat_AsDouble(wb_attr) : 1.0;
+    Py_DECREF(r_attr);
+    Py_XDECREF(wb_attr);
+    if (PyErr_Occurred()) {
+        Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj);
+        return nullptr;
+    }
+    PyObject* r_obj = PyFloat_FromDouble(r_val);
+    PyObject* out_list = r_obj ? PyList_New(n) : nullptr;
+    if (!out_list) {
+        Py_XDECREF(r_obj); Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj);
+        return nullptr;
+    }
+    Py_ssize_t start_k = 0;
+    if (first_ego != Py_None && n > 0) {
+        Py_INCREF(first_ego);
+        PyList_SET_ITEM(out_list, 0, first_ego);
+        start_k = 1;
+    }
+
+    auto* tp_ego = reinterpret_cast<PyTypeObject*>(cls_ego);
+    auto* tp_cf = reinterpret_cast<PyTypeObject*>(cls_cf);
+    auto* tp_dcs = reinterpret_cast<PyTypeObject*>(cls_dcs);
+    auto* tp_se2 = reinterpret_cast<PyTypeObject*>(cls_se2);
+    auto* tp_vec2 = reinterpret_cast<PyTypeObject*>(cls_vec2);
+    auto* tp_tp = reinterpret_cast<PyTypeObject*>(cls_tp);
+
+    for (Py_ssize_t k = start_k; k < n; ++k) {
+        const double h = hdgs[k];
+        const double* row = lin + 8 * k;
+        const double ay_val = row[6];
+        PyObject* ay_py = nullptr;
+        if (int_zero_acc_y && ay_val == 0.0 && !std::signbit(ay_val)) {
+            Py_INCREF(g_ego_ctor.i_zero);
+            ay_py = g_ego_ctor.i_zero;
+        } else if (ay_val == 0.0 && !std::signbit(ay_val)) {
+            Py_INCREF(g_ego_ctor.f_zero);
+            ay_py = g_ego_ctor.f_zero;
+        } else {
+            ay_py = PyFloat_FromDouble(ay_val);
+        }
+        double av = 0.0, aa = 0.0, tsr = 0.0;
+        if (has_ang) {
+            av = ang[3 * k];
+            aa = ang[3 * k + 1];
+            tsr = ang[3 * k + 2];
+        } else if (int_zero_acc_y) {
+            av = row[3] * 0.0 / wb_val;
+            double dt_k = 1.0;
+            if (k > 0) {
+                const long long tk = PyLong_AsLongLong(PyList_GET_ITEM(times_list, k));
+                const long long tp_prev = PyLong_AsLongLong(PyList_GET_ITEM(times_list, k - 1));
+                dt_k = static_cast<double>(tk - tp_prev) * 1e-6;
+            }
+            aa = (dt_k != 0.0) ? ((av - prev_av) / dt_k) : 0.0;
+            tsr = 0.0;
+            prev_av = av;
+        }
+        const double ox_k = oxy[k * oxy_stride];
+        const double oy_k = oxy[k * oxy_stride + 1];
+        PyObject* ego = ay_py ? make_ego_state_full_fast(
+            tp_ego, tp_cf, tp_dcs, tp_se2, tp_vec2, tp_tp,
+            ctrs[2 * k], ctrs[2 * k + 1], h,
+            ox_k, oy_k,
+            !orig_exact, orig_exact != 0, ox_k, oy_k,
+            w_obj, l_obj, h_obj, vp, r_obj,
+            row[3], row[4], row[5], ay_py,
+            av, aa, tsr, row[7],
+            PyList_GET_ITEM(times_list, k)) : nullptr;
+        Py_XDECREF(ay_py);
+        if (!ego) {
+            Py_DECREF(out_list); Py_DECREF(r_obj); Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj);
+            return nullptr;
+        }
+        PyList_SET_ITEM(out_list, k, ego);
+    }
+    Py_DECREF(r_obj); Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj);
+    return out_list;
+}
+
+// 0-ULP C++20 algo_exact KinematicBicycleModel.propagate_state (exact IEEE-754 order + direct C-API EgoState ctor).
+PyObject* py_kinematic_bicycle_propagate_algo_c(PyObject* /*self*/, PyObject* args) {
+    double dt = 0.0;
+    long long next_t_us = 0;
+    double ra_x = 0.0, ra_y = 0.0, h = 0.0;
+    double vx = 0.0, accel = 0.0, sa = 0.0, prev_ang_v = 0.0;
+    double ideal_ax = 0.0, ideal_sr = 0.0;
+    double accel_tc = 0.0, steer_tc = 0.0, max_sa = 0.0;
+    double wb = 0.0, r = 0.0;
+    PyObject* vp = nullptr;
+    PyObject* cls_tuple = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "dLddddddddddddddOO",
+            &dt, &next_t_us, &ra_x, &ra_y, &h,
+            &vx, &accel, &sa, &prev_ang_v,
+            &ideal_ax, &ideal_sr,
+            &accel_tc, &steer_tc, &max_sa, &wb, &r,
+            &vp, &cls_tuple)) {
+        return nullptr;
+    }
+    if (!PyTuple_Check(cls_tuple) || PyTuple_GET_SIZE(cls_tuple) != 6) {
+        PyErr_SetString(PyExc_TypeError, "Invalid cls_tuple");
+        return nullptr;
+    }
+    PyObject* cls_ego = PyTuple_GET_ITEM(cls_tuple, 0);
+    PyObject* cls_cf = PyTuple_GET_ITEM(cls_tuple, 1);
+    PyObject* cls_dcs = PyTuple_GET_ITEM(cls_tuple, 2);
+    PyObject* cls_se2 = PyTuple_GET_ITEM(cls_tuple, 3);
+    PyObject* cls_vec2 = PyTuple_GET_ITEM(cls_tuple, 4);
+    PyObject* cls_tp = PyTuple_GET_ITEM(cls_tuple, 5);
+    if (!ensure_ego_ctor_cache(cls_se2, cls_vec2, cls_tp)) {
+        return nullptr;
+    }
+
+    const double ideal_sa = dt * ideal_sr + sa;
+    const double upd_ax = dt / (dt + accel_tc) * (ideal_ax - accel) + accel;
+    const double upd_sa = dt / (dt + steer_tc) * (ideal_sa - sa) + sa;
+    const double upd_sr = (upd_sa - sa) / dt;
+
+    const double ch_cur = std::cos(h);
+    const double sh_cur = std::sin(h);
+    double x_dot = vx * ch_cur;
+    double y_dot = vx * sh_cur;
+    const double tan_sa = (sa == 0.0 && wb != 0.0) ? sa : std::tan(sa);
+    const double yaw_dot = vx * tan_sa / wb;
+
+    if (yaw_dot == 0.0) {
+        x_dot = (x_dot + r) + (-r);
+        y_dot = (y_dot + 0.0) + (-0.0);
+    } else {
+        const double yd_c = std::cos(yaw_dot);
+        const double yd_s = std::sin(yaw_dot);
+        x_dot = (x_dot + r * yd_c) + (-r) * yd_c;
+        y_dot = (y_dot + r * yd_s) + (-r) * yd_s;
+    }
+
+    const double next_x = ra_x + x_dot * dt;
+    const double next_y = ra_y + y_dot * dt;
+    const double nh_raw = h + yaw_dot * dt;
+    if (!std::isfinite(nh_raw)) [[unlikely]] {
+        PyErr_SetString(PyExc_AssertionError, "angle is not finite");
+        return nullptr;
+    }
+    // Exact Python `(nh_raw - (-pi)) % (2*pi) + (-pi)` semantics!
+    constexpr double kNegPi = -3.14159265358979323846;
+    constexpr double kTwoPiLocal = 6.28318530717958647692;
+    const double diff_pi = nh_raw - kNegPi;
+    double mod_val = std::fmod(diff_pi, kTwoPiLocal);
+    if (mod_val != 0.0) {
+        if ((mod_val < 0.0) != (kTwoPiLocal < 0.0)) {
+            mod_val += kTwoPiLocal;
+        }
+    } else {
+        mod_val = std::copysign(0.0, kTwoPiLocal);
+    }
+    const double next_h = mod_val + kNegPi;
+
+    const double next_vx = vx + upd_ax * dt;
+    double nsa = sa + upd_sr * dt;
+    if (std::isnan(max_sa)) {
+        nsa = max_sa;
+    } else {
+        if (nsa < -max_sa) nsa = -max_sa;
+        if (nsa > max_sa) nsa = max_sa;
+    }
+    const double tan_nsa = (nsa == 0.0 && wb != 0.0) ? nsa : std::tan(nsa);
+    const double next_ang_v = next_vx * tan_nsa / wb;
+    const double ang_a = (next_ang_v - prev_ang_v) / dt;
+
+    const double ch = std::cos(next_h);
+    const double sh = std::sin(next_h);
+    const double cx = next_x + r * ch;
+    const double cy = next_y + r * sh;
+    const double neg_r = -r;
+    const double ra_rt_x = cx + neg_r * ch;
+    const double ra_rt_y = cy + neg_r * sh;
+
+    PyObject* w_obj = PyObject_GetAttrString(vp, "width");
+    PyObject* l_obj = PyObject_GetAttrString(vp, "length");
+    PyObject* h_obj = PyObject_GetAttrString(vp, "height");
+    PyObject* r_obj = PyFloat_FromDouble(r);
+    PyObject* t_obj = PyLong_FromLongLong(next_t_us);
+    if (!w_obj || !l_obj || !h_obj || !r_obj || !t_obj) {
+        Py_XDECREF(w_obj); Py_XDECREF(l_obj); Py_XDECREF(h_obj); Py_XDECREF(r_obj); Py_XDECREF(t_obj);
+        return nullptr;
+    }
+    PyObject* ego = make_ego_state_full_fast(
+        reinterpret_cast<PyTypeObject*>(cls_ego),
+        reinterpret_cast<PyTypeObject*>(cls_cf),
+        reinterpret_cast<PyTypeObject*>(cls_dcs),
+        reinterpret_cast<PyTypeObject*>(cls_se2),
+        reinterpret_cast<PyTypeObject*>(cls_vec2),
+        reinterpret_cast<PyTypeObject*>(cls_tp),
+        cx, cy, next_h,
+        ra_rt_x, ra_rt_y,
+        true, true, next_x, next_y,
+        w_obj, l_obj, h_obj, vp, r_obj,
+        next_vx, 0.0, upd_ax, g_ego_ctor.i_zero,
+        next_ang_v, ang_a, upd_sr, nsa,
+        t_obj);
+    Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj); Py_DECREF(r_obj); Py_DECREF(t_obj);
+    return ego;
 }
 
 }  // namespace nuplan_fast

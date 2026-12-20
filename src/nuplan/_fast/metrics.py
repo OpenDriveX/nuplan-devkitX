@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import decimal
 import math
+import sys
 import threading
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
@@ -269,7 +270,14 @@ def fast_savgol_filter(
 
         return savgol_filter(arr, window_length=w, polyorder=p, deriv=d, delta=delta, axis=axis)
 
-    if exact or (arr.dtype == np.float64 and math.isfinite(dt) and dt > 0.0 and w >= 2 and get_fast_sim_cpp() is not None):
+    if exact or (
+        arr.dtype == np.float64
+        and math.isfinite(dt)
+        and dt > 0.0
+        and w >= 2
+        and "scipy.signal" not in sys.modules
+        and get_fast_sim_cpp() is not None
+    ):
         if not math.isfinite(dt) or dt <= 0.0:
             from scipy.signal import savgol_filter
 

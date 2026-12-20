@@ -48,6 +48,7 @@ struct GeosBridge {
     char (*intersects)(void* ctx, const void* g1, const void* g2){nullptr};
     int (*distance)(void* ctx, const void* g1, const void* g2, double* dist){nullptr};
     void* (*nearest_points)(void* ctx, const void* g1, const void* g2){nullptr};
+    double (*project)(void* ctx, const void* g, const void* p){nullptr};
 
     // Optional GEOS STRtree + extent C-API symbols (for exact C++ tie resolution & map spatial index)
     void* (*strtree_create)(void* ctx, size_t node_capacity){nullptr};
@@ -126,6 +127,7 @@ void* make_idm_footprint_geos(
     const double* pts, Py_ssize_t k, double half_w,
     double cx, double cy, double h, double width, double length, int cap_style = 2, bool exact_mode = false) noexcept;
 bool geos_nearest_dist_raw(void* ctx, const void* g1, const void* g2, double& out_dist) noexcept;
+bool geos_project_xy_raw(void* ctx, const void* ls_g, double x, double y, double& out_dist) noexcept;
 bool read_oriented_box(PyObject* box_obj, double& cx, double& cy, double& h, double& w, double& l) noexcept;
 PyObject* materialize_slot_geos(
     void* ctx,

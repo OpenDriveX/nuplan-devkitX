@@ -4,6 +4,7 @@ import numpy as np
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import exact_kinematic_bicycle_step
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan.common.actor_state.car_footprint import CarFootprint
 from nuplan.common.actor_state.dynamic_car_state import DynamicCarState
 from nuplan.common.actor_state.ego_state import EgoState, EgoStateDot
@@ -19,6 +20,7 @@ _CF_NEW = CarFootprint.__new__
 _DCS_NEW = DynamicCarState.__new__
 _EGO_NEW = EgoState.__new__
 _VEC_NEW = StateVector2D.__new__
+_EGO_CLS_TUPLE = (EgoState, CarFootprint, DynamicCarState, StateSE2, StateVector2D, TimePoint)
 
 
 class KinematicBicycleModel(AbstractMotionModel):
@@ -185,6 +187,46 @@ class KinematicBicycleModel(AbstractMotionModel):
             sa = state._tire_steering_angle
             ideal_ax = ideal_dynamic_state._rear_axle_acceleration_2d._x
             ideal_sr = ideal_dynamic_state._tire_steering_rate
+            vp = self._vehicle
+            wb = vp.wheel_base
+            if (
+                dt > 0.0
+                and wb != 0.0
+                and (dt + self._accel_time_constant) != 0.0
+                and (dt + self._steering_angle_time_constant) != 0.0
+                and (type(vx) is float or type(vx) is np.float64)
+                and (type(accel) is float or type(accel) is np.float64)
+                and (type(ideal_ax) is float or type(ideal_ax) is np.float64)
+                and (type(ideal_sr) is float or type(ideal_sr) is np.float64)
+                and (type(sa) is float or type(sa) is np.float64)
+                and (type(ra.x) is float or type(ra.x) is np.float64)
+                and (type(ra.y) is float or type(ra.y) is np.float64)
+                and (type(ra.heading) is float or type(ra.heading) is np.float64)
+                and (type(dyn._angular_velocity) is float or type(dyn._angular_velocity) is np.float64)
+            ):
+                cpp = get_fast_sim_cpp()
+                prop_c = getattr(cpp, "kinematic_bicycle_propagate_algo_c", None) if cpp is not None else None
+                if prop_c is not None:
+                    return prop_c(
+                        float(dt),
+                        int(state._time_point.time_us + sampling_time.time_us),
+                        float(ra.x),
+                        float(ra.y),
+                        float(ra.heading),
+                        float(vx),
+                        float(accel),
+                        float(sa),
+                        float(dyn._angular_velocity),
+                        float(ideal_ax),
+                        float(ideal_sr),
+                        float(self._accel_time_constant),
+                        float(self._steering_angle_time_constant),
+                        float(self._max_steering_angle),
+                        float(wb),
+                        float(vp.rear_axle_to_center),
+                        vp,
+                        _EGO_CLS_TUPLE,
+                    )
             ideal_sa = dt * ideal_sr + sa
 
             upd_ax = dt / (dt + self._accel_time_constant) * (ideal_ax - accel) + accel

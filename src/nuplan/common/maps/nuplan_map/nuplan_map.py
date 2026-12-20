@@ -1,3 +1,4 @@
+import math
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
@@ -14,9 +15,12 @@ from nuplan._fast.maps import (
     fast_distances_to_nearest_map_object,
     fast_get_all_lane_connectors,
     fast_get_all_map_objects,
+    fast_get_col_list,
     fast_get_proximal_map_objects,
     fast_is_in_turn_stop,
     get_col_membership_set,
+    get_fid_array,
+    get_layer_geos_index,
     get_lazy_backend_for_gpkg_db,
     reconstruct_nuplan_map,
 )
@@ -94,6 +98,7 @@ class NuPlanMap(AbstractMap):
         self._LANE_CONNECTOR_POLYGON_LAYER = 'gen_lane_connectors_scaled_width_polygons'
         self._lazy_backend: Any = None
         self._lazy_backend_checked: bool = False
+        self._fast_dispatch: Dict[SemanticMapLayer, Tuple[Any, ...]] = {}
 
     def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
         """
@@ -133,6 +138,61 @@ class NuPlanMap(AbstractMap):
 
         return raster_map
 
+    def _resolve_fast_dispatch(self, layer: SemanticMapLayer) -> Optional[Tuple[Any, ...]]:
+        """Resolve and cache a direct C++/lazy dispatch handle for ``layer``, invalidated on ``_vector_map`` mutation."""
+        dispatch = self.__dict__.get("_fast_dispatch")
+        if dispatch is None:
+            dispatch = {}
+            self._fast_dispatch = dispatch
+        entry = dispatch.get(layer)
+        if entry is not None:
+            layer_name, vec_ref, vec_len = entry[0], entry[1], entry[2]
+            cur_vec = self._vector_map.get(layer_name)
+            if cur_vec is vec_ref and (vec_ref is None or len(vec_ref) == vec_len):
+                return entry
+            dispatch.pop(layer, None)
+
+        layer_name = self._vector_layer_mapping.get(layer)
+        if layer_name is None:
+            return None
+        layer_obj = self._get_fast_layer(layer_name)
+        if layer_obj is None:
+            return None
+        cur_vec = self._vector_map.get(layer_name)
+        if isinstance(layer_obj, _LazyGpkgLayerBase):
+            entry = (
+                layer_name,
+                cur_vec,
+                0,
+                2,
+                layer_obj.is_in_xy,
+                layer_obj.nearest_fid_dist_xy,
+                layer_obj.containing_fids_xy,
+                None,
+                None,
+                self._map_objects[layer],
+            )
+            dispatch[layer] = entry
+            return entry
+        cpp, cap = get_layer_geos_index(layer_obj)
+        if cap is not None:
+            fids = get_fid_array(layer_obj)
+            entry = (
+                layer_name,
+                cur_vec,
+                len(layer_obj),
+                1,
+                cpp.geos_layer_contains_xy_c,
+                cpp.geos_layer_nearest_xy_c,
+                cpp.geos_layer_containing_indices_xy_c,
+                cap,
+                fids,
+                self._map_objects[layer],
+            )
+            dispatch[layer] = entry
+            return entry
+        return None
+
     def is_in_layer(self, point: Point2D, layer: SemanticMapLayer) -> bool:
         """Inherited, see superclass."""
         if layer == SemanticMapLayer.TURN_STOP:
@@ -146,6 +206,15 @@ class NuPlanMap(AbstractMap):
 
             return any(in_stop_line.loc[in_stop_line["stop_polygon_type_fid"] == StopLineType.TURN_STOP.value].values)
 
+        if is_fast_enabled():
+            entry = self._resolve_fast_dispatch(layer)
+            if entry is not None:
+                kind = entry[3]
+                if kind == 1:
+                    return bool(entry[4](entry[7], float(point.x), float(point.y)))
+                hit = entry[4](float(point.x), float(point.y))
+                if hit is not None:
+                    return bool(hit)
         return bool(is_in_type(point.x, point.y, self._get_fast_vector_map_layer(layer)))
 
     def get_all_map_objects(self, point: Point2D, layer: SemanticMapLayer) -> List[MapObject]:
@@ -205,6 +274,21 @@ class NuPlanMap(AbstractMap):
     ) -> Tuple[Optional[str], Optional[float]]:
         """Inherited from superclass."""
         if is_fast_enabled():
+            entry = self._resolve_fast_dispatch(layer)
+            if entry is not None:
+                px = float(point.x)
+                py = float(point.y)
+                kind = entry[3]
+                if kind == 1:
+                    fids = entry[8]
+                    if len(fids) > 0 and math.isfinite(px) and math.isfinite(py):
+                        res = entry[5](entry[7], px, py)
+                        if res is not None:
+                            return fids[res[0]], float(res[1])
+                else:
+                    res = entry[5](px, py)
+                    if res is not None:
+                        return res
             surfaces = self._get_fast_vector_map_layer(layer)
             if isinstance(surfaces, _LazyGpkgLayerBase):
                 res = surfaces.nearest_fid_dist_xy(float(point.x), float(point.y))
@@ -382,6 +466,34 @@ class NuPlanMap(AbstractMap):
             return self._get_all_lane_connectors(point)
         else:
             if is_fast_enabled():
+                entry = self._resolve_fast_dispatch(layer)
+                if entry is not None:
+                    kind = entry[3]
+                    obj_cache = entry[9]
+                    if kind == 1:
+                        hits = entry[6](entry[7], float(point.x), float(point.y))
+                        if not hits:
+                            return []
+                        fids = entry[8]
+                        out: List[MapObject] = []
+                        for idx in hits:
+                            fid = fids[idx]
+                            obj = obj_cache.get(fid)
+                            if obj is None:
+                                obj = self.get_map_object(fid, layer)
+                            out.append(obj)
+                        return out
+                    fids_hit = entry[6](float(point.x), float(point.y))
+                    if fids_hit is not None:
+                        if not fids_hit:
+                            return []
+                        out = []
+                        for fid in fids_hit:
+                            obj = obj_cache.get(fid)
+                            if obj is None:
+                                obj = self.get_map_object(fid, layer)
+                            out.append(obj)
+                        return out
                 layer_df = self._get_fast_vector_map_layer(layer)
                 return fast_get_all_map_objects(point, layer, layer_df, self.get_map_object)
             layer_df = self._get_vector_map_layer(layer)
@@ -396,7 +508,37 @@ class NuPlanMap(AbstractMap):
         :return: a list of lane connectors. An empty list if no lane connectors were found.
         """
         if is_fast_enabled():
+            lc_disp = self.__dict__.get("_fast_lc_dispatch")
+            cur_vec = self._vector_map.get(self._LANE_CONNECTOR_POLYGON_LAYER)
+            if lc_disp is not None and lc_disp[0] is cur_vec and (cur_vec is None or len(cur_vec) == lc_disp[1]):
+                kind = lc_disp[2]
+                if kind == 1:
+                    hits = lc_disp[3](lc_disp[4], float(point.x), float(point.y))
+                    if not hits:
+                        return []
+                    lc_ids = lc_disp[5]
+                    return [self._get_lane_connector(lc_ids[idx]) for idx in hits]
+                lc_strs = lc_disp[3](float(point.x), float(point.y), "lane_connector_fid")
+                if lc_strs is not None:
+                    return [self._get_lane_connector(lc_id) for lc_id in lc_strs] if lc_strs else []
             lane_connectors_df = self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
+            cur_vec = self._vector_map.get(self._LANE_CONNECTOR_POLYGON_LAYER)
+            if isinstance(lane_connectors_df, _LazyGpkgLayerBase) and hasattr(
+                lane_connectors_df, "containing_col_strs_xy"
+            ):
+                self._fast_lc_dispatch = (cur_vec, 0, 2, lane_connectors_df.containing_col_strs_xy, None, None)
+            else:
+                cpp, cap = get_layer_geos_index(lane_connectors_df)
+                if cap is not None:
+                    lc_str_list = [str(x) for x in fast_get_col_list(lane_connectors_df, "lane_connector_fid")]
+                    self._fast_lc_dispatch = (
+                        cur_vec,
+                        len(lane_connectors_df),
+                        1,
+                        cpp.geos_layer_containing_indices_xy_c,
+                        cap,
+                        lc_str_list,
+                    )
             return cast(
                 List[LaneConnector],
                 fast_get_all_lane_connectors(point, lane_connectors_df, self._get_lane_connector),

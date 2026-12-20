@@ -249,6 +249,35 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
         if is_fast_enabled():
             agg_type = self._aggregator_type
             for metric_name, metric_dataframe in metric_dataframes.items():
+                raw_df = getattr(metric_dataframe, '_dataframe', None)
+                if raw_df is not None and not raw_df.empty and 'planner_name' in raw_df.columns:
+                    planners_arr = raw_df['planner_name'].to_numpy()
+                    mask = planners_arr == planner_name
+                    if not mask.any():
+                        continue
+                    idx_pos = np.flatnonzero(mask)
+                    n_hit = len(idx_pos)
+                    scen_names = (
+                        raw_df['scenario_name'].to_numpy()[idx_pos].tolist()
+                        if 'scenario_name' in raw_df.columns
+                        else [None] * n_hit
+                    )
+                    scen_types = raw_df['scenario_type'].to_numpy()[idx_pos].tolist()
+                    log_names = raw_df['log_name'].to_numpy()[idx_pos].tolist()
+                    scores = raw_df['metric_score'].to_numpy()[idx_pos].tolist()
+                    for scenario_name, scenario_type, log_name, score in zip(
+                        scen_names, scen_types, log_names, scores
+                    ):
+                        row_dict = scenario_metric_columns.get(scenario_name)
+                        if row_dict is None:
+                            row_dict = columns.copy()
+                            scenario_metric_columns[scenario_name] = row_dict
+                        row_dict['log_name'] = log_name
+                        row_dict['planner_name'] = planner_name
+                        row_dict['scenario_type'] = scenario_type
+                        row_dict['aggregator_type'] = agg_type
+                        row_dict[metric_name] = score
+                    continue
                 dataframe = metric_dataframe.query_scenarios(planner_names=(planner_name,))
                 if dataframe.empty:
                     continue

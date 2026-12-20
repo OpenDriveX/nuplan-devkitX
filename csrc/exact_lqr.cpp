@@ -1526,6 +1526,163 @@ PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
     return Py_BuildValue("(dd)", accel_cmd, steer_rate_cmd);
 }
 
+namespace {
+
+// Pure float64 O(M) pentadiagonal LDL^T velocity profile solver for algo_exact mode.
+// Returns false on ill-conditioning or non-finite pivots so caller falls back to 106-bit DD.
+[[nodiscard]] bool solve_vel_accel_f64_fast(
+    const double* dxy,
+    const double* hdg,
+    Py_ssize_t m,
+    double dt,
+    double jerk_penalty,
+    double* out_vel) noexcept {
+    if (m <= 0 || !(dt > 0.0) || !(jerk_penalty >= 0.0) || !std::isfinite(dt) || !std::isfinite(jerk_penalty)) {
+        return false;
+    }
+    if (m == 1) {
+        const double d0 = dxy[0] * std::cos(hdg[0]) + dxy[1] * std::sin(hdg[0]);
+        const double v0 = d0 / dt;
+        if (!std::isfinite(v0)) return false;
+        out_vel[0] = v0;
+        return true;
+    }
+    if (m == 2) {
+        for (Py_ssize_t k = 0; k < 2; ++k) {
+            const double dk = dxy[2 * k] * std::cos(hdg[k]) + dxy[2 * k + 1] * std::sin(hdg[k]);
+            const double vk = dk / dt;
+            if (!std::isfinite(vk)) return false;
+            out_vel[k] = vk;
+        }
+        return true;
+    }
+    const double dt2 = dt * dt;
+    const double w = jerk_penalty / dt2;
+    if (!(dt2 > 0.0) || !std::isfinite(w) || !std::isfinite(dt2)) return false;
+    thread_local std::vector<double> p_diag, l1, l2, y_fwd;
+    const size_t n = static_cast<size_t>(m);
+    p_diag.resize(n);
+    l1.resize(n);
+    l2.resize(n);
+    y_fwd.resize(n);
+    const double w_neg2 = -2.0 * w;
+    const double w_neg4 = -4.0 * w;
+    const double w4 = 4.0 * w;
+    const double w5 = 5.0 * w;
+    const double w6 = 6.0 * w;
+    double prev_h = std::numeric_limits<double>::quiet_NaN();
+    double prev_c = 1.0, prev_s = 0.0;
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double hi = hdg[i];
+        if (!std::isfinite(hi)) return false;
+        double diag = dt2;
+        if (m == 3) diag += (i == 1 ? w4 : w);
+        else if (m == 4) diag += ((i == 0 || i == 3) ? w : w5);
+        else {
+            if (i == 0 || i == m - 1) diag += w;
+            else if (i == 1 || i == m - 2) diag += w5;
+            else diag += w6;
+        }
+        double pi = diag;
+        if (i >= 1) pi -= l1[i - 1] * l1[i - 1] * p_diag[i - 1];
+        if (i >= 2) pi -= l2[i - 2] * l2[i - 2] * p_diag[i - 2];
+        if (!(pi > 1e-12 * diag) || !std::isfinite(pi)) return false;
+        p_diag[i] = pi;
+        const double inv_pi = 1.0 / pi;
+        if (i + 1 < m) {
+            double t1 = (i == 0 || i == m - 2) ? w_neg2 : w_neg4;
+            if (i >= 1) t1 -= l1[i - 1] * l2[i - 1] * p_diag[i - 1];
+            l1[i] = t1 * inv_pi;
+        }
+        if (i + 2 < m) l2[i] = w * inv_pi;
+        double di = 0.0;
+        if (hi == 0.0) {
+            di = dxy[2 * i];
+        } else {
+            if (hi != prev_h) {
+                prev_c = std::cos(hi);
+                prev_s = std::sin(hi);
+                prev_h = hi;
+            }
+            di = dxy[2 * i] * prev_c + dxy[2 * i + 1] * prev_s;
+        }
+        double yi = dt * di;
+        if (i >= 1) yi -= l1[i - 1] * y_fwd[i - 1];
+        if (i >= 2) yi -= l2[i - 2] * y_fwd[i - 2];
+        y_fwd[i] = yi;
+    }
+    for (Py_ssize_t i = m - 1; i >= 0; --i) {
+        double vi = y_fwd[i] / p_diag[i];
+        if (i + 1 < m) vi -= l1[i] * out_vel[i + 1];
+        if (i + 2 < m) vi -= l2[i] * out_vel[i + 2];
+        if (!std::isfinite(vi)) return false;
+        out_vel[i] = vi;
+    }
+    return true;
+}
+
+// Pure float64 O(M) tridiagonal LDL^T curvature profile solver for algo_exact mode.
+// Returns false on ill-conditioning or zero/non-finite pivots so caller falls back to 106-bit DD.
+[[nodiscard]] bool solve_curv_rate_f64_fast(
+    const double* dhdg,
+    const double* vel,
+    Py_ssize_t m,
+    double dt,
+    double curv_rate_penalty,
+    double init_curv_penalty,
+    double* out_curv) noexcept {
+    if (m <= 0 || !(dt > 0.0) || !(curv_rate_penalty >= 0.0) || !(init_curv_penalty >= 0.0) ||
+        !std::isfinite(dt) || !std::isfinite(curv_rate_penalty) || !std::isfinite(init_curv_penalty)) {
+        return false;
+    }
+    if (m == 1) {
+        const double vdt = vel[0] * dt;
+        const double denom = vdt * vdt + init_curv_penalty;
+        if (!(denom > 0.0) || !std::isfinite(denom)) return false;
+        const double k0 = (vdt * dhdg[0]) / denom;
+        if (!std::isfinite(k0)) return false;
+        out_curv[0] = k0;
+        return true;
+    }
+    const double dt2 = dt * dt;
+    const double w = curv_rate_penalty / dt2;
+    if (!(dt2 > 0.0) || !std::isfinite(w)) return false;
+    thread_local std::vector<double> p_diag, l1, y_fwd;
+    const size_t n = static_cast<size_t>(m);
+    p_diag.resize(n);
+    l1.resize(n);
+    y_fwd.resize(n);
+    const double w2 = 2.0 * w;
+    const double neg_w = -w;
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double vdt = vel[i] * dt;
+        const double vdt2 = vdt * vdt;
+        if (!std::isfinite(vdt2)) return false;
+        double diag = vdt2 + ((i == 0 || i == m - 1) ? w : w2);
+        if (i == 0) diag += init_curv_penalty;
+        if (!(diag > 0.0) || !std::isfinite(diag)) return false;
+        double pi = diag;
+        if (i >= 1) pi -= l1[i - 1] * neg_w;
+        if (!(pi > 1e-12 * diag) || !std::isfinite(pi)) return false;
+        p_diag[i] = pi;
+        if (i + 1 < m) l1[i] = neg_w / pi;
+        double yi = vdt * dhdg[i];
+        if (i >= 1) yi -= l1[i - 1] * y_fwd[i - 1];
+        y_fwd[i] = yi;
+    }
+    const double k_last = y_fwd[m - 1] / p_diag[m - 1];
+    if (!std::isfinite(k_last)) return false;
+    out_curv[m - 1] = k_last;
+    for (Py_ssize_t i = m - 2; i >= 0; --i) {
+        const double ki = (y_fwd[i] / p_diag[i]) - l1[i] * out_curv[i + 1];
+        if (!std::isfinite(ki)) return false;
+        out_curv[i] = ki;
+    }
+    return true;
+}
+
+}  // namespace
+
 // Fused end-to-end algo_exact LQR tracker step (exact upstream discrete-time resampling,
 // O(M) float64 pentadiagonal/tridiagonal profile fitting, and discrete-time LTV lateral LQR).
 PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
@@ -1668,12 +1825,16 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
         dhdg[i] = principal_value_t(ph[i + 1] - ph[i]);
     }
 
-    solve_vel_accel_exact_dd(dxy.data(), ph.data(), m, dt, jp, vel_fit.data(), nullptr);
-    bool curv_zero = false;
-    solve_curv_rate_exact_dd(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data(), nullptr, &curv_zero);
-    if (curv_zero) [[unlikely]] {
-        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-        return nullptr;
+    if (!solve_vel_accel_f64_fast(dxy.data(), ph.data(), m, dt, jp, vel_fit.data())) [[unlikely]] {
+        solve_vel_accel_exact_dd(dxy.data(), ph.data(), m, dt, jp, vel_fit.data(), nullptr);
+    }
+    if (!solve_curv_rate_f64_fast(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data())) [[unlikely]] {
+        bool curv_zero = false;
+        solve_curv_rate_exact_dd(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data(), nullptr, &curv_zero);
+        if (curv_zero) [[unlikely]] {
+            PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
+            return nullptr;
+        }
     }
 
     const std::span<const double> ts_span{ts_s.data(), static_cast<size_t>(m)};

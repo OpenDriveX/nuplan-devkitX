@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -804,7 +805,16 @@ struct RawBoxRow {
 struct UniqueTrackEntry {
     uint32_t tt_off{0};
     uint32_t tt_len{0};
-    mutable PyObject* tt_hex{nullptr};  // lazily cached owned PyUnicode ref
+    mutable PyObject* tt_hex{nullptr};     // lazily cached owned PyUnicode ref
+    mutable PyObject* cached_ow{nullptr};  // lazily cached immutable width PyFloat/PyLong
+    mutable PyObject* cached_ol{nullptr};  // lazily cached immutable length PyFloat/PyLong
+    mutable PyObject* cached_oh{nullptr};  // lazily cached immutable height PyFloat/PyLong
+    mutable uint64_t cached_w_bits{0};
+    mutable uint64_t cached_l_bits{0};
+    mutable uint64_t cached_h_bits{0};
+    mutable uint8_t cached_w_type{0};
+    mutable uint8_t cached_l_type{0};
+    mutable uint8_t cached_h_type{0};
 };
 
 struct RawFrameEntry {
@@ -829,12 +839,23 @@ struct TrackedObjectFrameStore {
 #endif
             ;
         for (auto& ut : unique_tracks) {
-            PyObject* obj = ut.tt_hex;
+            PyObject* refs[4] = {ut.tt_hex, ut.cached_ow, ut.cached_ol, ut.cached_oh};
             ut.tt_hex = nullptr;
-            if (can_decref && obj != nullptr) {
-                Py_DECREF(obj);
+            ut.cached_ow = nullptr;
+            ut.cached_ol = nullptr;
+            ut.cached_oh = nullptr;
+            if (can_decref) {
+                for (PyObject* obj : refs) {
+                    if (obj != nullptr) {
+                        Py_DECREF(obj);
+                    }
+                }
             }
         }
+    }
+
+    ~TrackedObjectFrameStore() noexcept {
+        clear_py_refs_with_gil();
     }
 };
 
@@ -869,6 +890,10 @@ void raw_frame_store_destructor(PyObject* cap) {
 
 [[nodiscard]] inline PyObject* raw_val_to_py(const RawColVal& rv) noexcept {
     if (rv.ctype == kSqliteFloat) [[likely]] {
+        if (g_db_str.f_zero != nullptr && std::bit_cast<uint64_t>(rv.u.d) == 0ULL) [[unlikely]] {
+            Py_INCREF(g_db_str.f_zero);
+            return g_db_str.f_zero;
+        }
         return PyFloat_FromDouble(rv.u.d);
     }
     if (rv.ctype == kSqliteInteger) {
@@ -876,6 +901,44 @@ void raw_frame_store_destructor(PyObject* cap) {
     }
     Py_INCREF(Py_None);
     return Py_None;
+}
+
+[[nodiscard]] inline PyObject* raw_dim_cached_to_py(
+    const RawColVal& rv,
+    PyObject*& slot_obj,
+    uint64_t& slot_bits,
+    uint8_t& slot_type) noexcept {
+    if (rv.ctype == kSqliteFloat) [[likely]] {
+        const uint64_t bits = std::bit_cast<uint64_t>(rv.u.d);
+        if (slot_obj != nullptr && slot_type == kSqliteFloat && slot_bits == bits) [[likely]] {
+            Py_INCREF(slot_obj);
+            return slot_obj;
+        }
+        PyObject* obj = raw_val_to_py(rv);
+        if (obj && slot_obj == nullptr) {
+            Py_INCREF(obj);
+            slot_obj = obj;
+            slot_bits = bits;
+            slot_type = kSqliteFloat;
+        }
+        return obj;
+    }
+    if (rv.ctype == kSqliteInteger) {
+        const uint64_t bits = static_cast<uint64_t>(rv.u.i);
+        if (slot_obj != nullptr && slot_type == kSqliteInteger && slot_bits == bits) [[likely]] {
+            Py_INCREF(slot_obj);
+            return slot_obj;
+        }
+        PyObject* obj = raw_val_to_py(rv);
+        if (obj && slot_obj == nullptr) {
+            Py_INCREF(obj);
+            slot_obj = obj;
+            slot_bits = bits;
+            slot_type = kSqliteInteger;
+        }
+        return obj;
+    }
+    return raw_val_to_py(rv);
 }
 
 // Immutable, ref-counted snapshot of slot descriptors for a (StateSE2, StateVector2D, TimePoint, Metadata)
@@ -1107,6 +1170,29 @@ bool fetch_raw_rows_into_store(
         }
     }
 
+    // Pre-setup inline unique-track dedup & category mapping when entry != nullptr (avoids 2 extra 15k-row scans!)
+    std::vector<std::string> missing_tracks;
+    struct LocalTrackInfo {
+        uint32_t tt_off{0};
+        uint32_t tt_len{0};
+        uint32_t track_idx{0};
+        int16_t cat_idx{-1};
+    };
+    std::unordered_map<std::string, LocalTrackInfo, TransparentBytesHash, TransparentBytesEq> local_tt;
+    std::unordered_map<std::string, int16_t, TransparentBytesHash, TransparentBytesEq> cat_name_to_idx;
+    if (entry != nullptr) {
+        local_tt.reserve(512);
+    }
+    auto get_cat_idx = [&](const std::string& cname) -> int16_t {
+        if (cname.empty()) return -1;
+        auto it = cat_name_to_idx.find(cname);
+        if (it != cat_name_to_idx.end()) return it->second;
+        const auto idx = static_cast<int16_t>(store.cat_names.size());
+        store.cat_names.push_back(cname);
+        cat_name_to_idx.emplace(cname, idx);
+        return idx;
+    };
+
     constexpr size_t kChunkSize = 500;
     for (size_t start = 0; start < unique_blobs.size(); start += kChunkSize) {
         const size_t chunk_n = std::min(kChunkSize, unique_blobs.size() - start);
@@ -1130,6 +1216,11 @@ bool fetch_raw_rows_into_store(
             sqlite3_bind_blob(stmt, static_cast<int>(i + 1), b.data(), static_cast<int>(b.size()), SQLITE_STATIC);
         }
 
+        // Cache consecutive same-frame lidar_pc_token (SQLite index scan groups rows by lidar_pc_token!).
+        std::array<char, 64> last_lp_buf{};
+        int last_lp_len = -1;
+        RawFrameEntry* last_frame = nullptr;
+
         while (true) {
             const int rc = sqlite3_step(stmt);
             if (rc == kSqliteDone) break;
@@ -1140,8 +1231,24 @@ bool fetch_raw_rows_into_store(
             const auto* lp_ptr = static_cast<const char*>(sqlite3_column_blob(stmt, 11));
             const int lp_len = sqlite3_column_bytes(stmt, 11);
             if (!lp_ptr || lp_len <= 0) [[unlikely]] continue;
-            auto f_it = store.frames.find(std::string_view{lp_ptr, static_cast<size_t>(lp_len)});
-            if (f_it == store.frames.end()) [[unlikely]] continue;
+
+            RawFrameEntry* frame_ptr = nullptr;
+            if (last_frame != nullptr && lp_len == last_lp_len &&
+                std::memcmp(lp_ptr, last_lp_buf.data(), static_cast<size_t>(lp_len)) == 0) [[likely]] {
+                frame_ptr = last_frame;
+            } else {
+                auto f_it = store.frames.find(std::string_view{lp_ptr, static_cast<size_t>(lp_len)});
+                if (f_it == store.frames.end()) [[unlikely]] continue;
+                frame_ptr = &f_it->second;
+                if (static_cast<size_t>(lp_len) <= last_lp_buf.size()) [[likely]] {
+                    std::memcpy(last_lp_buf.data(), lp_ptr, static_cast<size_t>(lp_len));
+                    last_lp_len = lp_len;
+                    last_frame = frame_ptr;
+                } else {
+                    last_frame = nullptr;
+                    last_lp_len = -1;
+                }
+            }
 
             const auto* tt_ptr = static_cast<const uint8_t*>(sqlite3_column_blob(stmt, 0));
             const int tt_len = sqlite3_column_bytes(stmt, 0);
@@ -1151,82 +1258,93 @@ bool fetch_raw_rows_into_store(
             const int tok_len = sqlite3_column_bytes(stmt, 10);
             const uint32_t tok_sz = (tok_ptr && tok_len > 0) ? static_cast<uint32_t>(tok_len) : 0U;
 
-            const size_t cur_sz = store.arena.size();
-            if (cur_sz + static_cast<size_t>(tt_len) + static_cast<size_t>(tok_sz) >
-                static_cast<size_t>(std::numeric_limits<uint32_t>::max())) [[unlikely]] {
-                sqlite3_finalize(stmt);
-                return false;
-            }
-
             RawBoxRow row{};
-            row.tt_off = static_cast<uint32_t>(cur_sz);
-            row.tt_len = static_cast<uint32_t>(tt_len);
-            store.arena.insert(store.arena.end(), tt_ptr, tt_ptr + tt_len);
-            row.tok_off = static_cast<uint32_t>(store.arena.size());
-            row.tok_len = tok_sz;
-            if (tok_sz > 0) {
-                store.arena.insert(store.arena.end(), tok_ptr, tok_ptr + tok_sz);
+            if (entry != nullptr) [[likely]] {
+                const std::string_view tt_sv(reinterpret_cast<const char*>(tt_ptr), static_cast<size_t>(tt_len));
+                auto lt_it = local_tt.find(tt_sv);
+                if (lt_it != local_tt.end()) [[likely]] {
+                    row.tt_off = lt_it->second.tt_off;
+                    row.tt_len = lt_it->second.tt_len;
+                    row.track_idx = lt_it->second.track_idx;
+                    row.cat_idx = lt_it->second.cat_idx;
+                } else {
+                    const size_t cur_sz = store.arena.size();
+                    if (cur_sz + static_cast<size_t>(tt_len) + static_cast<size_t>(tok_sz) >
+                        static_cast<size_t>(std::numeric_limits<uint32_t>::max())) [[unlikely]] {
+                        sqlite3_finalize(stmt);
+                        return false;
+                    }
+                    const uint32_t new_off = static_cast<uint32_t>(cur_sz);
+                    const uint32_t new_len = static_cast<uint32_t>(tt_len);
+                    store.arena.insert(store.arena.end(), tt_ptr, tt_ptr + tt_len);
+                    const uint32_t tidx = static_cast<uint32_t>(store.unique_tracks.size());
+                    store.unique_tracks.push_back(UniqueTrackEntry{.tt_off = new_off, .tt_len = new_len});
+                    int16_t cidx = -2;
+                    auto cached = entry->track_to_cat.find(tt_sv);
+                    if (cached != entry->track_to_cat.end()) {
+                        cidx = get_cat_idx(cached->second);
+                    } else {
+                        missing_tracks.emplace_back(tt_sv);
+                    }
+                    local_tt.emplace(std::string(tt_sv), LocalTrackInfo{new_off, new_len, tidx, cidx});
+                    row.tt_off = new_off;
+                    row.tt_len = new_len;
+                    row.track_idx = tidx;
+                    row.cat_idx = cidx;
+                }
+                const size_t tok_base = store.arena.size();
+                if (tok_base + static_cast<size_t>(tok_sz) >
+                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())) [[unlikely]] {
+                    sqlite3_finalize(stmt);
+                    return false;
+                }
+                row.tok_off = static_cast<uint32_t>(tok_base);
+                row.tok_len = tok_sz;
+                if (tok_sz > 0) {
+                    store.arena.insert(store.arena.end(), tok_ptr, tok_ptr + tok_sz);
+                }
+            } else {
+                const size_t cur_sz = store.arena.size();
+                if (cur_sz + static_cast<size_t>(tt_len) + static_cast<size_t>(tok_sz) >
+                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())) [[unlikely]] {
+                    sqlite3_finalize(stmt);
+                    return false;
+                }
+                row.tt_off = static_cast<uint32_t>(cur_sz);
+                row.tt_len = static_cast<uint32_t>(tt_len);
+                store.arena.insert(store.arena.end(), tt_ptr, tt_ptr + tt_len);
+                row.tok_off = static_cast<uint32_t>(store.arena.size());
+                row.tok_len = tok_sz;
+                if (tok_sz > 0) {
+                    store.arena.insert(store.arena.end(), tok_ptr, tok_ptr + tok_sz);
+                }
             }
             for (int c = 0; c < 9; ++c) {
                 row.cols[c] = col_to_raw_val(stmt, c + 1);
             }
-            f_it->second.rows.push_back(row);
+            frame_ptr->rows.push_back(row);
         }
         sqlite3_finalize(stmt);
     }
 
     if (entry != nullptr) {
-        // Resolve unique missing track_tokens via PK query (0.2 ms for ~300 tracks!)
-        std::vector<std::string> missing_tracks;
-        std::unordered_map<std::string_view, std::pair<int16_t, uint32_t>, TransparentBytesHash, TransparentBytesEq> local_tt;
-        const uint8_t* arena_ptr = store.arena.data();
-        std::unordered_map<std::string, int16_t, TransparentBytesHash, TransparentBytesEq> cat_name_to_idx;
-
-        auto get_cat_idx = [&](const std::string& cname) -> int16_t {
-            if (cname.empty()) return -1;
-            auto it = cat_name_to_idx.find(cname);
-            if (it != cat_name_to_idx.end()) return it->second;
-            const auto idx = static_cast<int16_t>(store.cat_names.size());
-            store.cat_names.push_back(cname);
-            cat_name_to_idx.emplace(cname, idx);
-            return idx;
-        };
-
-        for (auto& [_, f] : store.frames) {
-            for (const auto& r : f.rows) {
-                std::string_view sv(reinterpret_cast<const char*>(arena_ptr + r.tt_off), r.tt_len);
-                if (local_tt.find(sv) != local_tt.end()) continue;
-                const uint32_t tidx = static_cast<uint32_t>(store.unique_tracks.size());
-                store.unique_tracks.push_back(UniqueTrackEntry{.tt_off = r.tt_off, .tt_len = r.tt_len, .tt_hex = nullptr});
-                auto cached = entry->track_to_cat.find(sv);
-                if (cached != entry->track_to_cat.end()) {
-                    local_tt.emplace(sv, std::pair<int16_t, uint32_t>{get_cat_idx(cached->second), tidx});
-                } else {
-                    local_tt.emplace(sv, std::pair<int16_t, uint32_t>{-2, tidx});
-                    missing_tracks.emplace_back(sv);
-                }
-            }
-        }
         if (!missing_tracks.empty()) {
             if (!ensure_track_categories(*entry, missing_tracks)) {
                 return false;
             }
-            for (auto& [sv, pair_val] : local_tt) {
-                if (pair_val.first == -2) {
+            std::vector<int16_t> track_cat_fix(store.unique_tracks.size(), -1);
+            for (auto& [sv, info] : local_tt) {
+                if (info.cat_idx == -2) {
                     auto cached = entry->track_to_cat.find(sv);
-                    pair_val.first = (cached != entry->track_to_cat.end()) ? get_cat_idx(cached->second) : -1;
+                    info.cat_idx = (cached != entry->track_to_cat.end()) ? get_cat_idx(cached->second) : -1;
                 }
+                track_cat_fix[info.track_idx] = info.cat_idx;
             }
-        }
-        for (auto& [_, f] : store.frames) {
-            for (auto& r : f.rows) {
-                std::string_view sv(reinterpret_cast<const char*>(arena_ptr + r.tt_off), r.tt_len);
-                auto it = local_tt.find(sv);
-                if (it != local_tt.end()) {
-                    r.cat_idx = it->second.first;
-                    r.track_idx = it->second.second;
-                } else {
-                    r.cat_idx = -1;
+            for (auto& [_, f] : store.frames) {
+                for (auto& r : f.rows) {
+                    if (r.cat_idx == -2) {
+                        r.cat_idx = track_cat_fix[r.track_idx];
+                    }
                 }
             }
         }
@@ -1241,6 +1359,87 @@ struct CatResolved {
     bool is_agent{false};
     bool allowed{true};
     bool unknown{false};
+};
+
+// Direct C dict lookup into _IncrementalTrackIdCache._cache on cache hit (98%+ of rows),
+// falling back to PyObject_CallOneArg on misses and bumping _hits once on scope exit.
+struct TidCacheGuard {
+    PyObject* fn{nullptr};
+    PyObject* dict{nullptr};
+    Py_ssize_t c_hits{0};
+    explicit TidCacheGuard(PyObject* track_fn) noexcept : fn(track_fn) {
+        PyObject* attr = PyObject_GetAttr(track_fn, g_db_str.s_ucache);
+        if (attr != nullptr) {
+            if (PyDict_CheckExact(attr)) {
+                dict = attr;
+            } else {
+                Py_DECREF(attr);
+            }
+        } else {
+            PyErr_Clear();
+        }
+    }
+    ~TidCacheGuard() noexcept {
+        if (dict != nullptr) {
+            if (c_hits > 0 && !PyErr_Occurred()) {
+                PyObject* cur_hits = PyObject_GetAttr(fn, g_db_str.s_uhits);
+                if (cur_hits != nullptr && PyLong_CheckExact(cur_hits)) {
+                    const long long v = PyLong_AsLongLong(cur_hits);
+                    if (!PyErr_Occurred()) {
+                        PyObject* new_hits = PyLong_FromLongLong(v + static_cast<long long>(c_hits));
+                        if (new_hits != nullptr) {
+                            PyObject_SetAttr(fn, g_db_str.s_uhits, new_hits);
+                            Py_DECREF(new_hits);
+                        }
+                    }
+                    PyErr_Clear();
+                } else {
+                    PyErr_Clear();
+                }
+                Py_XDECREF(cur_hits);
+            }
+            Py_DECREF(dict);
+        }
+    }
+};
+
+struct ScopedCatTable {
+    std::vector<CatResolved> entries;
+    ~ScopedCatTable() noexcept {
+        for (auto& c : entries) Py_XDECREF(c.cat_name);
+    }
+    bool build(
+        const TrackedObjectFrameStore& store,
+        PyObject* cat_map,
+        PyObject* allowed_cats,
+        bool filter_cats) noexcept {
+        entries.resize(store.cat_names.size());
+        for (size_t ci = 0; ci < store.cat_names.size(); ++ci) {
+            PyObject* cname = PyUnicode_FromStringAndSize(
+                store.cat_names[ci].data(), static_cast<Py_ssize_t>(store.cat_names[ci].size()));
+            if (!cname) {
+                return false;
+            }
+            entries[ci].cat_name = cname;
+            PyObject* info = PyDict_GetItem(cat_map, cname);  // borrowed
+            if (info == nullptr) {
+                entries[ci].unknown = true;
+            } else {
+                entries[ci].tracked_type = PyTuple_GET_ITEM(info, 0);
+                entries[ci].is_agent = PyObject_IsTrue(PyTuple_GET_ITEM(info, 1)) > 0;
+                if (filter_cats) {
+                    const int has_cat = PySet_Contains(allowed_cats, cname);
+                    if (has_cat < 0) {
+                        return false;
+                    }
+                    entries[ci].allowed = (has_cat > 0);
+                } else {
+                    entries[ci].allowed = true;
+                }
+            }
+        }
+        return true;
+    }
 };
 
 // Materialize one frame's RawBoxRows in exact SQLite row order.
@@ -1264,97 +1463,40 @@ bool materialize_frame_rows(
     PyTypeObject* tp_vec2,
     PyTypeObject* tp_tp,
     std::vector<PyObject*>& out_objs,
-    bool& unknown_category) {
+    bool& unknown_category,
+    const std::vector<CatResolved>* pre_cats = nullptr,
+    TidCacheGuard* pre_tid_guard = nullptr) {
     if (rows.empty() || ts_obj == nullptr) {
         return true;
     }
 
     const bool use_embedded = store.has_embedded_meta && (track_to_cat == nullptr || track_to_cat == Py_None);
-    std::vector<CatResolved> cat_table;
-    auto cleanup_cats = [&]() noexcept {
-        for (auto& c : cat_table) Py_XDECREF(c.cat_name);
-    };
-    if (use_embedded) {
-        cat_table.resize(store.cat_names.size());
-        for (size_t ci = 0; ci < store.cat_names.size(); ++ci) {
-            PyObject* cname = PyUnicode_FromStringAndSize(
-                store.cat_names[ci].data(), static_cast<Py_ssize_t>(store.cat_names[ci].size()));
-            if (!cname) {
-                cleanup_cats();
-                return false;
-            }
-            cat_table[ci].cat_name = cname;
-            PyObject* info = PyDict_GetItem(cat_map, cname);  // borrowed
-            if (info == nullptr) {
-                cat_table[ci].unknown = true;
-            } else {
-                cat_table[ci].tracked_type = PyTuple_GET_ITEM(info, 0);
-                cat_table[ci].is_agent = PyObject_IsTrue(PyTuple_GET_ITEM(info, 1)) > 0;
-                if (filter_cats) {
-                    const int has_cat = PySet_Contains(allowed_cats, cname);
-                    if (has_cat < 0) {
-                        cleanup_cats();
-                        return false;
-                    }
-                    cat_table[ci].allowed = (has_cat > 0);
-                } else {
-                    cat_table[ci].allowed = true;
-                }
-            }
+    ScopedCatTable local_cats;
+    const std::vector<CatResolved>* cat_table_ptr = pre_cats;
+    if (use_embedded && cat_table_ptr == nullptr) {
+        if (!local_cats.build(store, cat_map, allowed_cats, filter_cats)) {
+            return false;
         }
+        cat_table_ptr = &local_cats.entries;
     }
 
     PyObject* tp_obj = tp_tp->tp_alloc(tp_tp, 0);
     if (!tp_obj || sd.set_tp_t(sd.d_tp_t, tp_obj, ts_obj) != 0) {
         Py_XDECREF(tp_obj);
-        cleanup_cats();
         return false;
     }
 
     out_objs.reserve(rows.size());
     const uint8_t* arena_ptr = store.arena.data();
 
-    // Direct C dict lookup into _IncrementalTrackIdCache._cache on cache hit (98%+ of rows),
-    // falling back to PyObject_CallOneArg on misses and bumping _hits once on scope exit.
-    struct TidCacheGuard {
-        PyObject* fn{nullptr};
-        PyObject* dict{nullptr};
-        Py_ssize_t c_hits{0};
-        explicit TidCacheGuard(PyObject* track_fn) noexcept : fn(track_fn) {
-            PyObject* attr = PyObject_GetAttr(track_fn, g_db_str.s_ucache);
-            if (attr != nullptr) {
-                if (PyDict_CheckExact(attr)) {
-                    dict = attr;
-                } else {
-                    Py_DECREF(attr);
-                }
-            } else {
-                PyErr_Clear();
-            }
-        }
-        ~TidCacheGuard() noexcept {
-            if (dict != nullptr) {
-                if (c_hits > 0 && !PyErr_Occurred()) {
-                    PyObject* cur_hits = PyObject_GetAttr(fn, g_db_str.s_uhits);
-                    if (cur_hits != nullptr && PyLong_CheckExact(cur_hits)) {
-                        const long long v = PyLong_AsLongLong(cur_hits);
-                        if (!PyErr_Occurred()) {
-                            PyObject* new_hits = PyLong_FromLongLong(v + static_cast<long long>(c_hits));
-                            if (new_hits != nullptr) {
-                                PyObject_SetAttr(fn, g_db_str.s_uhits, new_hits);
-                                Py_DECREF(new_hits);
-                            }
-                        }
-                        PyErr_Clear();
-                    } else {
-                        PyErr_Clear();
-                    }
-                    Py_XDECREF(cur_hits);
-                }
-                Py_DECREF(dict);
-            }
-        }
-    } tid_guard(track_id_fn);
+    std::unique_ptr<TidCacheGuard> local_tid_guard;
+    TidCacheGuard* tid_guard_ptr = pre_tid_guard;
+    if (tid_guard_ptr == nullptr) {
+        local_tid_guard = std::make_unique<TidCacheGuard>(track_id_fn);
+        tid_guard_ptr = local_tid_guard.get();
+    }
+    TidCacheGuard& tid_guard = *tid_guard_ptr;
+    auto cleanup_cats = [&]() noexcept {};
 
     for (const RawBoxRow& r : rows) {
         const uint8_t* tt_ptr = arena_ptr + r.tt_off;
@@ -1365,10 +1507,9 @@ bool materialize_frame_rows(
 
         if (use_embedded) [[likely]] {
             if (r.cat_idx < 0) continue;  // dangling FK excluded like INNER JOIN
-            const auto& cr = cat_table[static_cast<size_t>(r.cat_idx)];
+            const auto& cr = (*cat_table_ptr)[static_cast<size_t>(r.cat_idx)];
             if (cr.unknown) [[unlikely]] {
                 Py_DECREF(tp_obj);
-                cleanup_cats();
                 unknown_category = true;
                 return true;
             }
@@ -1459,13 +1600,23 @@ bool materialize_frame_rows(
             continue;
         }
 
-        // StateSE2(x, y, yaw)
+        // StateSE2(x, y, yaw) + per-track immutable (width, length, height) PyFloat cache
         PyObject* ox = raw_val_to_py(r.cols[0]);
         PyObject* oy = raw_val_to_py(r.cols[1]);
         PyObject* oyaw = raw_val_to_py(r.cols[3]);
-        PyObject* ow = raw_val_to_py(r.cols[4]);
-        PyObject* ol = raw_val_to_py(r.cols[5]);
-        PyObject* oh = raw_val_to_py(r.cols[6]);
+        PyObject* ow = nullptr;
+        PyObject* ol = nullptr;
+        PyObject* oh = nullptr;
+        if (r.track_idx < store.unique_tracks.size()) [[likely]] {
+            const auto& ut = store.unique_tracks[r.track_idx];
+            ow = raw_dim_cached_to_py(r.cols[4], ut.cached_ow, ut.cached_w_bits, ut.cached_w_type);
+            ol = raw_dim_cached_to_py(r.cols[5], ut.cached_ol, ut.cached_l_bits, ut.cached_l_type);
+            oh = raw_dim_cached_to_py(r.cols[6], ut.cached_oh, ut.cached_h_bits, ut.cached_h_type);
+        } else {
+            ow = raw_val_to_py(r.cols[4]);
+            ol = raw_val_to_py(r.cols[5]);
+            oh = raw_val_to_py(r.cols[6]);
+        }
         if (!ox || !oy || !oyaw || !ow || !ol || !oh) {
             Py_XDECREF(ox); Py_XDECREF(oy); Py_XDECREF(oyaw);
             Py_XDECREF(ow); Py_XDECREF(ol); Py_XDECREF(oh);
@@ -2156,6 +2307,21 @@ PyObject* fetch_parsed_tracked_objects_direct_raw(
         cleanup_ts();
     };
 
+    // Hoist category table, track_id cache guard, and scratch vector ONCE across all frames!
+    ScopedCatTable batch_cats;
+    const std::vector<CatResolved>* batch_cats_ptr = nullptr;
+    if (store.has_embedded_meta && !has_py_t2c) {
+        if (!batch_cats.build(store, cat_map, allowed_cats, filter_cats)) {
+            cleanup_tuples();
+            Py_DECREF(fast_tokens);
+            return nullptr;
+        }
+        batch_cats_ptr = &batch_cats.entries;
+    }
+    TidCacheGuard batch_tid_guard(track_id_fn);
+    std::vector<PyObject*> objs;
+    objs.reserve(128);
+
     // Materialize strictly in tokens_seq order (NOT SQLite index order!)
     for (size_t bi = 0; bi < unique_frames.size(); ++bi) {
         const auto& uf = unique_frames[bi];
@@ -2169,7 +2335,7 @@ PyObject* fetch_parsed_tracked_objects_direct_raw(
             }
             continue;
         }
-        std::vector<PyObject*> objs;
+        objs.clear();
         bool unknown_category = false;
         const bool ok = materialize_frame_rows(
             store,
@@ -2189,7 +2355,9 @@ PyObject* fetch_parsed_tracked_objects_direct_raw(
             reinterpret_cast<PyTypeObject*>(cls_vec2),
             reinterpret_cast<PyTypeObject*>(cls_tp),
             objs,
-            unknown_category);
+            unknown_category,
+            batch_cats_ptr,
+            &batch_tid_guard);
         if (!ok) {
             for (PyObject* o : objs) Py_DECREF(o);
             cleanup_tuples();
