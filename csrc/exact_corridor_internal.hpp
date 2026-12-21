@@ -488,6 +488,7 @@ struct PrecomputedPathSegments {
     std::vector<uint8_t> sector_valid;    // size win_hi - win_lo
     std::vector<BlockAABB> seg_blocks;    // local coords relative to ox, oy
     std::vector<BlockAABB> sec_blocks;    // local coords relative to ox, oy
+    std::vector<Py_ssize_t> sharp_secs;   // sorted indices k where sector_valid[k] && cos(bend) < 0.9801
 
     void build_range(const double* xy, Py_ssize_t lo, Py_ssize_t hi, double half_w) noexcept {
         seg_obbs.clear();
@@ -496,6 +497,7 @@ struct PrecomputedPathSegments {
         sector_valid.clear();
         seg_blocks.clear();
         sec_blocks.clear();
+        sharp_secs.clear();
         hw = half_w;
         ox = oy = 0.0;
         if (hi <= lo || half_w < 0.0) {
@@ -537,6 +539,9 @@ struct PrecomputedPathSegments {
                 if (make_join_sector(ax, ay, half_w, seg_obbs[prev_valid].ux, seg_obbs[prev_valid].uy, ux, uy, sec)) {
                     join_sectors[k] = sec;
                     sector_valid[k] = 1;
+                    if (sec.ax * sec.bx + sec.ay * sec.by < 0.9801) {
+                        sharp_secs.push_back(k);
+                    }
                 }
             }
             prev_valid = k;
@@ -2760,6 +2765,115 @@ inline bool geomset_intersects_slice_view(const ExactGeomSet& gs, const Corridor
     return false;
 }
 
+// Exact Euclidean distance between ExactGeomSet and CorridorSliceView bounded by best_ub.
+inline double geomset_dist_slice_view(const ExactGeomSet& gs, const CorridorSliceView& v, double best_ub) noexcept {
+    const double gb_g[4] = {gs.minx, gs.miny, gs.maxx, gs.maxy};
+    const double vb_g[4] = {v.minx, v.miny, v.maxx, v.maxy};
+    if (aabb_dist(gb_g, vb_g) >= best_ub) return best_ub;
+    const double ox = v.ox, oy = v.oy;
+    const double gb[4] = {gs.minx - ox, gs.miny - oy, gs.maxx - ox, gs.maxy - oy};
+    double best = best_ub;
+    for (int i = 0; i < v.n_extra; ++i) {
+        const auto& s = v.extra_segs[i];
+        const double sb[4] = {s.minx, s.miny, s.maxx, s.maxy};
+        if (aabb_dist(gb, sb) >= best) continue;
+        best = geomset_dist_obb_shifted(gs, s, ox, oy, best);
+        if (best == 0.0) return 0.0;
+    }
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        const auto& sc = v.extra_sectors[i];
+        const double db[4] = {sc.minx, sc.miny, sc.maxx, sc.maxy};
+        if (aabb_dist(gb, db) >= best) continue;
+        best = geomset_dist_sector_shifted(gs, sc, ox, oy, best);
+        if (best == 0.0) return 0.0;
+    }
+    if (v.base != nullptr) {
+        const PrecomputedPathSegments& pre = *v.base;
+        if (v.seg_lo < v.seg_hi) {
+            const Py_ssize_t b0 = v.seg_lo / kBlockSegs;
+            const Py_ssize_t b1 = (v.seg_hi - 1) / kBlockSegs;
+            for (Py_ssize_t b = b0; b <= b1; ++b) {
+                const auto& blk = pre.seg_blocks[b];
+                const double bb[4] = {blk.minx, blk.miny, blk.maxx, blk.maxy};
+                if (aabb_dist(gb, bb) >= best) continue;
+                const Py_ssize_t k0 = std::max(v.seg_lo, blk.seg_start);
+                const Py_ssize_t k1 = std::min(v.seg_hi, blk.seg_end);
+                for (Py_ssize_t k = k0; k < k1; ++k) {
+                    if (!pre.seg_valid[k]) continue;
+                    const auto& s = pre.seg_obbs[k];
+                    const double sb[4] = {s.minx, s.miny, s.maxx, s.maxy};
+                    if (aabb_dist(gb, sb) >= best) continue;
+                    best = geomset_dist_obb_shifted(gs, s, ox, oy, best);
+                    if (best == 0.0) return 0.0;
+                }
+            }
+        }
+        if (v.sec_lo < v.sec_hi) {
+            const Py_ssize_t b0 = v.sec_lo / kBlockSegs;
+            const Py_ssize_t b1 = (v.sec_hi - 1) / kBlockSegs;
+            for (Py_ssize_t b = b0; b <= b1; ++b) {
+                const auto& blk = pre.sec_blocks[b];
+                if (blk.minx > blk.maxx) continue;
+                const double bb[4] = {blk.minx, blk.miny, blk.maxx, blk.maxy};
+                if (aabb_dist(gb, bb) >= best) continue;
+                const Py_ssize_t k0 = std::max(v.sec_lo, blk.seg_start);
+                const Py_ssize_t k1 = std::min(v.sec_hi, blk.seg_end);
+                for (Py_ssize_t k = k0; k < k1; ++k) {
+                    if (!pre.sector_valid[k]) continue;
+                    const auto& sc = pre.join_sectors[k];
+                    const double db[4] = {sc.minx, sc.miny, sc.maxx, sc.maxy};
+                    if (aabb_dist(gb, db) >= best) continue;
+                    best = geomset_dist_sector_shifted(gs, sc, ox, oy, best);
+                    if (best == 0.0) return 0.0;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// O(log S) check whether all join sectors in CorridorSliceView are gentle (cos >= 0.9801).
+inline bool slice_view_is_gentle(const CorridorSliceView& v) noexcept {
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        const auto& sc = v.extra_sectors[i];
+        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) return false;
+    }
+    if (v.base != nullptr && v.sec_lo < v.sec_hi && !v.base->sharp_secs.empty()) {
+        const auto& ss = v.base->sharp_secs;
+        auto it = std::lower_bound(ss.begin(), ss.end(), v.sec_lo);
+        if (it != ss.end() && *it < v.sec_hi) return false;
+    }
+    return true;
+}
+
+// Check if all corridor join sectors overlapping candidate AABB [cminx..cmaxy] (padded) are gentle (cos >= 0.9801).
+inline bool slice_view_local_gentle(
+    const CorridorSliceView& v,
+    double cminx, double cminy, double cmaxx, double cmaxy,
+    double pad = 1e-3) noexcept {
+    const double ox = v.ox, oy = v.oy;
+    const double lx0 = cminx - ox - pad;
+    const double ly0 = cminy - oy - pad;
+    const double lx1 = cmaxx - ox + pad;
+    const double ly1 = cmaxy - oy + pad;
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        const auto& sc = v.extra_sectors[i];
+        if (sc.maxx < lx0 || sc.minx > lx1 || sc.maxy < ly0 || sc.miny > ly1) continue;
+        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) return false;
+    }
+    if (v.base != nullptr && v.sec_lo < v.sec_hi && !v.base->sharp_secs.empty()) {
+        const auto& pre = *v.base;
+        const auto& ss = pre.sharp_secs;
+        auto it = std::lower_bound(ss.begin(), ss.end(), v.sec_lo);
+        for (; it != ss.end() && *it < v.sec_hi; ++it) {
+            const auto& sc = pre.join_sectors[*it];
+            if (sc.maxx < lx0 || sc.minx > lx1 || sc.maxy < ly0 || sc.miny > ly1) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
 static constexpr const char* kExactGeomPathHitsName = "nuplan_fast.ExactGeomPathHits";
 
 // Precomputed ExactGeomSet + sorted segment/sector hit indices against a fixed PrecomputedPathSegments.
@@ -2972,6 +3086,8 @@ struct CachedSlotCorridor {
     Py_ssize_t poly_n{0};
     uint64_t poly_ehw_bits{0};
     ExactCorridor corr;
+    ExactGeomSet gs;
+    void* gs_geos_ptr{nullptr};
     // Lazy pure-C++ GEOS projected footprint cache for algo_exact IDM agents (zero Python allocs).
     std::vector<double> fp_abs_pts;
     double fp_px{0.0};
@@ -2985,6 +3101,7 @@ struct CachedSlotCorridor {
     bool has_fp_env{false};
     bool valid{false};
     bool has_corr{false};
+    bool has_gs{false};
     bool from_poly{false};
 
     void clear_geos() noexcept {
@@ -3009,6 +3126,8 @@ struct CachedSlotCorridor {
           poly_n(o.poly_n),
           poly_ehw_bits(o.poly_ehw_bits),
           corr(std::move(o.corr)),
+          gs(std::move(o.gs)),
+          gs_geos_ptr(o.gs_geos_ptr),
           fp_abs_pts(std::move(o.fp_abs_pts)),
           fp_px(o.fp_px),
           fp_py(o.fp_py),
@@ -3021,8 +3140,11 @@ struct CachedSlotCorridor {
           has_fp_env(o.has_fp_env),
           valid(o.valid),
           has_corr(o.has_corr),
+          has_gs(o.has_gs),
           from_poly(o.from_poly) {
         o.geos_fp = nullptr;
+        o.gs_geos_ptr = nullptr;
+        o.has_gs = false;
     }
     CachedSlotCorridor& operator=(CachedSlotCorridor&& o) noexcept {
         if (this != &o) {
@@ -3033,6 +3155,8 @@ struct CachedSlotCorridor {
             poly_n = o.poly_n;
             poly_ehw_bits = o.poly_ehw_bits;
             corr = std::move(o.corr);
+            gs = std::move(o.gs);
+            gs_geos_ptr = o.gs_geos_ptr;
             fp_abs_pts = std::move(o.fp_abs_pts);
             fp_px = o.fp_px;
             fp_py = o.fp_py;
@@ -3045,8 +3169,11 @@ struct CachedSlotCorridor {
             has_fp_env = o.has_fp_env;
             valid = o.valid;
             has_corr = o.has_corr;
+            has_gs = o.has_gs;
             from_poly = o.from_poly;
             o.geos_fp = nullptr;
+            o.gs_geos_ptr = nullptr;
+            o.has_gs = false;
         }
         return *this;
     }
@@ -3142,6 +3269,8 @@ inline const ExactCorridor* resolve_slot_corridor(
             auto& entry = corr_cache->slots[static_cast<size_t>(idx)];
             entry.corr.build(pts, n_pts, ehw, false);
             entry.has_corr = !entry.corr.seg_obbs.empty();
+            entry.has_gs = false;
+            entry.gs_geos_ptr = nullptr;
             entry.poly_h1 = h1;
             entry.poly_h2 = h2;
             entry.poly_n = n_pts;
@@ -3310,6 +3439,60 @@ inline bool extract_slot_geom_exact(
         }
     }
     return false;
+}
+
+// O(1) cached ExactGeomSet resolver for kind>=2 slots (stop-line / arbitrary polygons).
+inline const ExactGeomSet* resolve_slot_geomset(
+    Py_ssize_t idx,
+    const double* aabbs,
+    const double* cx_arr,
+    const double* cy_arr,
+    const double* ux_arr,
+    const double* uy_arr,
+    const double* ehw_arr,
+    PyObject* geoms_list,
+    PyObject* lazy_spec_list,
+    ExactCorridorCache* corr_cache,
+    ExactGeomSet& scratch_gs) noexcept {
+    PyObject* cg = PyList_GET_ITEM(geoms_list, idx);
+    void* raw_g = nullptr;
+    if (cg != Py_None && g_geos.state == 1 && g_geos.py_get_geom != nullptr) {
+        g_geos.py_get_geom(cg, &raw_g);
+    }
+    if (corr_cache != nullptr && raw_g != nullptr) [[likely]] {
+        const auto st = make_slot_stamp(idx, aabbs, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr);
+        if (static_cast<size_t>(idx) < corr_cache->slots.size()) {
+            const auto& entry = corr_cache->slots[static_cast<size_t>(idx)];
+            if (entry.valid && entry.has_gs && entry.gs_geos_ptr == raw_g && entry.stamp == st) [[likely]] {
+                return &entry.gs;
+            }
+        }
+        if (static_cast<size_t>(idx) >= corr_cache->slots.size()) {
+            corr_cache->slots.resize(static_cast<size_t>(idx) + 16);
+        }
+        auto& entry = corr_cache->slots[static_cast<size_t>(idx)];
+        entry.gs.clear();
+        if (extract_slot_geom_exact(idx, geoms_list, lazy_spec_list, entry.gs)) {
+            entry.clear_geos();
+            entry.has_corr = false;
+            entry.has_fp_spec = false;
+            entry.has_fp_env = false;
+            entry.from_poly = false;
+            entry.stamp = st;
+            entry.gs_geos_ptr = raw_g;
+            entry.has_gs = true;
+            entry.valid = true;
+            return &entry.gs;
+        }
+        entry.has_gs = false;
+        entry.gs_geos_ptr = nullptr;
+        return nullptr;
+    }
+    scratch_gs.clear();
+    if (extract_slot_geom_exact(idx, geoms_list, lazy_spec_list, scratch_gs)) {
+        return &scratch_gs;
+    }
+    return nullptr;
 }
 
 // Shared raw exact flat-cap corridor nearest query (zero-copy CorridorSliceView + O(1) ExactCorridorCache!).

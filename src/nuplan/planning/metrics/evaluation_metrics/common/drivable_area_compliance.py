@@ -136,7 +136,12 @@ class DrivableAreaComplianceStatistics(MetricBase):
         far_from_drivable_area = False
 
         batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None) if is_fast_enabled() else None
-        if batch_in_fn is not None and len(all_ego_corners) > 0:
+        supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
+        if (
+            batch_in_fn is not None
+            and len(all_ego_corners) > 0
+            and (supports_batch is None or supports_batch(SemanticMapLayer.DRIVABLE_AREA))
+        ):
             # Batch-query DRIVABLE_AREA for all corners lacking a lane/lane-connector route object in one C++ call!
             q_xs: List[float] = []
             q_ys: List[float] = []

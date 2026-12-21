@@ -205,6 +205,18 @@ class NuPlanMap(AbstractMap):
             return entry
         return None
 
+    def _supports_batch_layer_xy(self, layer: SemanticMapLayer, containing_objects: bool = False) -> bool:
+        """Cheap precheck whether batch C++20 xy dispatch is supported (False for lazy .gpkg layers)."""
+        if layer == SemanticMapLayer.TURN_STOP:
+            return False
+        if containing_objects and layer == SemanticMapLayer.LANE_CONNECTOR:
+            lc_disp = self._resolve_fast_lc_dispatch()
+            return lc_disp is not None and lc_disp[2] == 1 and lc_disp[6] is not None
+        entry = self._resolve_fast_dispatch(layer)
+        if entry is None or entry[3] != 1:
+            return False
+        return (entry[11] is not None) if containing_objects else (entry[10] is not None)
+
     def _batch_is_in_layer_xy(self, xs: npt.NDArray[np.float64], ys: npt.NDArray[np.float64], layer: SemanticMapLayer) -> Optional[npt.NDArray[np.uint8]]:
         """Batch C++20 point-in-layer containment check for float64 (xs, ys) arrays."""
         if layer == SemanticMapLayer.TURN_STOP:

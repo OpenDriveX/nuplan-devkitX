@@ -798,7 +798,12 @@ def fast_compute_ttc_algo(
     # Pre-batch INTERSECTION containment for all ego rear-axle poses in one C++ call!
     inter_mask: Optional[npt.NDArray[np.uint8]] = None
     batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None)
-    if batch_in_fn is not None and n_frames > 0:
+    supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
+    if (
+        batch_in_fn is not None
+        and n_frames > 0
+        and (supports_batch is None or supports_batch(SemanticMapLayer.INTERSECTION))
+    ):
         ixs = np.empty(n_frames, dtype=np.float64)
         iys = np.empty(n_frames, dtype=np.float64)
         for i_f, st in enumerate(ego_states):

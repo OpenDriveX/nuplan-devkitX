@@ -1285,3 +1285,195 @@ def test_concurrent_sqlite_queries_vs_cache_clear_no_segfault(
 
     clear_lazy_gpkg_caches()
     clear_ro_connection_caches()
+
+
+def test_nuplan_map_supports_batch_layer_xy_precheck_skips_lazy_allocs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NuPlanMap._supports_batch_layer_xy must return False on lazy layers and prevent batch-prep allocs."""
+    import geopandas as gpd
+
+    from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+    from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
+    from nuplan.planning.metrics.utils.route_extractor import extract_corners_route
+
+    poly = geom.box(0.0, 0.0, 10.0, 10.0)
+    gdf = gpd.GeoDataFrame(
+        {"fid": ["1"], "lane_connector_fid": [1], "geometry": [poly]}, geometry="geometry"
+    ).set_index("fid", drop=False)
+
+    class _FakeMapsDB:
+        def load_vector_layer(self, _map_name: str, _layer_name: str) -> gpd.GeoDataFrame:
+            return gdf
+
+    nmap = NuPlanMap(_FakeMapsDB(), "synthetic_batch_check")
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    assert nmap._supports_batch_layer_xy(SemanticMapLayer.INTERSECTION) is True
+    assert nmap._supports_batch_layer_xy(SemanticMapLayer.DRIVABLE_AREA) is True
+    assert nmap._supports_batch_layer_xy(SemanticMapLayer.LANE, True) is True
+    assert nmap._supports_batch_layer_xy(SemanticMapLayer.LANE_CONNECTOR, True) is True
+    assert nmap._supports_batch_layer_xy(SemanticMapLayer.TURN_STOP) is False
+
+    batch_called = [0]
+
+    def _fail_batch(*_a, **_kw):
+        batch_called[0] += 1
+        raise AssertionError("Batch xy helper must not be called when _supports_batch_layer_xy is False")
+
+    monkeypatch.setattr(nmap, "_supports_batch_layer_xy", lambda *_a, **_kw: False)
+    monkeypatch.setattr(nmap, "_batch_containing_map_objects_xy", _fail_batch)
+    monkeypatch.setattr(nmap, "_batch_is_in_layer_xy", _fail_batch)
+
+    fp = OrientedBox(StateSE2(5.0, 5.0, 0.0), length=4.0, width=2.0, height=1.5)
+    monkeypatch.setattr(
+        "nuplan.planning.metrics.utils.route_extractor.get_current_route_objects",
+        lambda _m, _p: [],
+    )
+    res = extract_corners_route(nmap, [fp, fp])
+    assert len(res) == 2
+    assert batch_called[0] == 0
+
+
+def test_idm_planner_algo_red_light_fast_path_exact_geos_parity() -> None:
+    """idm_planner_plan_algo_c matches true GEOS on straight hit/miss, 20-deg bend, and 180-deg hairpin."""
+    from shapely.geometry import LineString
+
+    from nuplan.common.actor_state.agent import Agent
+    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+    from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
+    from nuplan.planning.simulation.path.utils import convert_se2_path_to_progress_path
+
+    cpp = get_fast_sim_cpp()
+    assert cpp is not None
+    vp = get_pacifica_parameters()
+    hw = 0.5 * vp.width
+
+    def _run_case(xy_pts: np.ndarray, red_poly: geom.Polygon, v0: float = 8.0) -> tuple[np.ndarray, np.ndarray]:
+        with math_mode("algo_exact"):
+            ds = np.hypot(np.diff(xy_pts[:, 0]), np.diff(xy_pts[:, 1]))
+            prog = np.ascontiguousarray(np.concatenate([[0.0], np.cumsum(ds)]), dtype=np.float64)
+            dx = np.diff(xy_pts[:, 0])
+            dy = np.diff(xy_pts[:, 1])
+            seg_h = np.arctan2(dy, dx)
+            h_raw = np.concatenate([seg_h, [seg_h[-1]]])
+            h_unwrapped = np.ascontiguousarray(np.unwrap(h_raw), dtype=np.float64)
+            se2 = [StateSE2(float(xy_pts[k, 0]), float(xy_pts[k, 1]), float(h_unwrapped[k])) for k in range(len(prog))]
+            ipath = InterpolatedPath(convert_se2_path_to_progress_path(se2))
+            pre_cap = cpp.build_precomputed_path_segments_c(xy_pts, hw)
+            hits_cap = cpp.build_red_light_path_hits_c(red_poly, pre_cap)
+            ls = LineString(xy_pts)
+
+            n_samples = 16
+            times_us = np.empty(n_samples + 1, dtype=np.int64)
+            linear = np.empty((n_samples + 1, 8), dtype=np.float64)
+            headings = np.empty(n_samples + 1, dtype=np.float64)
+            centers = np.empty((n_samples + 1, 2), dtype=np.float64)
+            cpp.idm_planner_plan_algo_c(
+                n_samples,
+                0.5,
+                0,
+                float(xy_pts[0, 0]),
+                float(xy_pts[0, 1]),
+                float(h_unwrapped[0]),
+                float(vp.width),
+                float(vp.length),
+                float(vp.rear_axle_to_center),
+                v0,
+                10.0,
+                1.0,
+                1.5,
+                1.0,
+                3.0,
+                8.0,
+                100.0,
+                prog,
+                xy_pts,
+                h_unwrapped,
+                0.0,
+                float(prog[-1]),
+                pre_cap,
+                [],
+                [("red_light_0", red_poly, hits_cap)],
+                Agent,
+                times_us,
+                linear,
+                headings,
+                centers,
+                xy_pts,
+                None,
+                ls,
+            )
+
+            ref_centers = np.empty((n_samples + 1, 2), dtype=np.float64)
+            cur_p = float(ls.project(geom.Point(float(xy_pts[0, 0]), float(xy_pts[0, 1]))))
+            cur_v = v0
+            cur_cx, cur_cy, cur_h = float(xy_pts[0, 0]), float(xy_pts[0, 1]), float(h_unwrapped[0])
+            ref_centers[0] = [cur_cx, cur_cy]
+            for step in range(n_samples):
+                sp = max(0.0, min(float(prog[-1]), cur_p))
+                ep = max(0.0, min(float(prog[-1]), cur_p + 80.0))
+                st_s = ipath.get_state_at_progress(sp)
+                st_e = ipath.get_state_at_progress(ep)
+                pts_trim = [(st_s.x, st_s.y)]
+                for k in range(len(prog)):
+                    if sp < prog[k] < ep:
+                        pts_trim.append((float(xy_pts[k, 0]), float(xy_pts[k, 1])))
+                pts_trim.append((st_e.x, st_e.y))
+                ego_box = OrientedBox(StateSE2(cur_cx, cur_cy, cur_h), vp.length, vp.width, vp.height).geometry
+                q_poly = LineString(pts_trim).buffer(hw, cap_style=3).union(ego_box)
+                if q_poly.intersects(red_poly):
+                    lead_dist = float(ego_box.distance(red_poly))
+                    lead_lr = 0.0
+                else:
+                    lead_dist = float(prog[-1]) - cur_p
+                    lead_lr = 0.5 * vp.length
+                s_star = 1.0 + cur_v * 1.5 + (cur_v * cur_v) / (2.0 * math.sqrt(3.0))
+                s_alpha = max(lead_dist - lead_lr, 1.0)
+                v_dot = 1.0 * (1.0 - (cur_v / 10.0) ** 4 - (s_star / s_alpha) ** 2)
+                a_c = max(-3.0, min(1.0, v_dot))
+                cur_p += 0.5 * cur_v
+                cur_v = max(cur_v + 0.5 * a_c, 0.0)
+                bp = max(0.0, min(float(prog[-1]), cur_p))
+                st_n = ipath.get_state_at_progress(bp)
+                cur_cx, cur_cy, cur_h = st_n.x, st_n.y, st_n.heading
+                ref_centers[step + 1] = [cur_cx, cur_cy]
+            return centers, ref_centers
+
+    ox, oy = 664000.0, 3997000.0
+    straight = np.ascontiguousarray(
+        np.column_stack([ox + np.linspace(0.0, 120.0, 61), np.full(61, oy)]), dtype=np.float64
+    )
+    for rp in (
+        geom.box(ox + 25.0, oy - 2.0, ox + 30.0, oy + 2.0),
+        geom.box(ox + 25.0, oy + 6.0, ox + 30.0, oy + 10.0),
+    ):
+        got, ref = _run_case(straight, rp)
+        assert float(np.max(np.abs(got - ref))) == 0.0
+
+    ang = math.radians(20.0)
+    s1 = np.linspace(0.0, 40.0, 21)
+    s2 = np.linspace(2.0, 60.0, 30)
+    bend20 = np.ascontiguousarray(
+        np.vstack(
+            [
+                np.column_stack([ox + s1, np.full_like(s1, oy)]),
+                np.column_stack([ox + 40.0 + s2 * math.cos(ang), oy + s2 * math.sin(ang)]),
+            ]
+        ),
+        dtype=np.float64,
+    )
+    for rp in (
+        geom.box(ox + 20.0, oy + 6.0, ox + 25.0, oy + 10.0),
+        geom.box(ox + 38.0, oy + 5.0, ox + 43.0, oy + 9.0),
+        geom.box(ox + 39.0, oy - 2.0, ox + 44.0, oy + 3.0),
+    ):
+        got, ref = _run_case(bend20, rp)
+        assert float(np.max(np.abs(got - ref))) < 1e-12
+
+    hairpin = np.ascontiguousarray(
+        np.array([[ox, oy], [ox + 25.0, oy], [ox + 25.0, oy + 4.0], [ox, oy + 4.0]], dtype=np.float64)
+    )
+    for rp in (
+        geom.box(ox + 24.0, oy + 1.0, ox + 27.0, oy + 3.0),
+        geom.box(ox + 29.0, oy + 1.0, ox + 32.0, oy + 3.0),
+    ):
+        got, ref = _run_case(hairpin, rp)
+        assert float(np.max(np.abs(got - ref))) < 1e-12

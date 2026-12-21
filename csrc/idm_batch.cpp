@@ -660,6 +660,108 @@ static inline double geos_box_box_dist_exact(const double a[8], const double b[8
     return best;
 }
 
+// Exact GEOS squared distance for point-to-segment (same formula as geos_pt_seg_dist_exact without sqrt).
+static inline double geos_pt_seg_dist2_exact(
+    double px, double py, double ax, double ay, double bx, double by) noexcept {
+    if (ax == bx && ay == by) {
+        const double dx = px - ax, dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    const double abx = bx - ax, aby = by - ay;
+    const double len2 = abx * abx + aby * aby;
+    const double r = ((px - ax) * abx + (py - ay) * aby) / len2;
+    if (r <= 0.0) {
+        const double dx = px - ax, dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    if (r >= 1.0) {
+        const double dx = px - bx, dy = py - by;
+        return dx * dx + dy * dy;
+    }
+    const double qx = ax + r * abx;
+    const double qy = ay + r * aby;
+    const double dx = px - qx, dy = py - qy;
+    return dx * dx + dy * dy;
+}
+
+// Exact GEOS distance between a disjoint 4-vertex box and an ExactGeomSet (0-ULP vs GEOSNearestPoints).
+static inline double geos_box_geomset_dist_exact(
+    const double a[8], const ExactGeomSet& gs, double best_ub = std::numeric_limits<double>::infinity()) noexcept {
+    double best_d2 = std::isfinite(best_ub) ? (best_ub * best_ub) : std::numeric_limits<double>::infinity();
+    const double ab[4] = {
+        std::min({a[0], a[2], a[4], a[6]}),
+        std::min({a[1], a[3], a[5], a[7]}),
+        std::max({a[0], a[2], a[4], a[6]}),
+        std::max({a[1], a[3], a[5], a[7]}),
+    };
+    auto test_vertex_vs_box = [&](double px, double py) noexcept {
+        for (int i = 0; i < 4; ++i) {
+            const int in = (i + 1) & 3;
+            const double d2 = geos_pt_seg_dist2_exact(px, py, a[2 * i], a[2 * i + 1], a[2 * in], a[2 * in + 1]);
+            if (d2 < best_d2) best_d2 = d2;
+        }
+    };
+    auto test_seg = [&](double x0, double y0, double x1, double y1) noexcept {
+        for (int i = 0; i < 4; ++i) {
+            const double d2 = geos_pt_seg_dist2_exact(a[2 * i], a[2 * i + 1], x0, y0, x1, y1);
+            if (d2 < best_d2) best_d2 = d2;
+        }
+        test_vertex_vs_box(x0, y0);
+    };
+    auto test_ring = [&](const RingXY& ring, bool closed) noexcept {
+        const size_t n = ring.xy.size() / 2;
+        if (n == 0) return;
+        if (ring.has_bounds && std::isfinite(best_d2)) {
+            const double rb[4] = {ring.minx, ring.miny, ring.maxx, ring.maxy};
+            const double lb = aabb_dist(ab, rb);
+            if (lb * lb >= best_d2) return;
+        }
+        if (n == 1) {
+            test_vertex_vs_box(ring.xy[0], ring.xy[1]);
+            return;
+        }
+        const double* xy = ring.xy.data();
+        if (!ring.blocks.empty()) {
+            for (const auto& blk : ring.blocks) {
+                if (std::isfinite(best_d2)) {
+                    const double bb[4] = {blk.minx, blk.miny, blk.maxx, blk.maxy};
+                    const double lb = aabb_dist(ab, bb);
+                    if (lb * lb >= best_d2) continue;
+                }
+                for (size_t i = blk.start; i < blk.end; ++i) {
+                    const size_t j = (i + 1) % n;
+                    test_seg(xy[2 * i], xy[2 * i + 1], xy[2 * j], xy[2 * j + 1]);
+                }
+            }
+            if (!closed) {
+                test_vertex_vs_box(xy[2 * (n - 1)], xy[2 * (n - 1) + 1]);
+            }
+        } else {
+            const size_t n_seg = closed ? n : (n - 1);
+            for (size_t i = 0; i < n_seg; ++i) {
+                const size_t j = (i + 1) % n;
+                test_seg(xy[2 * i], xy[2 * i + 1], xy[2 * j], xy[2 * j + 1]);
+            }
+            if (!closed) {
+                test_vertex_vs_box(xy[2 * (n - 1)], xy[2 * (n - 1) + 1]);
+            }
+        }
+    };
+    for (const auto& poly : gs.polygons) {
+        test_ring(poly.exterior, true);
+        for (const auto& hole : poly.holes) {
+            test_ring(hole, true);
+        }
+    }
+    for (const auto& ls : gs.linestrings) {
+        test_ring(ls, false);
+    }
+    for (const auto& pt : gs.points) {
+        test_vertex_vs_box(pt.first, pt.second);
+    }
+    return std::isfinite(best_d2) ? std::sqrt(best_d2) : best_ub;
+}
+
 // Pure-C++ 0-ULP exact GEOS distance between two disjoint IDM projected footprints when the
 // closest point is strictly isolated to self's front flat-cap edge vs cand's rear cap / box.
 // Returns false on any ambiguity so the caller transparently falls back to full GEOS.
@@ -1316,29 +1418,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             CorridorSliceView q_view;
             const bool use_view = (pre_ptr != nullptr && pre_ptr->hw == q_hw &&
                                    q_view.build_tail_flat(*pre_ptr, prog, xy, pn, bp_q, q_hw));
-            bool q_gentle_curve = false;
-            if (use_view) {
-                q_gentle_curve = true;
-                for (int ei = 0; ei < q_view.n_extra_sec; ++ei) {
-                    const auto& sc = q_view.extra_sectors[ei];
-                    if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
-                        q_gentle_curve = false;
-                        break;
-                    }
-                }
-                if (q_gentle_curve && q_view.base != nullptr) {
-                    const auto& secs = q_view.base->join_sectors;
-                    const auto& valid = q_view.base->sector_valid;
-                    for (Py_ssize_t si = q_view.sec_lo; si < q_view.sec_hi; ++si) {
-                        if (!valid[static_cast<size_t>(si)]) continue;
-                        const auto& sc = secs[static_cast<size_t>(si)];
-                        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
-                            q_gentle_curve = false;
-                            break;
-                        }
-                    }
-                }
-            }
+            const bool q_gentle_curve = use_view && slice_view_is_gentle(q_view);
 
             thread_local std::vector<double> tl_q_abs;
             Py_ssize_t qm = 0;
@@ -1352,7 +1432,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 }
             };
             double qa_minx = 0.0, qa_miny = 0.0, qa_maxx = 0.0, qa_maxy = 0.0;
-            if (q_gentle_curve) {
+            if (use_view) {
                 const double q_pad_g = 0.05;
                 qa_minx = q_view.minx - q_pad_g;
                 qa_miny = q_view.miny - q_pad_g;
@@ -1544,6 +1624,9 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 confirmed.clear();
                 confirmed_zero.clear();
                 thread_local ExactCorridor cand_corr_tmp;
+                thread_local ExactGeomSet cand_gs_tmp;
+                const bool self_local_gentle = q_gentle_curve ||
+                    (use_view && slice_view_local_gentle(q_view, self_aabb[0], self_aabb[1], self_aabb[2], self_aabb[3], 1e-3));
 
                 auto cleanup_geos_q = [&]() noexcept {
                     if (q_buf_g) {
@@ -1569,9 +1652,12 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     if (in_tok) continue;
 
                     const uint8_t kind = k_arr[idx];
-                    // Pure-C++ float64 analytic fast path for boxes & gentle-curve corridors (ZERO GEOSBuffer/UnaryUnion/Distance!).
-                    // Falls back to GEOS only on kind == 2 (arbitrary stop polygons) or sharp bends (cos < 0.9801).
-                    if (q_gentle_curve && (kind == 0 || kind == 1) &&
+                    const double* cb = b_arr + 4 * idx;
+                    const bool local_gentle = q_gentle_curve ||
+                        (use_view && slice_view_local_gentle(q_view, cb[0], cb[1], cb[2], cb[3], 1e-3));
+
+                    // Pure-C++ float64 analytic fast path for boxes & corridors on locally gentle curves (ZERO GEOS!).
+                    if (local_gentle && self_local_gentle && (kind == 0 || kind == 1) &&
                         (k_arr[self_idx] == 0 || self_corr_p != nullptr)) [[likely]] {
                         const ExactCorridor* cand_cptr_a = nullptr;
                         if (kind == 1) {
@@ -1621,7 +1707,10 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                     PyObject* jgid = PyList_GET_ITEM(ids_list, jidx);
                                     if (PyUnicode_Contains(token_obj, jgid) != 0) continue;
                                     const uint8_t jkind = k_arr[jidx];
-                                    if (jkind == 0 || jkind == 1) {
+                                    const double* jcb = b_arr + 4 * jidx;
+                                    const bool j_gentle = q_gentle_curve ||
+                                        slice_view_local_gentle(q_view, jcb[0], jcb[1], jcb[2], jcb[3], 1e-3);
+                                    if (j_gentle && (jkind == 0 || jkind == 1)) {
                                         const OBB2D jbox = make_obb(
                                             cx_arr[jidx], cy_arr[jidx], hx_arr[jidx], hy_arr[jidx],
                                             ux_arr[jidx], uy_arr[jidx]);
@@ -1661,6 +1750,52 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                 has_tie = true;
                             }
                             continue;
+                        }
+                    }
+
+                    // Analytic pre-rejection & locally-gentle fast path for stop-line polygons (kind == 2) BEFORE GEOS!
+                    if (kind == 2 && use_view) {
+                        const ExactGeomSet* cand_gs_p = resolve_slot_geomset(
+                            idx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
+                            geoms_list, lazy_spec_list, corr_cache, cand_gs_tmp);
+                        if (cand_gs_p != nullptr) {
+                            const bool q_hits = geomset_intersects_slice_view(*cand_gs_p, q_view);
+                            if (!q_hits) {
+                                if (local_gentle || geomset_dist_slice_view(*cand_gs_p, q_view, 1e-4) >= 1e-4) {
+                                    continue;
+                                }
+                            } else if (local_gentle && self_local_gentle &&
+                                       (k_arr[self_idx] == 0 || self_corr_p != nullptr)) {
+                                if (has_hit && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
+                                    confirmed.push_back(ConfirmedHit{idx, gid, nullptr, nullptr});
+                                    confirmed_zero.push_back(0);
+                                    continue;
+                                }
+                                const double d_ub = (has_hit && !has_tie)
+                                    ? next_ub(best_d)
+                                    : std::numeric_limits<double>::infinity();
+                                double d_anal = geomset_dist_obb(*cand_gs_p, self_box_full, d_ub);
+                                if (d_anal > 0.0 && self_corr_p != nullptr) {
+                                    const double ub1 = std::min(d_ub, d_anal);
+                                    const double d2 = geomset_dist_corridor(*cand_gs_p, *self_corr_p, ub1);
+                                    if (d2 < d_anal) d_anal = d2;
+                                }
+                                if (d_anal > 1e-4 && !(has_hit && std::fabs(d_anal - best_d) <= 1e-4)) {
+                                    confirmed.push_back(ConfirmedHit{idx, gid, nullptr, nullptr});
+                                    confirmed_zero.push_back(0);
+                                    if (!has_hit || d_anal < best_d) {
+                                        best_d = d_anal;
+                                        best_idx_g = idx;
+                                        best_gid_g = gid;
+                                        best_cand_g = nullptr;
+                                        has_hit = true;
+                                        has_tie = false;
+                                    } else if (d_anal == best_d) {
+                                        has_tie = true;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                     }
 
@@ -2760,36 +2895,8 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
             bool p_gentle_curve = false;
             if constexpr (!MathExact) {
                 if (geos_ctx != nullptr) {
-                    p_gentle_curve = true;
-                    for (int ei = 0; ei < q_view.n_extra_sec; ++ei) {
-                        const auto& sc = q_view.extra_sectors[ei];
-                        if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
-                            p_gentle_curve = false;
-                            break;
-                        }
-                    }
-                    if (p_gentle_curve && q_view.base != nullptr) {
-                        const auto& secs = q_view.base->join_sectors;
-                        const auto& valid = q_view.base->sector_valid;
-                        for (Py_ssize_t si = q_view.sec_lo; si < q_view.sec_hi; ++si) {
-                            if (!valid[static_cast<size_t>(si)]) continue;
-                            const auto& sc = secs[static_cast<size_t>(si)];
-                            if (sc.ax * sc.bx + sc.ay * sc.by < 0.9801) {
-                                p_gentle_curve = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (p_gentle_curve) {
-                        aabb_pad_p = 1e-3;
-                    } else {
-                        slice_path_range_deboor_abs_tl(prog, xy, pn, sp, ep, tl_q_abs_p, qm_p);
-                        has_q_abs_p = true;
-                        const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), qm_p);
-                        seg_pad_p = q_hw * (miter_p - 1.0) + 1e-4;
-                        const double max_m_p = (miter_p > 1.4142135623730951) ? miter_p : 1.4142135623730951;
-                        aabb_pad_p = q_hw * (max_m_p - 1.0) + 1e-3;
-                    }
+                    p_gentle_curve = slice_view_is_gentle(q_view);
+                    aabb_pad_p = p_gentle_curve ? 1e-3 : 0.05;
                 }
             }
             const double q_minx = std::min(q_view.minx - aabb_pad_p, cur_ego_obb.minx - e_px);
@@ -2892,11 +2999,13 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                         }
                     };
 
-                    // Two tight endpoint square OBBs for sharp-curve GEOS cap_style=square
-                    // (Note: q_view itself already includes square_caps=true for gentle curves!)
+                    // Lazy endpoint square OBBs for sharp-curve GEOS cap_style=square (only built if needed!)
+                    bool built_ep_sq = false;
                     bool has_ep_sq = false;
                     OBB2D ep0_sq{}, ep1_sq{};
-                    if (!p_gentle_curve) {
+                    auto ensure_ep_sq = [&]() noexcept {
+                        if (built_ep_sq) return;
+                        built_ep_sq = true;
                         ensure_q_abs_p();
                         const double* qp_abs = tl_q_abs_p.data();
                         if (qm_p >= 2) {
@@ -2919,7 +3028,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                 ep1_sq = make_obb(qp_abs[2 * (qm_p - 1)], qp_abs[2 * (qm_p - 1) + 1], sq_h, sq_h, u1x, u1y);
                             }
                         }
-                    }
+                    };
 
                     // Lazy shrunk square-cap segment OBBs (only built if sharp-curve GEOS path runs)
                     thread_local std::vector<OBB2D> tl_sq_seg_in;
@@ -2982,8 +3091,10 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                         int fast_inter = -1;  // -1=unknown, 0=definite-OUT, 1=definite-IN
                         if (!c.is_poly) {
                             auto& entry = tl_obs[c.idx];
-                            // Pure-C++ analytic fast path for gentle curves (ZERO GEOSBuffer/UnaryUnion/Distance!)
-                            if (p_gentle_curve) [[likely]] {
+                            const bool local_gentle = p_gentle_curve ||
+                                slice_view_local_gentle(q_view, entry.obb.minx, entry.obb.miny, entry.obb.maxx, entry.obb.maxy, 1e-3);
+                            // Pure-C++ analytic fast path for locally gentle curves (ZERO GEOSBuffer/UnaryUnion/Distance!)
+                            if (local_gentle) [[likely]] {
                                 if (found && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
                                     if (slice_view_intersects_obb(q_view, entry.obb)) {
                                         p_confirmed.push_back(ConfirmedHit{static_cast<Py_ssize_t>(c.idx), nullptr, nullptr, nullptr});
@@ -3025,6 +3136,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                 }
                             }
                             if (fast_inter < 0 && d_anal > 1e-4) {
+                                ensure_ep_sq();
                                 const OBB2D box_out = make_obb(entry.cx, entry.cy, hxi + seg_pad_p, hyi + seg_pad_p, entry.obb.ux, entry.obb.uy);
                                 if (!slice_view_intersects_obb(q_view, box_out) &&
                                     !(has_ep_sq && (obb_intersects_obb_slack(ep0_sq, entry.obb, 1e-6) ||
@@ -3065,9 +3177,89 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                             cand_g = get_obs_geos(entry);
                         } else {
                             const auto& entry = tl_polys[c.idx];
-                            const double d_anal = geomset_dist_obb(*entry.gs_ptr, cur_ego_obb, found ? (best_d + 1e-3) : std::numeric_limits<double>::infinity());
-                            if (found && !has_tie && d_anal > best_d + 1e-3) continue;
-                            cand_g = entry.geos_poly;
+                            const auto& gs = *entry.gs_ptr;
+                            const bool local_gentle = p_gentle_curve ||
+                                slice_view_local_gentle(q_view, gs.minx, gs.miny, gs.maxx, gs.maxy, 1e-3);
+                            // Fast disjoint path: c.d_lb > 1e-4 proves ego_box and gs are strictly separated (>1.1mm)!
+                            // Check hits FIRST (~5 ns) before any distance work, and use float64 0-ULP GEOS distance!
+                            if (c.d_lb > 1e-4) [[likely]] {
+                                const bool hits = (entry.hits_ptr != nullptr && entry.hits_ptr->pre_ptr == active_pre)
+                                    ? geom_path_hits_intersects_slice_view(*entry.hits_ptr, q_view)
+                                    : geomset_intersects_slice_view(gs, q_view);
+                                if (!hits) {
+                                    if (local_gentle || geomset_dist_slice_view(gs, q_view, 1e-4) >= 1e-4) {
+                                        continue;
+                                    }
+                                } else if (local_gentle && ensure_ego_corners()) {
+                                    const double ub = (found && !has_tie)
+                                        ? (best_d + 1e-3)
+                                        : std::numeric_limits<double>::infinity();
+                                    const double d_exact = geos_box_geomset_dist_exact(ego_corners, gs, ub);
+                                    if (found && !has_tie && d_exact >= best_d + 1e-3) continue;
+                                    if (!(found && std::fabs(d_exact - best_d) <= 1e-4)) {
+                                        const Py_ssize_t orig_ord = static_cast<Py_ssize_t>(tl_obs.size() + c.idx);
+                                        p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, entry.geos_poly});
+                                        p_conf_meta.emplace_back(true, c.idx);
+                                        p_conf_zero.push_back(0);
+                                        if (!found || d_exact < best_d) {
+                                            best_d = d_exact;
+                                            found = true;
+                                            best_is_poly = true;
+                                            best_i = c.idx;
+                                            best_cand_g = nullptr;  // Already 0-ULP GEOS-exact!
+                                            has_tie = false;
+                                        } else if (d_exact == best_d) {
+                                            has_tie = true;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                cand_g = entry.geos_poly;
+                            } else {
+                                const double d_anal = geomset_dist_obb(
+                                    gs, cur_ego_obb, (found && !has_tie) ? (best_d + 1e-3) : std::numeric_limits<double>::infinity());
+                                if (found && !has_tie && d_anal > best_d + 1e-3) continue;
+                                const bool hits = (d_anal == 0.0) ||
+                                    ((entry.hits_ptr != nullptr && entry.hits_ptr->pre_ptr == active_pre)
+                                        ? geom_path_hits_intersects_slice_view(*entry.hits_ptr, q_view)
+                                        : geomset_intersects_slice_view(gs, q_view));
+                                if (!hits) {
+                                    if (d_anal > 1e-4) {
+                                        if (local_gentle || geomset_dist_slice_view(gs, q_view, 1e-4) >= 1e-4) {
+                                            continue;
+                                        }
+                                    }
+                                } else if (local_gentle && d_anal > 1e-4 &&
+                                           !(found && std::fabs(d_anal - best_d) <= 1e-4)) {
+                                    const double d_exact = ensure_ego_corners()
+                                        ? geos_box_geomset_dist_exact(ego_corners, gs)
+                                        : d_anal;
+                                    const Py_ssize_t orig_ord = static_cast<Py_ssize_t>(tl_obs.size() + c.idx);
+                                    p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, entry.geos_poly});
+                                    p_conf_meta.emplace_back(true, c.idx);
+                                    p_conf_zero.push_back(0);
+                                    if (!found || d_exact < best_d) {
+                                        best_d = d_exact;
+                                        found = true;
+                                        best_is_poly = true;
+                                        best_i = c.idx;
+                                        best_cand_g = nullptr;
+                                        has_tie = false;
+                                    } else if (d_exact == best_d) {
+                                        has_tie = true;
+                                    }
+                                    continue;
+                                }
+                                cand_g = entry.geos_poly;
+                                if (cand_g != nullptr && d_anal <= 1e-4) {
+                                    if (!ego_g) {
+                                        ego_g = make_box_geos(geos_ctx, cur_cx, cur_cy, cur_h, ego_w, ego_l, false);
+                                    }
+                                    if (ego_g != nullptr && g_geos.intersects(geos_ctx, cand_g, ego_g) == 1) {
+                                        fast_inter = 1;
+                                    }
+                                }
+                            }
                         }
                         if (!cand_g) continue;
 

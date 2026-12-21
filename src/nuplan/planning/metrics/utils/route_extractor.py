@@ -346,7 +346,14 @@ def extract_corners_route(
     curr_candid_route_obj: List[GraphEdgeMapObject] = []
 
     batch_objs_fn = getattr(map_api, "_batch_containing_map_objects_xy", None) if is_fast_enabled() else None
-    if batch_objs_fn is not None:
+    supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
+    if batch_objs_fn is not None and (
+        supports_batch is None
+        or (
+            supports_batch(SemanticMapLayer.LANE, True)
+            and supports_batch(SemanticMapLayer.LANE_CONNECTOR, True)
+        )
+    ):
         all_corners_list = [fp.all_corners() for fp in ego_footprint_list]
         n_steps = len(all_corners_list)
         xs = np.empty(n_steps * 4, dtype=np.float64)
