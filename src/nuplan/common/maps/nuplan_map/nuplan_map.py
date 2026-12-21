@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import math
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
-import geopandas
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -33,7 +34,7 @@ from nuplan.common.maps.abstract_map_objects import (
     RoadBlockGraphEdgeMapObject,
     StopLine,
 )
-from nuplan.common.maps.maps_datatypes import RasterLayer, RasterMap, SemanticMapLayer, StopLineType, VectorLayer
+from nuplan.common.maps.maps_datatypes import RasterLayer, RasterMap, SemanticMapLayer, StopLineType
 from nuplan.common.maps.nuplan_map.intersection import NuPlanIntersection
 from nuplan.common.maps.nuplan_map.lane import NuPlanLane
 from nuplan.common.maps.nuplan_map.lane_connector import NuPlanLaneConnector
@@ -45,6 +46,15 @@ from nuplan.common.maps.nuplan_map.utils import is_in_type, raster_layer_from_ma
 from nuplan.database.maps_db.gpkg_mapsdb import GPKGMapsDB
 from nuplan.database.maps_db.imapsdb import IMapsDB
 from nuplan.database.maps_db.layer import MapLayer
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def _empty_vector_layer() -> VectorLayer:
+    import geopandas as gpd
+
+    return gpd.GeoDataFrame()
 
 
 class NuPlanMap(AbstractMap):
@@ -59,7 +69,7 @@ class NuPlanMap(AbstractMap):
         :param map_name: Name of the map.
         """
         self._maps_db = maps_db
-        self._vector_map: Dict[str, VectorLayer] = defaultdict(VectorLayer)
+        self._vector_map: Dict[str, VectorLayer] = defaultdict(_empty_vector_layer)
         self._raster_map: Dict[str, RasterLayer] = defaultdict(RasterLayer)
         self._map_objects: Dict[SemanticMapLayer, Dict[str, MapObject]] = defaultdict(dict)
         self._map_name = map_name
@@ -428,6 +438,8 @@ class NuPlanMap(AbstractMap):
         surfaces = self._get_vector_map_layer(layer)
 
         if surfaces is not None:
+            import geopandas
+
             # Construct geo series
             corner_points = geopandas.GeoSeries([geom.Point(point.x, point.y) for point in points])
 

@@ -13,9 +13,11 @@ import warnings
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    import geopandas as gpd
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
@@ -308,6 +310,8 @@ class GPKGMapsDB(IMapsDB):
                 if fast_mode:
                     projection_system = fast_read_gpkg_projection(path_on_disk)
                 if projection_system is None:
+                    import geopandas as gpd
+
                     map_meta = gpd.read_file(path_on_disk, layer="meta", engine="pyogrio")
                     projection_system = map_meta[map_meta["key"] == "projectedCoordSystem"]["value"].iloc[0]
                 if fast_mode:

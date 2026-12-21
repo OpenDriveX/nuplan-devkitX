@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -25,7 +24,12 @@ from nuplan._fast.gpkg_lazy import (
     get_lazy_gpkg_backend,
 )
 from nuplan.common.actor_state.state_representation import Point2D
-from nuplan.common.maps.maps_datatypes import SemanticMapLayer, StopLineType, VectorLayer
+from nuplan.common.maps.maps_datatypes import SemanticMapLayer, StopLineType
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 # Process-wide read-only caches used only when NUPLAN_FAST is active.
 _FAST_GPKG_DB_CACHE: Dict[Tuple[str, str], Any] = {}
@@ -207,6 +211,8 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
                 return xy
             xs, ys = tr.transform(xy[:, 0], xy[:, 1])
             return np.column_stack((xs, ys))
+
+        import geopandas as gpd
 
         new_geoms = shapely.transform(arr, _transform_xy)
         out = gdf.copy(deep=False)

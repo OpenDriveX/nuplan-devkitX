@@ -2,7 +2,6 @@ from math import sqrt
 from typing import Any, List
 
 import numpy as np
-from scipy.integrate import odeint, solve_ivp
 
 from nuplan.planning.simulation.observation.idm.idm_states import IDMAgentState, IDMLeadAgentState
 
@@ -159,6 +158,8 @@ class IDMPolicy:
         :param solve_points: number of points for temporal resolution
         :return: solution to the differential equations
         """
+        from scipy.integrate import odeint
+
         t = np.linspace(0, sampling_time, solve_points)
         solution = odeint(
             self.idm_model,
@@ -185,6 +186,8 @@ class IDMPolicy:
         :param sampling_time: interval of integration
         :return: solution to the differential equations
         """
+        from scipy.integrate import solve_ivp
+
         t = (0, sampling_time)
         solution = solve_ivp(
             self.idm_model,

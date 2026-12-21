@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import pandas as pd
 from shapely.geometry import Polygon
@@ -21,9 +23,12 @@ from nuplan.common.maps.abstract_map_objects import (
     PolylineMapObject,
     RoadBlockGraphEdgeMapObject,
 )
-from nuplan.common.maps.maps_datatypes import SemanticMapLayer, VectorLayer
+from nuplan.common.maps.maps_datatypes import SemanticMapLayer
 from nuplan.common.maps.nuplan_map.polyline_map_object import NuPlanPolylineMapObject
 from nuplan.common.maps.nuplan_map.utils import get_all_rows_with_value, get_row_with_value
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
 class NuPlanLane(Lane):

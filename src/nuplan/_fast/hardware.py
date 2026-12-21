@@ -39,7 +39,7 @@ DEFAULT_MIN_RAM_HEADROOM_GIB: float = 2.0
 DEFAULT_PROCESS_RAM_PER_WORKER_GIB: float = 1.5
 DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB: float = 1.0
 DEFAULT_THREAD_RAM_PER_WORKER_GIB: float = 0.5
-DEFAULT_MAX_CITY_CHUNK_SIZE: int = 12
+DEFAULT_MAX_CITY_CHUNK_SIZE: int = 8
 DEFAULT_MAX_DATALOADER_WORKERS: int = 8
 DEFAULT_DATALOADER_CPU_FRACTION: float = 0.5
 DEFAULT_DATALOADER_RAM_PER_WORKER_GIB: float = 0.5
@@ -96,6 +96,7 @@ class WorkerPlan:
     ram_ceiling: int
     worker_env: Dict[str, str]
     profile: HardwareProfile
+    manual_max_workers: bool = False
 
 
 def parse_cpu_list(spec: str) -> Set[int]:
@@ -144,7 +145,10 @@ def _count_physical_cpus_from_sysfs(affinity_cpus: Sequence[int], sysfs_cpu_root
         return None
 
     core_keys: Set[Tuple[int, ...]] = set()
+    seen_cpus: Set[int] = set()
     for cpu_id in affinity_cpus:
+        if cpu_id in seen_cpus:
+            continue
         topo_dir = sysfs_cpu_root / f"cpu{cpu_id}" / "topology"
         siblings_text = _read_text(topo_dir / "thread_siblings_list")
         if siblings_text is None:
@@ -156,6 +160,7 @@ def _count_physical_cpus_from_sysfs(affinity_cpus: Sequence[int], sysfs_cpu_root
                 siblings = set()
             if siblings:
                 core_keys.add((min(siblings),))
+                seen_cpus.update(siblings)
                 continue
 
         pkg_text = _read_text(topo_dir / "physical_package_id")
@@ -761,7 +766,29 @@ def recommend_worker_plan(
         ram_ceiling=ram_ceiling,
         worker_env=worker_env,
         profile=hw,
+        manual_max_workers=(manual_workers is not None),
     )
+
+
+def resolve_native_cpp_threads(worker: Any, num_tasks: int, *, max_auto_threads: int = 64) -> int:
+    """Resolve thread count for GIL-free in-process C++20 thread pools.
+
+    - Strictly respects manual ``max_workers`` / ``NUPLAN_MAX_WORKERS`` overrides and ``Sequential`` (1 thread).
+    - When ``worker`` is in hardware-adaptive ``auto`` mode, scales across all effective physical cores
+      visible to this process (capped at ``max_auto_threads`` and ``num_tasks``) since in-process C++
+      threads share a single address space (~2 MB/thread) without multi-process fork RAM amplification.
+    """
+    n_tasks = max(1, int(num_tasks))
+    worker_threads = max(1, int(getattr(worker, "number_of_threads", 1)))
+    if type(worker).__name__ == "Sequential" or worker_threads <= 1:
+        return 1
+    plan = getattr(worker, "worker_plan", None)
+    if plan is not None and not getattr(plan, "manual_max_workers", True):
+        hw = getattr(plan, "profile", None)
+        if hw is not None:
+            phys = max(1, int(math.floor(hw.effective_physical_cpus)))
+            return min(n_tasks, max_auto_threads, max(worker_threads, phys))
+    return min(n_tasks, worker_threads)
 
 
 def compute_conservative_workers(
@@ -1029,17 +1056,17 @@ def city_grouped_chunks(
     alloc = allocate_city_workers(counts, max_workers=target_chunks)
 
     chunks: List[List[Tuple[int, T]]] = []
-    # Emit largest cities first (LPT with contiguous per-city chunks) to maximize both
-    # single-city map cache reuse and greedy load balance across worker pools.
+    # Emit largest cities first (LPT) and round-robin stride entries across each city's chunks
+    # so heavy scenario types never cluster onto a single straggler worker while preserving
+    # single-city map locality and exact original-index reconstruction.
     for city, entries in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         n = len(entries)
         n_chunks = max(1, min(n, alloc.get(city, 0) or 1))
-        base, extra = divmod(n, n_chunks)
-        pos = 0
-        for i in range(n_chunks):
-            size = base + (1 if i < extra else 0)
-            chunks.append(entries[pos : pos + size])
-            pos += size
+        if n_chunks == 1:
+            chunks.append(list(entries))
+        else:
+            for i in range(n_chunks):
+                chunks.append(entries[i::n_chunks])
     return chunks
 
 
@@ -1069,5 +1096,6 @@ __all__ = [
     "parse_cpu_list",
     "recommend_dataloader_workers",
     "recommend_worker_plan",
+    "resolve_native_cpp_threads",
     "select_mp_start_method",
 ]

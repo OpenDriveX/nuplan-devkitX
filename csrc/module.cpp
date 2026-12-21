@@ -7,6 +7,7 @@
 #include <nanobind/stl/tuple.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -17,6 +18,8 @@
 #include "exact_lqr.hpp"
 #include "exact_ode.hpp"
 #include "geos_bridge.hpp"
+#include "native_eval.hpp"
+#include "native_map.hpp"
 #include "sqlite_bridge.hpp"
 
 namespace nb = nanobind;
@@ -41,6 +44,11 @@ nb::object call_legacy(const nb::args& args) {
 }
 
 }  // namespace
+
+namespace nuplan_fast {
+nb::dict run_native_eval_batch_py(
+    nb::list specs_list, nb::dict mcfg_dict, bool math_exact, int num_threads);
+}  // namespace nuplan_fast
 
 NB_MODULE(_fast_sim_cpp, m) {
     m.doc() = "C++20 nanobind dual-mode (algo_exact & math_exact) accelerators for nuplan-devkitX.";
@@ -1249,4 +1257,171 @@ NB_MODULE(_fast_sim_cpp, m) {
           "Analytical PrecomputedPathSegments corridor-vs-geometry intersection test (0=disjoint, 1=hit, -1=fallback).");
     m.def("exact_corridor_slot_dist_geom_c", &call_legacy<py_exact_corridor_slot_dist_geom_c>,
           "Exact Euclidean distance between an occupancy slot and external Shapely geometry without materializing.");
+
+    // -----------------------------------------------------------------------
+    // NativeCityMap C++20 GPKG loader & spatial query bindings
+    // -----------------------------------------------------------------------
+    m.def(
+        "clear_native_city_map_cache",
+        &clear_native_city_map_cache,
+        "Clear the process-wide file-identity-validated NativeCityMap cache.");
+    m.def(
+        "native_city_map_info_c",
+        [](const std::string& gpkg_path, int num_threads) {
+            std::shared_ptr<const NativeCityMap> cmap;
+            {
+                nb::gil_scoped_release release;
+                cmap = get_or_load_native_city_map(gpkg_path, num_threads);
+            }
+            nb::dict d;
+            if (!cmap) {
+                d["ok"] = false;
+                return d;
+            }
+            d["ok"] = true;
+            d["utm_zone"] = cmap->utm_zone;
+            d["utm_north"] = cmap->utm_north;
+            d["n_lanes"] = cmap->lanes.size();
+            d["n_lane_connectors"] = cmap->lane_connectors.size();
+            d["n_roadblocks"] = cmap->num_roadblocks;
+            d["n_roadblock_connectors"] = cmap->roadblocks.size() - cmap->num_roadblocks;
+            d["n_baselines"] = cmap->baselines.size();
+            d["n_stop_lines"] = cmap->stop_lines.size();
+            d["n_intersections"] = cmap->intersection_polys.size();
+            d["n_drivable"] = cmap->drivable_polys.size();
+            d["n_poly_pts"] = cmap->poly_xy.size() / 2;
+            d["n_line_pts"] = cmap->line_xy.size() / 2;
+            return d;
+        },
+        nb::arg("gpkg_path"),
+        nb::arg("num_threads") = 1,
+        "Load (or reuse cached) NativeCityMap from a GPKG file and return metadata/stats.");
+    m.def(
+        "native_city_map_query_batch_c",
+        [](const std::string& gpkg_path, ConstF64_2D pts_xy, int num_threads) {
+            std::shared_ptr<const NativeCityMap> cmap;
+            {
+                nb::gil_scoped_release release;
+                cmap = get_or_load_native_city_map(gpkg_path, num_threads);
+            }
+            if (!cmap) {
+                throw std::runtime_error("Failed to load NativeCityMap from " + gpkg_path);
+            }
+            const size_t n = pts_xy.shape(0);
+            nb::list out;
+            std::vector<uint32_t> tmp_lanes, tmp_lcs;
+            for (size_t i = 0; i < n; ++i) {
+                const double x = pts_xy(i, 0);
+                const double y = pts_xy(i, 1);
+                const bool in_driv = cmap->is_in_drivable_area(x, y);
+                const bool in_inter = cmap->is_in_intersection(x, y);
+                const double dist_driv = cmap->distance_to_nearest_drivable(x, y);
+                cmap->get_all_lanes_at(x, y, tmp_lanes);
+                cmap->get_all_lcs_at(x, y, tmp_lcs);
+                nb::list l_fids;
+                for (uint32_t li : tmp_lanes) l_fids.append(cmap->lanes[li].fid);
+                nb::list lc_fids;
+                for (uint32_t lci : tmp_lcs) lc_fids.append(cmap->lane_connectors[lci].fid);
+                double px = 0.0, py = 0.0, ph = 0.0, ps = 0.0, pcurv = 0.0;
+                if (!tmp_lanes.empty() && cmap->lanes[tmp_lanes[0]].baseline_idx >= 0) {
+                    const int32_t bi = cmap->lanes[tmp_lanes[0]].baseline_idx;
+                    cmap->baseline_nearest_pose(bi, x, y, px, py, ph, ps);
+                    pcurv = cmap->baseline_curvature_at(bi, ps);
+                }
+                out.append(nb::make_tuple(in_driv, in_inter, dist_driv, l_fids, lc_fids, px, py, ph, ps, pcurv));
+            }
+            return out;
+        },
+        nb::arg("gpkg_path"),
+        nb::arg("pts_xy"),
+        nb::arg("num_threads") = 1,
+        "Batch-query NativeCityMap spatial/baseline predicates for parity verification.");
+    m.def(
+        "native_sim_single_test_c",
+        [](const std::string& log_file,
+           const std::string& gpkg_path,
+           const std::string& scenario_token,
+           int64_t initial_ts,
+           double duration_s,
+           double offset_s,
+           double subsample_ratio,
+           bool reactive,
+           bool math_exact) {
+            // Ensure GEOS bridge is initialized on main thread before releasing GIL
+            (void)ensure_geos_bridge();
+            NativeScenarioSpec spec{};
+            spec.log_file = log_file;
+            spec.gpkg_path = gpkg_path;
+            spec.scenario_token = scenario_token;
+            spec.initial_lidar_timestamp = initial_ts;
+            spec.has_extraction_info = true;
+            spec.scenario_duration = duration_s;
+            spec.extraction_offset = offset_s;
+            spec.subsample_ratio = subsample_ratio;
+            spec.idm_agents.enabled = reactive;
+            if (reactive) {
+                spec.idm_agents.open_loop_types_order = {
+                    NativeObjType::PEDESTRIAN,
+                    NativeObjType::BARRIER,
+                    NativeObjType::CZONE_SIGN,
+                    NativeObjType::TRAFFIC_CONE,
+                    NativeObjType::GENERIC_OBJECT,
+                };
+            }
+            std::vector<NativeDbScenarioData> db_vec;
+            NativeSimHistory hist{};
+            std::string err;
+            bool ok = false;
+            double map_ms = 0.0, db_ms = 0.0, sim_ms = 0.0;
+            {
+                nb::gil_scoped_release release;
+                const auto t0 = std::chrono::steady_clock::now();
+                auto cmap = get_or_load_native_city_map(gpkg_path, 8);
+                const auto t1 = std::chrono::steady_clock::now();
+                map_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (!cmap) {
+                    err = "Failed to load NativeCityMap";
+                } else {
+                    std::vector<const NativeScenarioSpec*> ptrs{&spec};
+                    if (load_native_db_group(log_file, ptrs, math_exact, db_vec, err)) {
+                        const auto t2 = std::chrono::steady_clock::now();
+                        db_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                        ok = run_native_simulation_single(spec, db_vec[0], *cmap, math_exact, hist, err);
+                        const auto t3 = std::chrono::steady_clock::now();
+                        sim_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+                    }
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error(err.empty() ? "native_sim_single_test_c failed" : err);
+            }
+            nb::list rows;
+            for (const auto& e : hist.ego_states) {
+                rows.append(nb::make_tuple(
+                    e.time_us, e.cx, e.cy, e.ra_x, e.ra_y, e.ra_h, e.vx_ra, e.ax_ra, e.tire_sa, e.ang_vel, e.ang_acc));
+            }
+            nb::dict timing;
+            timing["map_ms"] = map_ms;
+            timing["db_ms"] = db_ms;
+            timing["sim_ms"] = sim_ms;
+            return nb::make_tuple(rows, timing);
+        },
+        nb::arg("log_file"),
+        nb::arg("gpkg_path"),
+        nb::arg("scenario_token"),
+        nb::arg("initial_ts"),
+        nb::arg("duration_s") = 15.0,
+        nb::arg("offset_s") = -2.0,
+        nb::arg("subsample_ratio") = 0.5,
+        nb::arg("reactive") = false,
+        nb::arg("math_exact") = false,
+        "Run one scenario in GIL-free C++20 NativeSimEngine and return ego trajectory states for parity verification.");
+    m.def(
+        "run_native_eval_batch_c",
+        &nuplan_fast::run_native_eval_batch_py,
+        nb::arg("specs_list"),
+        nb::arg("mcfg_dict"),
+        nb::arg("math_exact") = false,
+        nb::arg("num_threads") = 1,
+        "Run full closed-loop evaluation batch (map preload + DB load + NR/R sim + all 15 metrics) in GIL-free C++20.");
 }

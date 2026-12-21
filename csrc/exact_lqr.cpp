@@ -1526,8 +1526,6 @@ PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
     return Py_BuildValue("(dd)", accel_cmd, steer_rate_cmd);
 }
 
-namespace {
-
 // Pure float64 O(M) pentadiagonal LDL^T velocity profile solver for algo_exact mode.
 // Returns false on ill-conditioning or non-finite pivots so caller falls back to 106-bit DD.
 [[nodiscard]] bool solve_vel_accel_f64_fast(
@@ -1681,8 +1679,6 @@ namespace {
     return true;
 }
 
-}  // namespace
-
 // Fused end-to-end algo_exact LQR tracker step (exact upstream discrete-time resampling,
 // O(M) float64 pentadiagonal/tridiagonal profile fitting, and discrete-time LTV lateral LQR).
 PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
@@ -1783,13 +1779,11 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
     vel_h.resize(static_cast<size_t>(horizon));
     curv_h.resize(static_cast<size_t>(horizon));
 
-    const double x_anchor = lin[1];
-    const double y_anchor = lin[2];
     Py_ssize_t cur_lo = 0;
-    bool has_nonfinite_traj = (!std::isfinite(x_anchor) || !std::isfinite(y_anchor));
+    bool has_nonfinite_traj = false;
     for (Py_ssize_t i = 0; i < n_samp; ++i) {
         const int64_t q_us = start_us + static_cast<int64_t>(i) * step_us;
-        ts_s[i] = static_cast<double>(q_us - start_us) * 1e-6;
+        ts_s[i] = static_cast<double>(q_us) / 1e6;
         while (cur_lo + 2 < k_len && t_us[cur_lo + 1] < q_us) {
             ++cur_lo;
         }
@@ -1798,8 +1792,8 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
         const double alpha = (dt_seg != 0.0) ? (static_cast<double>(q_us - t_us[cur_lo]) / dt_seg) : 0.0;
         const double* r_lo = lin + cur_lo * 8;
         const double* r_hi = lin + hi * 8;
-        px[i] = (r_lo[1] - x_anchor) + alpha * (r_hi[1] - r_lo[1]);
-        py[i] = (r_lo[2] - y_anchor) + alpha * (r_hi[2] - r_lo[2]);
+        px[i] = r_lo[1] + alpha * (r_hi[1] - r_lo[1]);
+        py[i] = r_lo[2] + alpha * (r_hi[2] - r_lo[2]);
         ph[i] = principal_value_t(hu[cur_lo] + alpha * (hu[hi] - hu[cur_lo]));
         if (!std::isfinite(px[i]) || !std::isfinite(py[i]) || !std::isfinite(ph[i])) [[unlikely]] {
             has_nonfinite_traj = true;
@@ -1840,7 +1834,7 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
     const std::span<const double> ts_span{ts_s.data(), static_cast<size_t>(m)};
     const std::span<const double> vel_span{vel_fit.data(), static_cast<size_t>(m)};
     const std::span<const double> curv_span{curv_fit.data(), static_cast<size_t>(m)};
-    const double cur_t_s = static_cast<double>(static_cast<int64_t>(cur_t_us) - start_us) * 1e-6;
+    const double cur_t_s = static_cast<double>(static_cast<int64_t>(cur_t_us)) * 1e-6;
     const double ref_t = cur_t_s + static_cast<double>(horizon) * dt;
     const double ref_vel = interp_1d_sorted(ts_span, vel_span, ref_t);
 

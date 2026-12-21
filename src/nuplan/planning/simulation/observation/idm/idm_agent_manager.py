@@ -3,7 +3,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial.distance import cdist
 from shapely.geometry.base import CAP_STYLE
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
@@ -330,6 +329,8 @@ class IDMAgentManager:
         if is_fast_enabled():
             fast_filter_idm_agents_out_of_range(self.agents, self.agent_occupancy, ego_state, radius)
             return
+
+        from scipy.spatial.distance import cdist
 
         agents: npt.NDArray[np.int32] = np.array([agent.to_se2().point.array for agent in self.agents.values()])
         distances = cdist(np.expand_dims(ego_state.center.point.array, axis=0), agents)

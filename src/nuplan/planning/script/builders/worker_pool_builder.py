@@ -22,8 +22,22 @@ def _is_ray_worker_config(worker_cfg: DictConfig) -> bool:
     target = str(worker_cfg.get("_target_", "") or "")
     if "worker_ray" in target or target.endswith(".RayDistributed"):
         return True
+    if target in (
+        "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+        "nuplan.planning.utils.multithreading.worker_sequential.Sequential",
+    ):
+        return False
     if not _has_ray_available():
         return False
+    if target:
+        from hydra.utils import get_class
+
+        cls = get_class(target)
+        if "ray" not in sys.modules:
+            return False
+        from nuplan.planning.utils.multithreading.worker_ray import RayDistributed
+
+        return isinstance(cls, type) and issubclass(cls, RayDistributed)
     from nuplan.planning.utils.multithreading.worker_ray import RayDistributed
 
     return is_target_type(worker_cfg, RayDistributed)

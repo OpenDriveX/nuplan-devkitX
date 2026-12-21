@@ -15,14 +15,16 @@ import os
 import sqlite3
 import threading
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import shapely
 import shapely.geometry as geom
+
+if TYPE_CHECKING:
+    import geopandas as gpd
 
 from nuplan._fast.sqlite import connect_sqlite_ro
 
@@ -63,11 +65,20 @@ def _strip_gpkg_wkb(blob: bytes) -> Optional[bytes]:
     return blob[offset:]
 
 
+def _unpickle_lazy_layer_gdf(gdf: Any) -> Any:
+    return gdf
+
+
 class _LazyGpkgLayerBase:
     """Common marker base class for lazy GPKG vector layers."""
 
     def to_gdf(self) -> gpd.GeoDataFrame:
         raise NotImplementedError
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any]]:
+        # Materialize to a standard GeoDataFrame when pickled (e.g. SimulationLogCallback)
+        # because weakref/RLock handles on the live SQLite backend are non-picklable.
+        return (_unpickle_lazy_layer_gdf, (self.to_gdf(),))
 
     def __len__(self) -> int:
         return len(self.to_gdf())
@@ -668,7 +679,7 @@ class _LazyDrivableAreaLayer(_LazyGpkgLayerBase):
     def to_gdf(self) -> gpd.GeoDataFrame:
         if self._gdf_cache is None:
             frames = [sub.to_gdf() for sub in self._sublayers]
-            self._gdf_cache = cast(gpd.GeoDataFrame, pd.concat(frames).dropna(axis=1, how="any"))
+            self._gdf_cache = cast("gpd.GeoDataFrame", pd.concat(frames).dropna(axis=1, how="any"))
         return self._gdf_cache
 
     def is_in_xy(self, x: float, y: float) -> Optional[bool]:
@@ -1008,7 +1019,7 @@ class _LazyGpkgMapBackend:
             pass
 
     def _load_full_gdf(self, layer_name: str) -> gpd.GeoDataFrame:
-        return cast(gpd.GeoDataFrame, self._maps_db.load_vector_layer(self._location, layer_name))
+        return cast("gpd.GeoDataFrame", self._maps_db.load_vector_layer(self._location, layer_name))
 
     def supports_layer(self, layer_name: str) -> bool:
         if layer_name == "drivable_area":

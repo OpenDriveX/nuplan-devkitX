@@ -2,9 +2,10 @@ import concurrent.futures
 import logging
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.metric_handoff import clear_written_metric_parquets, lookup_written_metric_parquets
 from nuplan.common.utils.io_utils import list_files_in_directory
 from nuplan.common.utils.s3_utils import is_s3_path
 from nuplan.planning.metrics.aggregator.abstract_metric_aggregator import AbstractMetricAggregator
@@ -78,13 +79,36 @@ class MetricAggregatorCallback(AbstractMainCallback):
             else:
                 challenge_metrics = [path for path in metrics if metric_aggregator.challenge in str(path)]
 
-            projected_cols = (
-                _WEIGHTED_AVG_PARQUET_COLUMNS
-                if fast_mode and type(metric_aggregator) is WeightedAverageMetricAggregator
+            # Only apply column projection when the concrete aggregator class explicitly declares
+            # `_PARQUET_COLUMNS` on itself (so unknown subclasses overriding `__call__` always
+            # receive full columns unless they explicitly opt in).
+            raw_proj: Optional[Sequence[str]] = (
+                type(metric_aggregator).__dict__.get("_PARQUET_COLUMNS", None)
+                if fast_mode
                 else None
             )
+            if raw_proj is None and fast_mode and type(metric_aggregator) is WeightedAverageMetricAggregator:
+                raw_proj = _WEIGHTED_AVG_PARQUET_COLUMNS
+            projected_cols: Optional[List[str]] = list(raw_proj) if raw_proj is not None else None
 
-            if fast_mode and not s3_save_path and len(challenge_metrics) >= 2:
+            in_mem_dfs = (
+                lookup_written_metric_parquets(self._metric_save_path, challenge_metrics, projected_cols)
+                if fast_mode and not s3_save_path
+                else None
+            )
+            if in_mem_dfs is not None:
+                for metric_name, proj_df in in_mem_dfs.items():
+                    stat_name = metric_name
+                    try:
+                        if len(proj_df):
+                            stat_name = proj_df["metric_statistics_name"].iloc[0]
+                    except (IndexError, KeyError, Exception):
+                        stat_name = metric_name
+                    metric_dataframes[stat_name] = MetricStatisticsDataFrame(
+                        metric_statistic_name=stat_name,
+                        metric_statistics_dataframe=proj_df,
+                    )
+            elif fast_mode and not s3_save_path and len(challenge_metrics) >= 2:
                 from nuplan._fast.hardware import compute_conservative_workers
 
                 n_rd = min(
@@ -126,6 +150,8 @@ class MetricAggregatorCallback(AbstractMainCallback):
                     "If you didn't expect this, ensure that the challenge name is part of your submitted job name."
                 )
 
+        if fast_mode and not s3_save_path:
+            clear_written_metric_parquets(self._metric_save_path)
         end_time = time.perf_counter()
         elapsed_time_s = end_time - start_time
         time_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_time_s))

@@ -1,7 +1,8 @@
-from functools import lru_cache
-from typing import Dict, List, Tuple, Union, cast
+from __future__ import annotations
 
-import geopandas as gpd
+from functools import lru_cache
+from typing import TYPE_CHECKING, Dict, List, Tuple, Union, cast
+
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -14,8 +15,13 @@ from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.state_representation import Point2D, StateSE2
 from nuplan.common.maps.abstract_map import AbstractMap, MapObject
 from nuplan.common.maps.abstract_map_objects import Lane, LaneConnector, RoadBlockGraphEdgeMapObject
-from nuplan.common.maps.maps_datatypes import RasterLayer, SemanticMapLayer, VectorLayer
+from nuplan.common.maps.maps_datatypes import RasterLayer, SemanticMapLayer
 from nuplan.database.maps_db.layer import MapLayer
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
 def raster_layer_from_map_layer(map_layer: MapLayer) -> RasterLayer:

@@ -118,6 +118,7 @@ extern GeosBridge g_geos;
 
 void ensure_interned_strings() noexcept;
 bool ensure_geos_bridge() noexcept;
+void* get_thread_local_geos_ctx() noexcept;
 
 void* make_coordseq_xy(void* ctx, const double* xy, unsigned int n) noexcept;
 void* make_box_geos(void* ctx, double cx, double cy, double h, double width, double length, bool exact_mode = false) noexcept;

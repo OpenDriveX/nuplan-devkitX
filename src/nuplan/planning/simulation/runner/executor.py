@@ -4,6 +4,7 @@ import time
 import traceback
 from typing import Dict, List, Optional, Tuple, Union
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.hardware import city_grouped_chunks, extract_city_key
 from nuplan.planning.simulation.callback.metric_callback import MetricCallback
 from nuplan.planning.simulation.callback.simulation_log_callback import SimulationLogCallback
@@ -122,7 +123,24 @@ def execute_runners(
     # Start simulations
     number_of_sims = len(runners)
     logger.info(f"Starting {number_of_sims} simulations using {worker.__class__.__name__}!")
-    if _should_use_city_grouped_batches(runners, worker):
+    reports: Optional[List[RunnerReport]] = None
+    if is_fast_enabled() and isinstance(runners[0], SimulationRunner):
+        sim_cls = type(runners[0].simulation)
+        fast_exec = getattr(sim_cls, "_try_fast_execute_runners", None)
+        if callable(fast_exec) and all(
+            isinstance(r, SimulationRunner) and type(r.simulation) is sim_cls for r in runners
+        ):
+            reports = fast_exec(
+                runners,
+                worker=worker,
+                num_gpus=num_gpus,
+                num_cpus=num_cpus,
+                exit_on_failure=exit_on_failure,
+                verbose=verbose,
+            )
+    if reports is not None:
+        pass
+    elif _should_use_city_grouped_batches(runners, worker):
         chunks = city_grouped_chunks(runners, worker.number_of_threads)
         chunk_runners = [[runner for _, runner in chunk] for chunk in chunks]
         chunk_reports: List[List[RunnerReport]] = worker.map(

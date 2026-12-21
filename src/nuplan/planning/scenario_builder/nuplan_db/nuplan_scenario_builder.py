@@ -176,16 +176,13 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
             )
             return {}, False
 
-        if not all(os.path.isfile(lf) for lf in log_files):
-            return None
+        from nuplan._fast.hardware import resolve_native_cpp_threads
 
+        # Avoid 1,349 serial Python os.path.isfile() syscalls; C++ validates every file in parallel
+        # and returns None if any path is missing/non-regular so Python fallback raises identically.
         abs_log_files = [os.path.abspath(lf) for lf in log_files]
-        # Cap C++ discovery threads at 24 (and at most 1 thread per 2 DBs when >= 8 DBs) to avoid
-        # cross-socket malloc/VFS lock contention while saturating multi-file NVMe/page-cache I/O.
         n_files = len(abs_log_files)
-        worker_threads = max(1, int(worker.number_of_threads))
-        io_cap = min(24, max(1, n_files // 2)) if n_files >= 8 else n_files
-        n_threads = min(worker_threads, io_cap)
+        n_threads = resolve_native_cpp_threads(worker, n_files, max_auto_threads=48)
 
         can_equisample_in_cpp = (
             apply_num_per_type_early

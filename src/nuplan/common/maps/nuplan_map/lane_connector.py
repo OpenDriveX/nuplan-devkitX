@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
-from typing import List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, List, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
@@ -22,10 +24,13 @@ from nuplan.common.maps.abstract_map_objects import (
     RoadBlockGraphEdgeMapObject,
     StopLine,
 )
-from nuplan.common.maps.maps_datatypes import LaneConnectorType, SemanticMapLayer, VectorLayer
+from nuplan.common.maps.maps_datatypes import LaneConnectorType, SemanticMapLayer
 from nuplan.common.maps.nuplan_map.polyline_map_object import NuPlanPolylineMapObject
 from nuplan.common.maps.nuplan_map.stop_line import NuPlanStopLine
 from nuplan.common.maps.nuplan_map.utils import get_row_with_value
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
 class NuPlanLaneConnector(LaneConnector):

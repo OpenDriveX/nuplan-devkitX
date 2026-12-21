@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import pandas as pd
 from shapely.geometry import Polygon
@@ -9,9 +11,12 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import fast_get_col_values_for_key, fast_get_geom_at, fast_get_row_pos
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.abstract_map_objects import LaneGraphEdgeMapObject, RoadBlockGraphEdgeMapObject, StopLine
-from nuplan.common.maps.maps_datatypes import SemanticMapLayer, VectorLayer
+from nuplan.common.maps.maps_datatypes import SemanticMapLayer
 from nuplan.common.maps.nuplan_map.lane import NuPlanLane
 from nuplan.common.maps.nuplan_map.utils import get_all_rows_with_value, get_row_with_value
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
 class NuPlanRoadBlock(RoadBlockGraphEdgeMapObject):

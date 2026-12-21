@@ -98,6 +98,23 @@ double solve_lateral_lqr_algo_mat_raw(
     double r_lat,
     bool* out_zero_denom = nullptr) noexcept;
 
+[[nodiscard]] bool solve_vel_accel_f64_fast(
+    const double* dxy,
+    const double* hdg,
+    Py_ssize_t m,
+    double dt,
+    double jerk_penalty,
+    double* out_vel) noexcept;
+
+[[nodiscard]] bool solve_curv_rate_f64_fast(
+    const double* dhdg,
+    const double* vel,
+    Py_ssize_t m,
+    double dt,
+    double curv_rate_penalty,
+    double init_curv_penalty,
+    double* out_curv) noexcept;
+
 // Python C-API entrypoints
 PyObject* py_fit_vel_accel_exact_c(PyObject* self, PyObject* args);
 PyObject* py_fit_curv_rate_exact_c(PyObject* self, PyObject* args);

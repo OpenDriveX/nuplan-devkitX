@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan.common.actor_state.ego_state import EgoState
@@ -32,23 +32,67 @@ class SimulationHistory:
     """
 
     def __init__(
-        self, map_api: AbstractMap, mission_goal: StateSE2, data: Optional[List[SimulationHistorySample]] = None
+        self,
+        map_api: Union[AbstractMap, Callable[[], AbstractMap]],
+        mission_goal: Union[Optional[StateSE2], Callable[[], Optional[StateSE2]]],
+        data: Optional[List[SimulationHistorySample]] = None,
     ) -> None:
         """
         Construct the history
-        :param map_api: abstract map api for accessing the maps
-        :param mission_goal: mission goal for which this history was recorded for
+        :param map_api: abstract map api (or lazy callable provider) for accessing the maps
+        :param mission_goal: mission goal (or lazy callable provider) for which this history was recorded for
         :param data: A list of simulation data.
         """
-        self.map_api: AbstractMap = map_api
-        self.mission_goal = mission_goal
+        if callable(map_api):
+            self._map_api_val: Optional[AbstractMap] = None
+            self._map_api_provider: Optional[Callable[[], AbstractMap]] = map_api
+        else:
+            self._map_api_val = map_api
+            self._map_api_provider = None
+
+        if callable(mission_goal):
+            self._mission_goal_val: Optional[StateSE2] = None
+            self._mission_goal_provider: Optional[Callable[[], Optional[StateSE2]]] = mission_goal
+        else:
+            self._mission_goal_val = mission_goal
+            self._mission_goal_provider = None
 
         self.data: List[SimulationHistorySample] = data if data is not None else list()
         self._fast_cache_sig: Optional[Tuple[int, int, int]] = None
         self._fast_ego_states_cache: Optional[List[EgoState]] = None
         self._fast_derived_cache: Dict[Any, Any] = {}
 
+    @property
+    def map_api(self) -> AbstractMap:
+        val = self._map_api_val
+        if val is None and self._map_api_provider is not None:
+            val = self._map_api_provider()
+            self._map_api_val = val
+            self._map_api_provider = None
+        return val  # type: ignore[return-value]
+
+    @map_api.setter
+    def map_api(self, value: AbstractMap) -> None:
+        self._map_api_val = value
+        self._map_api_provider = None
+
+    @property
+    def mission_goal(self) -> Optional[StateSE2]:
+        if self._mission_goal_provider is not None:
+            self._mission_goal_val = self._mission_goal_provider()
+            self._mission_goal_provider = None
+        return self._mission_goal_val
+
+    @mission_goal.setter
+    def mission_goal(self, value: Optional[StateSE2]) -> None:
+        self._mission_goal_val = value
+        self._mission_goal_provider = None
+
     def __getstate__(self) -> Dict[str, Any]:
+        # Materialize lazy fields only if pickling standalone SimulationHistory;
+        # note Simulation.__reduce__ does not pickle _history directly.
+        _ = self.map_api
+        _ = self.mission_goal
         state = self.__dict__.copy()
         state.pop("_fast_cache_sig", None)
         state.pop("_fast_ego_states_cache", None)

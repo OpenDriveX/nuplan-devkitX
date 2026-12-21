@@ -6,7 +6,6 @@ from typing import Any, Callable, List, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.optimize import linear_sum_assignment
 from shapely.geometry import Point, Polygon
 
 from nuplan.database.utils.boxes.box3d import Box3D
@@ -278,6 +277,8 @@ def assign(
 
     # Prevent assignment if cost greater than assign_th.
     costmatrix[costmatrix > assign_th] = 1000 * assign_th
+
+    from scipy.optimize import linear_sum_assignment
 
     row_ind, col_ind = linear_sum_assignment(costmatrix)
     pairs = zip(row_ind, col_ind)

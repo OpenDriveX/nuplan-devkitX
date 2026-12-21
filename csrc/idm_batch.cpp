@@ -1656,16 +1656,19 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     const bool local_gentle = q_gentle_curve ||
                         (use_view && slice_view_local_gentle(q_view, cb[0], cb[1], cb[2], cb[3], 1e-3));
 
-                    // Pure-C++ float64 analytic fast path for boxes & corridors on locally gentle curves (ZERO GEOS!).
-                    if (local_gentle && self_local_gentle && (kind == 0 || kind == 1) &&
-                        (k_arr[self_idx] == 0 || self_corr_p != nullptr)) [[likely]] {
+                    // Pure-C++ float64 analytic fast path for boxes & near-straight corridors (ZERO GEOS!).
+                    // Curved corridors (cos < 0.9999) fall through to exact GEOS so quad_segs=16 round-join
+                    // chord discretization matches upstream Shapely/GEOS identically.
+                    const bool self_corr_straight =
+                        (k_arr[self_idx] == 0) || (self_corr_p != nullptr && corridor_is_straight(*self_corr_p));
+                    if (local_gentle && self_local_gentle && (kind == 0 || kind == 1) && self_corr_straight) [[likely]] {
                         const ExactCorridor* cand_cptr_a = nullptr;
                         if (kind == 1) {
                             cand_cptr_a = resolve_slot_corridor(
                                 idx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
                                 polylines_list, corr_cache, cand_corr_tmp, lazy_spec_list);
                         }
-                        if (kind == 0 || cand_cptr_a != nullptr) [[likely]] {
+                        if (kind == 0 || (cand_cptr_a != nullptr && corridor_is_straight(*cand_cptr_a))) [[likely]] {
                             const OBB2D cand_box_full = make_obb(
                                 cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
                             const bool q_hits =
@@ -1683,6 +1686,18 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                 ? next_ub(best_d)
                                 : std::numeric_limits<double>::infinity();
                             double d_anal = obb_exact_dist_obb(self_box_full, cand_box_full);
+                            if (d_anal > 0.0 && kind == 0 && k_arr[self_idx] == 0) {
+                                // Use 0-ULP GEOS-identical float64 corner-box distance for disjoint box-vs-box!
+                                double sc[8], cc[8];
+                                if (fill_box_corners_algo(
+                                        cx_arr[self_idx], cy_arr[self_idx], std::atan2(uy_arr[self_idx], ux_arr[self_idx]),
+                                        2.0 * hy_arr[self_idx], 2.0 * hx_arr[self_idx], sc) &&
+                                    fill_box_corners_algo(
+                                        cx_arr[idx], cy_arr[idx], std::atan2(uy_arr[idx], ux_arr[idx]),
+                                        2.0 * hy_arr[idx], 2.0 * hx_arr[idx], cc)) {
+                                    d_anal = geos_box_box_dist_exact(sc, cc);
+                                }
+                            }
                             if (d_anal > 0.0) {
                                 const double ub1 = std::min(d_ub, d_anal);
                                 if (self_corr_p != nullptr) {
@@ -3103,10 +3118,16 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                     }
                                     continue;
                                 }
-                                const double d_anal = obb_exact_dist_obb(cur_ego_obb, entry.obb);
+                                double d_anal = obb_exact_dist_obb(cur_ego_obb, entry.obb);
                                 if (found && !has_tie && d_anal > best_d + 1e-3) continue;
                                 const bool hits = (d_anal == 0.0) || slice_view_intersects_obb(q_view, entry.obb);
                                 if (!hits) continue;
+                                if (d_anal > 0.0 && ensure_ego_corners()) {
+                                    double obs_corners[8];
+                                    if (fill_box_corners_algo(entry.cx, entry.cy, entry.heading, entry.width, entry.length, obs_corners)) {
+                                        d_anal = geos_box_box_dist_exact(ego_corners, obs_corners);
+                                    }
+                                }
                                 const Py_ssize_t orig_ord = static_cast<Py_ssize_t>(c.idx);
                                 p_confirmed.push_back(ConfirmedHit{orig_ord, nullptr, nullptr, nullptr});
                                 p_conf_meta.emplace_back(false, c.idx);

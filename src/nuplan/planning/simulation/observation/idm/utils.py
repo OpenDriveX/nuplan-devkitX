@@ -3,7 +3,6 @@ from typing import Callable, List, Optional, Set, Tuple, cast
 
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial.transform import Rotation as R
 from shapely.geometry import LineString
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
@@ -198,6 +197,8 @@ def rotate_vector(
     :return: the transformed vector.
     """
     assert len(vector) == 3, "vector to be transformed must have length 3"
+    from scipy.spatial.transform import Rotation as R
+
     rotation_matrix = R.from_rotvec([0, 0, theta])
     if inverse:
         rotation_matrix = rotation_matrix.inv()

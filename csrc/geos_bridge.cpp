@@ -83,6 +83,11 @@ bool parse_shapely_major_minor(int& out_major, int& out_minor) noexcept {
 
 GeosBridge g_geos;
 
+void* get_thread_local_geos_ctx() noexcept {
+    if (g_geos.state != 1) return nullptr;
+    return fallback_init_geos_ctx();
+}
+
 void ensure_interned_strings() noexcept {
     if (g_geos.str_geometry != nullptr) {
         return;

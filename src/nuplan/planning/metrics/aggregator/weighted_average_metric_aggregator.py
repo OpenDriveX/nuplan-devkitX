@@ -22,6 +22,15 @@ metric_aggregator_dict_column = Dict[str, Dict[str, Any]]
 class WeightedAverageMetricAggregator(AbstractMetricAggregator):
     """Metric aggregator by implementing weighted sum."""
 
+    _PARQUET_COLUMNS: Optional[Tuple[str, ...]] = (
+        "metric_statistics_name",
+        "scenario_name",
+        "scenario_type",
+        "log_name",
+        "planner_name",
+        "metric_score",
+    )
+
     def __init__(
         self,
         name: str,

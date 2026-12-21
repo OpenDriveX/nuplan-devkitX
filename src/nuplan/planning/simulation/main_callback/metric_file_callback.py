@@ -5,11 +5,17 @@ import pathlib
 import pickle
 import time
 from collections import defaultdict
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pandas
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.metric_handoff import (
+    PROJECTED_AGG_COLUMNS,
+    consume_pending_metric_handoff,
+    is_parquet_handoff_active,
+    publish_written_metric_parquets,
+)
 from nuplan._fast.metrics import MetricFileFastAggregator
 from nuplan.common.utils.io_utils import (
     delete_file,
@@ -56,12 +62,19 @@ class MetricFileCallback(AbstractMainCallback):
         # Integrate scenario metric files into metric statistic files
         metrics = defaultdict(list)
         fast_aggregator = MetricFileFastAggregator() if fast_mode else None
+        pending_pa_tables: Dict[str, List[Any]] = {}
 
         # Stop if no metric path exists
         exact_mode = is_exact_math_mode()
         for scenario_metric_path in self._scenario_metric_paths:
             # If it's an dir in S3, path_exists will be False but there may be files
             s3_dir = is_s3_path(scenario_metric_path)
+            if fast_aggregator is not None and not s3_dir:
+                dir_tables, dir_records = consume_pending_metric_handoff(scenario_metric_path)
+                for mname, tbls in dir_tables.items():
+                    pending_pa_tables.setdefault(mname, []).extend(tbls)
+                for rec_batch in dir_records:
+                    fast_aggregator.add_records(rec_batch)
             if not s3_dir and not path_exists(scenario_metric_path):
                 continue
 
@@ -116,16 +129,65 @@ class MetricFileCallback(AbstractMainCallback):
             out_s3 = is_s3_path(self._metric_file_output_path)
             if not out_s3:
                 payloads = fast_aggregator.prepare_parquet_payloads()
+                if pending_pa_tables:
+                    import pyarrow as pa
+
+                    payload_map: Dict[str, Tuple[Any, bool]] = {m: (p, is_pa) for m, p, is_pa in payloads}
+                    for mname, tbls in pending_pa_tables.items():
+                        merged_tbl = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
+                        existing = payload_map.get(mname)
+                        if existing is None:
+                            payload_map[mname] = (merged_tbl, True)
+                        else:
+                            ex_obj, ex_is_pa = existing
+                            if ex_is_pa:
+                                payload_map[mname] = (pa.concat_tables([merged_tbl, ex_obj]), True)
+                            else:
+                                combined_df = pandas.concat([merged_tbl.to_pandas(), ex_obj], ignore_index=True)
+                                payload_map[mname] = (combined_df, False)
+                    payloads = [(m, obj, is_pa) for m, (obj, is_pa) in payload_map.items()]
                 if payloads:
                     import pyarrow.parquet as pq
 
+                    proj_cols_set = set(PROJECTED_AGG_COLUMNS)
+                    publish_active = is_parquet_handoff_active(self._metric_file_output_path)
+                    published_entries: Dict[str, Tuple[int, int, str, pandas.DataFrame]] = {}
+                    pub_lock = __import__("threading").Lock()
+
                     def _write_payload(item: Tuple[str, Any, bool]) -> None:
                         metric_name, payload, is_pa = item
-                        save_path = safe_path_to_string(self._metric_file_output_path / (metric_name + '.parquet'))
+                        save_path_obj = self._metric_file_output_path / (metric_name + '.parquet')
+                        save_path = safe_path_to_string(save_path_obj)
                         if is_pa:
                             pq.write_table(payload, save_path)
                         else:
                             payload.to_parquet(save_path)
+                        if not publish_active:
+                            return
+                        try:
+                            st = os.stat(save_path)
+                            if is_pa:
+                                avail = set(payload.column_names)
+                                if proj_cols_set.issubset(avail):
+                                    proj_df = payload.select(list(PROJECTED_AGG_COLUMNS)).to_pandas()
+                                    with pub_lock:
+                                        published_entries[os.path.realpath(save_path)] = (
+                                            st.st_mtime_ns,
+                                            st.st_size,
+                                            metric_name,
+                                            proj_df,
+                                        )
+                            elif isinstance(payload, pandas.DataFrame) and proj_cols_set.issubset(payload.columns):
+                                proj_df = payload.loc[:, list(PROJECTED_AGG_COLUMNS)].copy()
+                                with pub_lock:
+                                    published_entries[os.path.realpath(save_path)] = (
+                                        st.st_mtime_ns,
+                                        st.st_size,
+                                        metric_name,
+                                        proj_df,
+                                    )
+                        except OSError:
+                            pass
 
                     if len(payloads) >= 2:
                         from nuplan._fast.hardware import compute_conservative_workers
@@ -143,8 +205,19 @@ class MetricFileCallback(AbstractMainCallback):
                                 _write_payload(payload)
                     else:
                         _write_payload(payloads[0])
+                    if published_entries:
+                        publish_written_metric_parquets(self._metric_file_output_path, published_entries)
             else:
                 finalized = fast_aggregator.finalize()
+                for mname, tbls in pending_pa_tables.items():
+                    import pyarrow as pa
+
+                    tbl = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
+                    df_t = tbl.to_pandas()
+                    if mname in finalized:
+                        finalized[mname] = pandas.concat([df_t, finalized[mname]], ignore_index=True)
+                    else:
+                        finalized[mname] = df_t
                 for metric_statistics_name, concat_pandas in finalized.items():
                     save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
                     concat_pandas.to_parquet(safe_path_to_string(save_path))
