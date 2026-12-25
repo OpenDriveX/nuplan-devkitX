@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, List, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -22,6 +22,24 @@ if TYPE_CHECKING:
     import geopandas as gpd
 
     from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd", "VectorLayer"})
 
 
 def raster_layer_from_map_layer(map_layer: MapLayer) -> RasterLayer:

@@ -2,14 +2,44 @@ from __future__ import annotations
 
 from abc import ABCMeta, abstractmethod
 from pathlib import Path
-from typing import Dict, Optional
-
-import pandas
-import pyarrow
-import pyarrow.parquet as pq
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from nuplan.common.utils.io_utils import safe_path_to_string
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
+
+if TYPE_CHECKING:
+    import pandas
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pandas":
+        import pandas
+
+        globals()["pandas"] = pandas
+        return pandas
+    if name == "pyarrow":
+        import pyarrow
+
+        globals()["pyarrow"] = pyarrow
+        return pyarrow
+    if name == "pq":
+        import pyarrow.parquet as pq
+
+        globals()["pq"] = pq
+        return pq
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pandas", "pyarrow", "pq"})
 
 
 class AbstractMetricAggregator(metaclass=ABCMeta):
@@ -45,6 +75,9 @@ class AbstractMetricAggregator(metaclass=ABCMeta):
         :param dataframe: Pandas dataframe
         :param save_path: Path to save the dataframe.
         """
+        pyarrow = _get_lazy_attr("pyarrow")
+        pq = _get_lazy_attr("pq")
+
         pyarrow_table = pyarrow.Table.from_pandas(df=dataframe)
         schema_metadata = pyarrow_table.schema.metadata
         schema_metadata.update(metadata)

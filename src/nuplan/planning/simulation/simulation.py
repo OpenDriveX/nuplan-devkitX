@@ -225,12 +225,25 @@ class Simulation:
         exit_on_failure: bool = False,
         verbose: bool = False,
     ) -> Optional[Any]:
-        """Try GIL-free C++20 native batch execution for stock Simulation runners."""
+        """Try GIL-free C++20 native batch execution for stock & external-planner Simulation runners."""
         if cls is not Simulation:
             return None
         from nuplan._fast.native_eval import try_fast_execute_nuplan_runners
 
-        return try_fast_execute_nuplan_runners(
+        res = try_fast_execute_nuplan_runners(
+            runners,
+            worker=worker,
+            num_gpus=num_gpus,
+            num_cpus=num_cpus,
+            exit_on_failure=exit_on_failure,
+            verbose=verbose,
+        )
+        if res is not None:
+            return res
+
+        from nuplan._fast.external_eval import try_fast_execute_external_planner_runners
+
+        return try_fast_execute_external_planner_runners(
             runners,
             worker=worker,
             num_gpus=num_gpus,

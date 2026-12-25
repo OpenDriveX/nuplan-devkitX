@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from shapely.geometry import Polygon
 
@@ -13,6 +13,19 @@ from nuplan.common.maps.nuplan_map.utils import get_row_with_value
 
 if TYPE_CHECKING:
     from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer"})
 
 
 class NuPlanStopLine(StopLine):

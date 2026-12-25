@@ -3,11 +3,9 @@ import os
 from dataclasses import fields
 from enum import Enum
 from pathlib import Path
-from typing import List, Tuple, Union, cast
+from typing import Any, List, Tuple, Union, cast
 
-import pandas as pd
 from omegaconf import DictConfig, ListConfig, OmegaConf
-from pandas.errors import EmptyDataError
 
 from nuplan.common.utils.file_backed_barrier import distributed_sync
 from nuplan.common.utils.helpers import get_unique_job_id
@@ -22,6 +20,32 @@ from nuplan.planning.utils.multithreading.worker_pool import WorkerPool
 from nuplan.planning.utils.multithreading.worker_utils import chunk_list
 
 logger = logging.getLogger(__name__)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pd":
+        import pandas as pd
+
+        globals()["pd"] = pd
+        return pd
+    if name == "EmptyDataError":
+        from pandas.errors import EmptyDataError
+
+        globals()["EmptyDataError"] = EmptyDataError
+        return EmptyDataError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pd", "EmptyDataError"})
 
 
 class DistributedMode(Enum):
@@ -161,6 +185,9 @@ class DistributedScenarioFilter:
         :param token_distribution_file_dir: path where to the csv files are stored
         :returns: full list of (token, db_file) pairs
         """
+        pd = _get_lazy_attr("pd")
+        empty_data_error = _get_lazy_attr("EmptyDataError")
+
         if self.synchronization_path.startswith("s3"):
             token_distribution_file_list = [
                 el for el in expand_s3_dir(token_distribution_file_dir) if el.endswith(".csv")
@@ -172,7 +199,7 @@ class DistributedScenarioFilter:
                 with s3_store.get(token_distribution_file) as f:
                     try:
                         token_distribution_list.append(pd.read_csv(f, delimiter=','))
-                    except EmptyDataError:
+                    except empty_data_error:
                         logger.warning(
                             "Token file for worker %s was empty, this may mean that something is wrong with your"
                             "configuration, or just that all of the data on that worker got filtered out.",
@@ -185,7 +212,7 @@ class DistributedScenarioFilter:
                     token_distribution_list.append(
                         pd.read_csv(os.path.join(token_distribution_file_dir, str(file_name)))
                     )
-                except EmptyDataError:
+                except empty_data_error:
                     logger.warning(
                         "Token file for worker %s was empty, this may mean that something is wrong with your"
                         "configuration, or just that all of the data on that worker got filtered out.",
@@ -230,6 +257,8 @@ class DistributedScenarioFilter:
         :param scenarios: Scenarios to take token/log pairs from
         :param token_distribution_file_dir: directory to write our csv file to
         """
+        pd = _get_lazy_attr("pd")
+
         token_dir_str = safe_path_to_string(token_distribution_file_dir)
         token_distribution_file = os.path.join(token_dir_str, f"{self._node_rank}.csv")
         token_log_pairs = [(scenario.token, scenario.log_name) for scenario in scenarios]

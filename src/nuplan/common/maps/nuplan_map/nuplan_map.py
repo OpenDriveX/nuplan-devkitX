@@ -51,10 +51,36 @@ if TYPE_CHECKING:
     from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
-def _empty_vector_layer() -> VectorLayer:
-    import geopandas as gpd
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
 
-    return gpd.GeoDataFrame()
+
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    if name == "geopandas":
+        import geopandas
+
+        globals()["geopandas"] = geopandas
+        return geopandas
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer", "geopandas"})
+
+
+def _empty_vector_layer() -> VectorLayer:
+    vector_layer_cls = _get_lazy_attr("VectorLayer")
+
+    return vector_layer_cls()
 
 
 class NuPlanMap(AbstractMap):
@@ -438,7 +464,7 @@ class NuPlanMap(AbstractMap):
         surfaces = self._get_vector_map_layer(layer)
 
         if surfaces is not None:
-            import geopandas
+            geopandas = _get_lazy_attr("geopandas")
 
             # Construct geo series
             corner_points = geopandas.GeoSeries([geom.Point(point.x, point.y) for point in points])

@@ -48,6 +48,8 @@ nb::object call_legacy(const nb::args& args) {
 namespace nuplan_fast {
 nb::dict run_native_eval_batch_py(
     nb::list specs_list, nb::dict mcfg_dict, bool math_exact, int num_threads);
+void register_native_external_eval(nb::module_& m);
+void register_omegaconf_fast_c(nb::module_& m);
 }  // namespace nuplan_fast
 
 NB_MODULE(_fast_sim_cpp, m) {
@@ -1424,4 +1426,6 @@ NB_MODULE(_fast_sim_cpp, m) {
         nb::arg("math_exact") = false,
         nb::arg("num_threads") = 1,
         "Run full closed-loop evaluation batch (map preload + DB load + NR/R sim + all 15 metrics) in GIL-free C++20.");
+    nuplan_fast::register_native_external_eval(m);
+    nuplan_fast::register_omegaconf_fast_c(m);
 }

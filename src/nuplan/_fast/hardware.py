@@ -24,10 +24,11 @@ import multiprocessing
 import os
 import sys
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar, Union
 
 _GIB = 1024**3
 _UNLIMITED_MEMORY_SENTINEL = 1 << 58  # Filters out ~2^63 kernel "unlimited" sentinels in cgroup v1
@@ -879,36 +880,94 @@ def recommend_dataloader_workers(
     return max(1, min(cpu_cap, ram_cap))
 
 
+def apply_blas_threads_env(num_threads: int = 1, *, force: bool = False) -> Dict[str, str]:
+    """Configure BLAS/OpenMP/PyTorch CPU thread counts inside worker processes.
+
+    When ``force=False`` (default), uses ``os.environ.setdefault`` so any user-provided
+    manual environment override (e.g. ``OMP_NUM_THREADS=2``) is preserved.
+    """
+    n_thr = max(1, int(num_threads))
+    n_str = str(n_thr)
+    applied: Dict[str, str] = {}
+    for key in BLAS_SINGLE_THREAD_ENV:
+        if force:
+            os.environ[key] = n_str
+            applied[key] = n_str
+        else:
+            applied[key] = os.environ.setdefault(key, n_str)
+
+    if force or applied.get("OMP_NUM_THREADS") == n_str:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            set_num_threads = getattr(torch_mod, "set_num_threads", None)
+            if callable(set_num_threads):
+                try:
+                    set_num_threads(n_thr)
+                except Exception:
+                    pass
+    return applied
+
+
 def apply_single_thread_blas_env(*, force: bool = False) -> Dict[str, str]:
     """Pin BLAS/OpenMP thread environment variables to 1 inside worker processes.
 
     When ``force=False`` (default), uses ``os.environ.setdefault`` so any user-provided
     manual environment override (e.g. ``OMP_NUM_THREADS=2``) is preserved.
     """
-    applied: Dict[str, str] = {}
-    for key, value in BLAS_SINGLE_THREAD_ENV.items():
-        if force:
-            os.environ[key] = value
-            applied[key] = value
-        else:
-            applied[key] = os.environ.setdefault(key, value)
-
-    if force or applied.get("OMP_NUM_THREADS") == "1":
-        torch_mod = sys.modules.get("torch")
-        if torch_mod is not None:
-            set_num_threads = getattr(torch_mod, "set_num_threads", None)
-            if callable(set_num_threads):
-                try:
-                    set_num_threads(1)
-                except Exception:
-                    pass
-    return applied
+    return apply_blas_threads_env(1, force=force)
 
 
-def init_worker_process(single_thread_blas: bool = True) -> None:
+@contextmanager
+def temporary_blas_threads_env(num_threads: Optional[int]) -> Iterator[None]:
+    """Temporarily default BLAS/OpenMP env vars around process ``spawn``, preserving user overrides.
+
+    Setting BLAS/OpenMP vars in the parent environment around ``spawn`` guarantees child
+    processes inherit the thread budget from ``exec()`` byte 0 — even when ``sitecustomize.py``
+    or a ``.pth`` hook imports ``numpy``/OpenBLAS before the pool initializer executes.
+    """
+    if num_threads is None:
+        yield
+        return
+    thr_str = str(max(1, int(num_threads)))
+    orig = {k: os.environ.get(k) for k in BLAS_SINGLE_THREAD_ENV}
+    try:
+        for k in BLAS_SINGLE_THREAD_ENV:
+            os.environ.setdefault(k, thr_str)
+        yield
+    finally:
+        for k, prev in orig.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def init_worker_process(single_thread_blas: bool = True, *, cpu_threads: Optional[int] = None) -> None:
     """Top-level picklable initializer for ``ProcessPoolExecutor`` workers."""
-    if single_thread_blas:
+    if cpu_threads is not None:
+        apply_blas_threads_env(int(cpu_threads), force=False)
+    elif single_thread_blas:
         apply_single_thread_blas_env(force=False)
+
+
+def init_gpu_spawn_worker(
+    single_thread_blas: bool,
+    gpu_tok: Optional[str],
+    cpu_threads: Optional[int] = None,
+) -> None:
+    """Spawned GPU worker initializer defined in stdlib-only ``hardware.py``.
+
+    Living in ``hardware.py`` (which imports neither ``numpy`` nor ``torch``) ensures
+    ``OMP_NUM_THREADS`` / ``OPENBLAS_NUM_THREADS`` / ``MKL_NUM_THREADS`` and
+    ``CUDA_VISIBLE_DEVICES`` are configured BEFORE any child task imports ``numpy``
+    or ``torch``, preventing OpenBLAS from spawning an unbounded thread pool at import time.
+    """
+    if gpu_tok is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_tok)
+    if cpu_threads is not None:
+        init_worker_process(single_thread_blas=False, cpu_threads=max(1, int(cpu_threads)))
+    else:
+        init_worker_process(single_thread_blas)
 
 
 def extract_city_key(item: Any) -> Optional[str]:
@@ -1086,16 +1145,19 @@ __all__ = [
     "HardwareProfile",
     "WorkerPlan",
     "allocate_city_workers",
+    "apply_blas_threads_env",
     "apply_single_thread_blas_env",
     "city_grouped_chunks",
     "compute_conservative_workers",
     "detect_hardware_profile",
     "extract_city_key",
     "group_by_city",
+    "init_gpu_spawn_worker",
     "init_worker_process",
     "parse_cpu_list",
     "recommend_dataloader_workers",
     "recommend_worker_plan",
     "resolve_native_cpp_threads",
     "select_mp_start_method",
+    "temporary_blas_threads_env",
 ]

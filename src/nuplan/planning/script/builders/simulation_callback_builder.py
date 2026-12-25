@@ -24,7 +24,15 @@ def build_callbacks_worker(cfg: DictConfig) -> Optional[WorkerPool]:
     :param cfg: DictConfig. Configuration that is used to run the experiment.
     :return: Workerpool, or None if we'll run without one.
     """
-    if not is_target_type(cfg.worker, Sequential) or cfg.disable_callback_parallelization:
+    if cfg.disable_callback_parallelization:
+        return None
+    worker_target = str(cfg.worker.get("_target_", "") or "")
+    if worker_target in (
+        "nuplan.planning.utils.multithreading.worker_ray.RayDistributed",
+        "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+    ):
+        return None
+    if not is_target_type(cfg.worker, Sequential):
         return None
 
     if cfg.number_of_cpus_allocated_per_simulation not in [None, 1]:
@@ -61,10 +69,10 @@ def build_simulation_callbacks(
         if is_target_type(config, SerializationCallback):
             callback: SerializationCallback = instantiate(config, output_directory=output_dir)
         elif is_target_type(config, TimingCallback):
-            import torch
+            from nuplan.planning.training.modeling.torch_trainer import TrackioLogger
 
-            tensorboard = torch.utils.tensorboard.SummaryWriter(log_dir=output_dir)
-            callback = instantiate(config, writer=tensorboard)
+            writer = TrackioLogger(save_dir=output_dir, name="timing", version="", project="nuplan_simulation")
+            callback = instantiate(config, writer=writer)
         elif is_target_type(config, SimulationLogCallback) or is_target_type(config, MetricCallback):
             # SimulationLogCallback and MetricCallback store state (futures) from each runner, so they are initialized
             # in the simulation builder

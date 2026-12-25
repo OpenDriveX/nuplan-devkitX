@@ -4,6 +4,7 @@
 //   Stage 3: Zero-copy columnar NumPy/offset buffers for direct PyArrow Table construction
 
 #include "native_eval.hpp"
+#include "native_eval_py_helpers.hpp"
 #include "geos_bridge.hpp"
 
 #include <nanobind/nanobind.h>
@@ -21,8 +22,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -159,43 +162,32 @@ nb::dict pack_within_bound_cols(
 
 }  // namespace
 
-nb::dict run_native_eval_batch_py(
-    nb::list specs_list,
-    nb::dict mcfg_dict,
-    bool math_exact,
-    int num_threads) {
-    // Initialize GEOS bridge on main Python thread before releasing GIL
-    (void)ensure_geos_bridge();
+void parse_native_scenario_spec_py(nb::tuple t, uint32_t orig_index, NativeScenarioSpec& s) {
+    s.orig_index = orig_index;
+    s.log_file = nb::cast<std::string>(t[0]);
+    s.log_name = nb::cast<std::string>(t[1]);
+    s.scenario_token = nb::cast<std::string>(t[2]);
+    s.scenario_type = nb::cast<std::string>(t[3]);
+    s.gpkg_path = nb::cast<std::string>(t[4]);
+    s.planner_name = nb::cast<std::string>(t[5]);
+    s.initial_lidar_timestamp = nb::cast<int64_t>(t[6]);
+    s.has_extraction_info = nb::cast<bool>(t[7]);
+    s.scenario_duration = nb::cast<double>(t[8]);
+    s.extraction_offset = nb::cast<double>(t[9]);
+    s.subsample_ratio = nb::cast<double>(t[10]);
 
-    const size_t n_specs = nb::len(specs_list);
-    std::vector<NativeScenarioSpec> specs(n_specs);
-    for (size_t i = 0; i < n_specs; ++i) {
-        nb::tuple t = nb::cast<nb::tuple>(specs_list[i]);
-        auto& s = specs[i];
-        s.orig_index = static_cast<uint32_t>(i);
-        s.log_file = nb::cast<std::string>(t[0]);
-        s.log_name = nb::cast<std::string>(t[1]);
-        s.scenario_token = nb::cast<std::string>(t[2]);
-        s.scenario_type = nb::cast<std::string>(t[3]);
-        s.gpkg_path = nb::cast<std::string>(t[4]);
-        s.planner_name = nb::cast<std::string>(t[5]);
-        s.initial_lidar_timestamp = nb::cast<int64_t>(t[6]);
-        s.has_extraction_info = nb::cast<bool>(t[7]);
-        s.scenario_duration = nb::cast<double>(t[8]);
-        s.extraction_offset = nb::cast<double>(t[9]);
-        s.subsample_ratio = nb::cast<double>(t[10]);
+    nb::tuple vp = nb::cast<nb::tuple>(t[11]);
+    s.vehicle.width = nb::cast<double>(vp[0]);
+    s.vehicle.length = nb::cast<double>(vp[1]);
+    s.vehicle.height = nb::cast<double>(vp[2]);
+    s.vehicle.wheel_base = nb::cast<double>(vp[3]);
+    s.vehicle.rear_axle_to_center = nb::cast<double>(vp[4]);
+    s.vehicle.cog_position_from_rear_axle = nb::cast<double>(vp[5]);
+    s.vehicle.front_length = nb::cast<double>(vp[6]);
+    s.vehicle.rear_length = nb::cast<double>(vp[7]);
 
-        nb::tuple vp = nb::cast<nb::tuple>(t[11]);
-        s.vehicle.width = nb::cast<double>(vp[0]);
-        s.vehicle.length = nb::cast<double>(vp[1]);
-        s.vehicle.height = nb::cast<double>(vp[2]);
-        s.vehicle.wheel_base = nb::cast<double>(vp[3]);
-        s.vehicle.rear_axle_to_center = nb::cast<double>(vp[4]);
-        s.vehicle.cog_position_from_rear_axle = nb::cast<double>(vp[5]);
-        s.vehicle.front_length = nb::cast<double>(vp[6]);
-        s.vehicle.rear_length = nb::cast<double>(vp[7]);
-
-        nb::tuple pl = nb::cast<nb::tuple>(t[12]);
+    nb::tuple pl = nb::cast<nb::tuple>(t[12]);
+    if (nb::len(pl) >= 8) {
         s.planner.target_velocity = nb::cast<double>(pl[0]);
         s.planner.min_gap_to_lead_agent = nb::cast<double>(pl[1]);
         s.planner.headway_time = nb::cast<double>(pl[2]);
@@ -204,44 +196,47 @@ nb::dict run_native_eval_batch_py(
         s.planner.planned_trajectory_samples = nb::cast<int>(pl[5]);
         s.planner.planned_trajectory_sample_interval = nb::cast<double>(pl[6]);
         s.planner.occupancy_map_radius = nb::cast<double>(pl[7]);
-
-        nb::tuple ct = nb::cast<nb::tuple>(t[13]);
-        s.controller.q_lon = nb::cast<double>(ct[0]);
-        s.controller.r_lon = nb::cast<double>(ct[1]);
-        s.controller.q_lat[0] = nb::cast<double>(ct[2]);
-        s.controller.q_lat[1] = nb::cast<double>(ct[3]);
-        s.controller.q_lat[2] = nb::cast<double>(ct[4]);
-        s.controller.r_lat = nb::cast<double>(ct[5]);
-        s.controller.discretization_time = nb::cast<double>(ct[6]);
-        s.controller.tracking_horizon = nb::cast<int>(ct[7]);
-        s.controller.jerk_penalty = nb::cast<double>(ct[8]);
-        s.controller.curvature_rate_penalty = nb::cast<double>(ct[9]);
-        s.controller.initial_curvature_penalty = nb::cast<double>(ct[10]);
-        s.controller.stopping_proportional_gain = nb::cast<double>(ct[11]);
-        s.controller.stopping_velocity = nb::cast<double>(ct[12]);
-        s.controller.max_steering_angle = nb::cast<double>(ct[13]);
-        s.controller.accel_time_constant = nb::cast<double>(ct[14]);
-        s.controller.steering_angle_time_constant = nb::cast<double>(ct[15]);
-
-        nb::tuple ia = nb::cast<nb::tuple>(t[14]);
-        s.idm_agents.enabled = nb::cast<bool>(ia[0]);
-        if (s.idm_agents.enabled) {
-            s.idm_agents.target_velocity = nb::cast<double>(ia[1]);
-            s.idm_agents.min_gap_to_lead_agent = nb::cast<double>(ia[2]);
-            s.idm_agents.headway_time = nb::cast<double>(ia[3]);
-            s.idm_agents.accel_max = nb::cast<double>(ia[4]);
-            s.idm_agents.decel_max = nb::cast<double>(ia[5]);
-            s.idm_agents.minimum_path_length = nb::cast<double>(ia[6]);
-            s.idm_agents.radius = nb::cast<double>(ia[7]);
-            nb::list ol_types = nb::cast<nb::list>(ia[8]);
-            s.idm_agents.open_loop_types_order.reserve(nb::len(ol_types));
-            for (size_t oi = 0; oi < nb::len(ol_types); ++oi) {
-                const int code = nb::cast<int>(ol_types[oi]);
-                s.idm_agents.open_loop_types_order.push_back(static_cast<NativeObjType>(code));
-            }
-        }
     }
 
+    nb::tuple ct = nb::cast<nb::tuple>(t[13]);
+    s.controller.q_lon = nb::cast<double>(ct[0]);
+    s.controller.r_lon = nb::cast<double>(ct[1]);
+    s.controller.q_lat[0] = nb::cast<double>(ct[2]);
+    s.controller.q_lat[1] = nb::cast<double>(ct[3]);
+    s.controller.q_lat[2] = nb::cast<double>(ct[4]);
+    s.controller.r_lat = nb::cast<double>(ct[5]);
+    s.controller.discretization_time = nb::cast<double>(ct[6]);
+    s.controller.tracking_horizon = nb::cast<int>(ct[7]);
+    s.controller.jerk_penalty = nb::cast<double>(ct[8]);
+    s.controller.curvature_rate_penalty = nb::cast<double>(ct[9]);
+    s.controller.initial_curvature_penalty = nb::cast<double>(ct[10]);
+    s.controller.stopping_proportional_gain = nb::cast<double>(ct[11]);
+    s.controller.stopping_velocity = nb::cast<double>(ct[12]);
+    s.controller.max_steering_angle = nb::cast<double>(ct[13]);
+    s.controller.accel_time_constant = nb::cast<double>(ct[14]);
+    s.controller.steering_angle_time_constant = nb::cast<double>(ct[15]);
+
+    nb::tuple ia = nb::cast<nb::tuple>(t[14]);
+    s.idm_agents.enabled = nb::cast<bool>(ia[0]);
+    if (s.idm_agents.enabled) {
+        s.idm_agents.target_velocity = nb::cast<double>(ia[1]);
+        s.idm_agents.min_gap_to_lead_agent = nb::cast<double>(ia[2]);
+        s.idm_agents.headway_time = nb::cast<double>(ia[3]);
+        s.idm_agents.accel_max = nb::cast<double>(ia[4]);
+        s.idm_agents.decel_max = nb::cast<double>(ia[5]);
+        s.idm_agents.minimum_path_length = nb::cast<double>(ia[6]);
+        s.idm_agents.radius = nb::cast<double>(ia[7]);
+        nb::list ol_types = nb::cast<nb::list>(ia[8]);
+        s.idm_agents.open_loop_types_order.reserve(nb::len(ol_types));
+        for (size_t oi = 0; oi < nb::len(ol_types); ++oi) {
+            const int code = nb::cast<int>(ol_types[oi]);
+            s.idm_agents.open_loop_types_order.push_back(static_cast<NativeObjType>(code));
+        }
+    }
+    s.history_buffer_size = (nb::len(t) >= 16) ? nb::cast<int>(t[15]) : 0;
+}
+
+NativeMetricsConfig parse_native_metrics_config_py(nb::dict mcfg_dict) {
     NativeMetricsConfig mcfg{};
     mcfg.compute_metrics = nb::cast<bool>(mcfg_dict["compute_metrics"]);
     if (mcfg.compute_metrics) {
@@ -267,7 +262,42 @@ nb::dict run_native_eval_batch_py(
         mcfg.dd_compliance_threshold = nb::cast<double>(mcfg_dict["dd_compliance_threshold"]);
         mcfg.dd_violation_threshold = nb::cast<double>(mcfg_dict["dd_violation_threshold"]);
         mcfg.dd_time_horizon = nb::cast<double>(mcfg_dict["dd_time_horizon"]);
+        if (mcfg_dict.contains("compute_mean_speed")) {
+            mcfg.compute_mean_speed = nb::cast<bool>(mcfg_dict["compute_mean_speed"]);
+        }
+        if (mcfg_dict.contains("compute_l2_error")) {
+            mcfg.compute_l2_error = nb::cast<bool>(mcfg_dict["compute_l2_error"]);
+        }
+        if (mcfg_dict.contains("l2_discount_factor")) {
+            mcfg.l2_discount_factor = nb::cast<double>(mcfg_dict["l2_discount_factor"]);
+        }
+        if (mcfg_dict.contains("compute_l2_error_with_yaw")) {
+            mcfg.compute_l2_error_with_yaw = nb::cast<bool>(mcfg_dict["compute_l2_error_with_yaw"]);
+        }
+        if (mcfg_dict.contains("l2_yaw_discount_factor")) {
+            mcfg.l2_yaw_discount_factor = nb::cast<double>(mcfg_dict["l2_yaw_discount_factor"]);
+        }
+        if (mcfg_dict.contains("l2_yaw_heading_weight")) {
+            mcfg.l2_yaw_heading_weight = nb::cast<double>(mcfg_dict["l2_yaw_heading_weight"]);
+        }
     }
+    return mcfg;
+}
+
+nb::dict run_native_eval_batch_py(
+    nb::list specs_list,
+    nb::dict mcfg_dict,
+    bool math_exact,
+    int num_threads) {
+    // Initialize GEOS bridge on main Python thread before releasing GIL
+    (void)ensure_geos_bridge();
+
+    const size_t n_specs = nb::len(specs_list);
+    std::vector<NativeScenarioSpec> specs(n_specs);
+    for (size_t i = 0; i < n_specs; ++i) {
+        parse_native_scenario_spec_py(nb::cast<nb::tuple>(specs_list[i]), static_cast<uint32_t>(i), specs[i]);
+    }
+    const NativeMetricsConfig mcfg = parse_native_metrics_config_py(mcfg_dict);
 
     const int n_thr = std::max(1, num_threads);
     std::vector<NativeScenarioMetricsOut> results(n_specs);
@@ -310,12 +340,41 @@ nb::dict run_native_eval_batch_py(
         if (n_maps == 1) {
             maps[0] = get_or_load_native_city_map(unique_gpkgs[0], n_thr);
         } else if (n_maps > 1) {
-            const int per_map_thr = std::max(1, n_thr / static_cast<int>(n_maps));
+            // Allocate threads proportionally to GPKG file size so huge maps (e.g. Las Vegas)
+            // receive proportional parallelism instead of stalling behind smaller cities.
+            std::vector<uint64_t> sizes(n_maps, 1);
+            uint64_t total_sz = 0;
+            for (size_t mi = 0; mi < n_maps; ++mi) {
+                std::error_code ec;
+                const auto fsz = std::filesystem::file_size(unique_gpkgs[mi], ec);
+                sizes[mi] = (!ec && fsz > 0) ? static_cast<uint64_t>(fsz) : 1ULL;
+                total_sz += sizes[mi];
+            }
+            std::vector<int> map_thrs(n_maps, 1);
+            int rem = std::max(0, n_thr - static_cast<int>(n_maps));
+            if (rem > 0 && total_sz > 0) {
+                std::vector<double> exact(n_maps, 0.0);
+                for (size_t mi = 0; mi < n_maps; ++mi) {
+                    exact[mi] = static_cast<double>(rem) * static_cast<double>(sizes[mi]) / static_cast<double>(total_sz);
+                    const int add = static_cast<int>(exact[mi]);
+                    map_thrs[mi] += add;
+                    rem -= add;
+                }
+                std::vector<size_t> order(n_maps);
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return (exact[a] - std::floor(exact[a])) > (exact[b] - std::floor(exact[b]));
+                });
+                for (size_t k = 0; k < n_maps && rem > 0; ++k, --rem) {
+                    map_thrs[order[k]] += 1;
+                }
+            }
             std::vector<std::thread> map_threads;
             map_threads.reserve(n_maps);
             for (size_t mi = 0; mi < n_maps; ++mi) {
-                map_threads.emplace_back([&, mi, per_map_thr]() {
-                    maps[mi] = get_or_load_native_city_map(unique_gpkgs[mi], per_map_thr);
+                const int mt = map_thrs[mi];
+                map_threads.emplace_back([&, mi, mt]() {
+                    maps[mi] = get_or_load_native_city_map(unique_gpkgs[mi], mt);
                 });
             }
             for (auto& th : map_threads) th.join();
@@ -533,6 +592,31 @@ nb::dict run_native_eval_batch_py(
         return out;
     }
 
+    out["metrics"] = pack_native_metrics_dict_py(results, mcfg);
+    if (do_prof) {
+        const double t_end = wall_time_seconds();
+        std::fprintf(
+            stderr,
+            "[native_eval_profile] n=%zu thr=%d map=%.1fms exec_wall=%.1fms pack=%.1fms | "
+            "cpu_sum: db=%.1fms sim=%.1fms met=%.1fms | max_scen=%.1fms (%s)\n",
+            n_specs,
+            n_thr,
+            (t_after_maps - t_batch_start) * 1e3,
+            (t_after_exec - t_after_maps) * 1e3,
+            (t_end - t_after_exec) * 1e3,
+            static_cast<double>(db_us_total.load()) * 1e-3,
+            static_cast<double>(sim_us_total.load()) * 1e-3,
+            static_cast<double>(met_us_total.load()) * 1e-3,
+            max_scen_ms,
+            max_scen_tok.c_str());
+    }
+    return out;
+}
+
+nb::dict pack_native_metrics_dict_py(
+    const std::vector<NativeScenarioMetricsOut>& results,
+    const NativeMetricsConfig& mcfg) {
+    const size_t n_specs = results.size();
     nb::dict m;
     // Shared timestamps list array
     m["timestamps_ts"] = pack_i64_list_col(results, nullptr);
@@ -759,25 +843,23 @@ nb::dict run_native_eval_batch_py(
         m["driving_direction_compliance"] = d;
     }
 
-    out["metrics"] = m;
-    if (do_prof) {
-        const double t_end = wall_time_seconds();
-        std::fprintf(
-            stderr,
-            "[native_eval_profile] n=%zu thr=%d map=%.1fms exec_wall=%.1fms pack=%.1fms | "
-            "cpu_sum: db=%.1fms sim=%.1fms met=%.1fms | max_scen=%.1fms (%s)\n",
-            n_specs,
-            n_thr,
-            (t_after_maps - t_batch_start) * 1e3,
-            (t_after_exec - t_after_maps) * 1e3,
-            (t_end - t_after_exec) * 1e3,
-            static_cast<double>(db_us_total.load()) * 1e-3,
-            static_cast<double>(sim_us_total.load()) * 1e-3,
-            static_cast<double>(met_us_total.load()) * 1e-3,
-            max_scen_ms,
-            max_scen_tok.c_str());
+    // 16..18. Optional stock common_metrics
+    if (mcfg.compute_mean_speed) {
+        std::vector<double> ms(n_specs);
+        for (size_t i = 0; i < n_specs; ++i) ms[i] = results[i].mean_speed_val;
+        nb::dict d;
+        d["val"] = vec_to_numpy_1d(std::move(ms));
+        m["ego_mean_speed"] = d;
     }
-    return out;
+    if (mcfg.compute_l2_error) {
+        m["ego_expert_L2_error"] = pack_within_bound_cols(results, &NativeScenarioMetricsOut::expert_l2_error);
+    }
+    if (mcfg.compute_l2_error_with_yaw) {
+        m["ego_expert_L2_error_with_yaw"] =
+            pack_within_bound_cols(results, &NativeScenarioMetricsOut::expert_l2_error_with_yaw);
+    }
+
+    return m;
 }
 
 }  // namespace nuplan_fast

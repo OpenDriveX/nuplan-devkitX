@@ -1806,8 +1806,17 @@ struct CachedCityMapEntry {
     MapFileIdent ident{};
     std::shared_ptr<const NativeCityMap> map;
 };
-std::mutex g_native_map_mu;
-std::unordered_map<std::string, CachedCityMapEntry> g_native_map_cache;
+struct NativeMapCacheState {
+    std::mutex mu;
+    std::unordered_map<std::string, CachedCityMapEntry> entries;
+};
+NativeMapCacheState& native_map_cache_state() {
+    // Intentionally immortal process-lifetime cache: avoids static destruction order
+    // hazards and ~170ms of redundant heap free() teardown on short-lived CLI exits.
+    // Explicit clear_native_city_map_cache() still releases all cached maps immediately.
+    static auto* state = new NativeMapCacheState();
+    return *state;
+}
 }  // namespace
 
 std::shared_ptr<const NativeCityMap> get_or_load_native_city_map(const std::string& gpkg_path, int num_threads) {
@@ -1815,10 +1824,11 @@ std::shared_ptr<const NativeCityMap> get_or_load_native_city_map(const std::stri
     if (!stat_map_ident(gpkg_path, cur_id) || cur_id.has_sidecar) {
         return nullptr;
     }
+    auto& state = native_map_cache_state();
     {
-        std::lock_guard<std::mutex> lk(g_native_map_mu);
-        auto it = g_native_map_cache.find(gpkg_path);
-        if (it != g_native_map_cache.end() && it->second.ident == cur_id && it->second.map != nullptr) {
+        std::lock_guard<std::mutex> lk(state.mu);
+        auto it = state.entries.find(gpkg_path);
+        if (it != state.entries.end() && it->second.ident == cur_id && it->second.map != nullptr) {
             return it->second.map;
         }
     }
@@ -1826,14 +1836,15 @@ std::shared_ptr<const NativeCityMap> get_or_load_native_city_map(const std::stri
     if (!fresh->load_from_gpkg(gpkg_path, num_threads)) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_native_map_mu);
-    g_native_map_cache[gpkg_path] = CachedCityMapEntry{cur_id, fresh};
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.entries[gpkg_path] = CachedCityMapEntry{cur_id, fresh};
     return fresh;
 }
 
 void clear_native_city_map_cache() {
-    std::lock_guard<std::mutex> lk(g_native_map_mu);
-    g_native_map_cache.clear();
+    auto& state = native_map_cache_state();
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.entries.clear();
 }
 
 }  // namespace nuplan_fast

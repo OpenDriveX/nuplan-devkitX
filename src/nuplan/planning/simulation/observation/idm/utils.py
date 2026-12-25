@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Callable, List, Optional, Set, Tuple, cast
+from typing import Any, Callable, List, Optional, Set, Tuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -18,6 +18,27 @@ from nuplan.common.geometry.compute import signed_lateral_distance
 from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
 from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
 from nuplan.planning.simulation.path.utils import calculate_progress
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "R":
+        from scipy.spatial.transform import Rotation as R
+
+        globals()["R"] = R
+        return R
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"R"})
 
 
 @lru_cache(maxsize=256)
@@ -197,7 +218,7 @@ def rotate_vector(
     :return: the transformed vector.
     """
     assert len(vector) == 3, "vector to be transformed must have length 3"
-    from scipy.spatial.transform import Rotation as R
+    R = _get_lazy_attr("R")
 
     rotation_matrix = R.from_rotvec([0, 0, theta])
     if inverse:

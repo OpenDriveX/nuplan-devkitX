@@ -13,15 +13,27 @@ falls back transparently to the Python worker pool.
 
 from __future__ import annotations
 
+import dis
 import json
 import logging
 import os
 import pathlib
+import sys
+import threading
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from nuplan._fast.arrow_nopandas import (
+    pa_bool_from_seq,
+    pa_const_str,
+    pa_f64_from_numpy,
+    pa_i64_from_numpy,
+    pa_list_from_packed,
+    pa_masked_str,
+    pa_str_from_seq,
+)
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan._fast.metric_handoff import is_metric_file_handoff_active, submit_metric_file_tables
@@ -33,6 +45,10 @@ from nuplan.planning.metrics.evaluation_metrics.common.drivable_area_compliance 
 from nuplan.planning.metrics.evaluation_metrics.common.driving_direction_compliance import (
     DrivingDirectionComplianceStatistics,
 )
+from nuplan.planning.metrics.evaluation_metrics.common.ego_expert_l2_error import EgoExpertL2ErrorStatistics
+from nuplan.planning.metrics.evaluation_metrics.common.ego_expert_l2_error_with_yaw import (
+    EgoExpertL2ErrorWithYawStatistics,
+)
 from nuplan.planning.metrics.evaluation_metrics.common.ego_is_comfortable import EgoIsComfortableStatistics
 from nuplan.planning.metrics.evaluation_metrics.common.ego_is_making_progress import EgoIsMakingProgressStatistics
 from nuplan.planning.metrics.evaluation_metrics.common.ego_jerk import EgoJerkStatistics
@@ -40,6 +56,7 @@ from nuplan.planning.metrics.evaluation_metrics.common.ego_lane_change import Eg
 from nuplan.planning.metrics.evaluation_metrics.common.ego_lat_acceleration import EgoLatAccelerationStatistics
 from nuplan.planning.metrics.evaluation_metrics.common.ego_lon_acceleration import EgoLonAccelerationStatistics
 from nuplan.planning.metrics.evaluation_metrics.common.ego_lon_jerk import EgoLonJerkStatistics
+from nuplan.planning.metrics.evaluation_metrics.common.ego_mean_speed import EgoMeanSpeedStatistics
 from nuplan.planning.metrics.evaluation_metrics.common.ego_progress_along_expert_route import (
     EgoProgressAlongExpertRouteStatistics,
 )
@@ -84,6 +101,9 @@ _TRACKED_OBJ_TYPE_TO_CODE: Dict[TrackedObjectType, int] = {
 }
 
 _SUPPORTED_METRIC_CLASSES = (
+    EgoMeanSpeedStatistics,
+    EgoExpertL2ErrorStatistics,
+    EgoExpertL2ErrorWithYawStatistics,
     EgoLaneChangeStatistics,
     EgoJerkStatistics,
     EgoLatAccelerationStatistics,
@@ -100,6 +120,54 @@ _SUPPORTED_METRIC_CLASSES = (
     EgoIsMakingProgressStatistics,
     DrivingDirectionComplianceStatistics,
 )
+
+_CALLBACK_HOOK_NAMES = (
+    "on_initialization_start",
+    "on_initialization_end",
+    "on_step_start",
+    "on_step_end",
+    "on_planner_start",
+    "on_planner_end",
+    "on_simulation_start",
+    "on_simulation_end",
+)
+
+
+@lru_cache(maxsize=256)
+def _is_noop_function(fn: Any) -> bool:
+    """Return True if a Python function unconditionally returns None with zero side effects."""
+    code = getattr(fn, "__code__", None)
+    if code is None or code.co_names or code.co_freevars or code.co_cellvars:
+        return False
+    for ins in dis.get_instructions(code):
+        op = ins.opname
+        if op in ("RESUME", "NOP", "RETURN_VALUE"):
+            continue
+        if op in ("LOAD_CONST", "RETURN_CONST") and ins.argval is None:
+            continue
+        return False
+    return True
+
+
+def _is_noop_callback(cb: Any) -> bool:
+    """Return True if an AbstractCallback instance has zero side effects across all 8 lifecycle hooks."""
+    if _has_callable_instance_override(cb):
+        return False
+    cb_cls = type(cb)
+    for hook in _CALLBACK_HOOK_NAMES:
+        fn = getattr(cb_cls, hook, None)
+        if fn is None or not _is_noop_function(fn):
+            return False
+    # Also ensure the callback has no pending futures (e.g. a real SimulationLogCallback subclass)
+    futs = getattr(cb, "futures", None)
+    if futs:
+        return False
+    return True
+
+
+def _is_ray_worker(worker: Any) -> bool:
+    """Return True if `worker` is RayDistributed or any subclass, without eagerly importing ray."""
+    return any(cls.__name__ == "RayDistributed" for cls in type(worker).__mro__)
 
 
 def _has_callable_instance_override(obj: Any) -> bool:
@@ -154,27 +222,51 @@ def _extract_metric_callback(callback: Any) -> Tuple[bool, Optional[MetricCallba
         if _has_callable_instance_override(callback):
             return False, None
         inner = list(callback.callbacks)
-        if not inner:
-            return True, None
-        if len(inner) == 1 and type(inner[0]) is MetricCallback:
-            mc = inner[0]
-            if _has_callable_instance_override(mc):
+        mc: Optional[MetricCallback] = None
+        for cb in inner:
+            if type(cb) is MetricCallback:
+                if mc is not None or _has_callable_instance_override(cb):
+                    return False, None
+                mc = cb
+            elif _is_noop_callback(cb):
+                continue
+            else:
                 return False, None
-            return True, mc
-        return False, None
+        return True, mc
     if cb_type is MetricCallback:
         if _has_callable_instance_override(callback):
             return False, None
         return True, callback
+    if _is_noop_callback(callback):
+        return True, None
     return False, None
 
 
-def _validate_and_extract_metrics_config(
+def _extra_metric_references_native(extra_metric: Any, native_ids: set[int]) -> bool:
+    """Return True if a custom metric holds a reference to any native metric object (unsafe to split)."""
+    d = getattr(extra_metric, "__dict__", None)
+    if not d:
+        return False
+    for val in d.values():
+        if id(val) in native_ids:
+            return True
+        if isinstance(val, (list, tuple, set, frozenset)):
+            if any(id(item) in native_ids for item in val):
+                return True
+        elif isinstance(val, dict):
+            if any(id(item) in native_ids for item in val.values()):
+                return True
+    return False
+
+
+def _validate_and_split_metrics_config(
     mc: Optional[MetricCallback],
-) -> Optional[Tuple[Dict[str, Any], Optional[pathlib.Path], Dict[type, Any]]]:
-    """Validate MetricCallback + MetricsEngine and return ``(mcfg_dict, save_dir, metrics_by_cls)``."""
+    *,
+    allow_extra_metrics: bool = False,
+) -> Optional[Tuple[Dict[str, Any], Optional[pathlib.Path], Dict[type, Any], List[Any]]]:
+    """Validate MetricCallback + MetricsEngine and return ``(mcfg_dict, save_dir, native_by_cls, extra_metrics)``."""
     if mc is None:
-        return ({"compute_metrics": False}, None, {})
+        return ({"compute_metrics": False}, None, {}, [])
 
     engine = mc.metric_engine
     if type(engine) is not MetricsEngine or _has_callable_instance_override(engine):
@@ -186,14 +278,22 @@ def _validate_and_extract_metrics_config(
     metrics_list = list(engine.metrics)
     metrics_by_cls: Dict[type, Any] = {}
     pos_by_cls: Dict[type, int] = {}
+    extra_metrics: List[Any] = []
     for idx, m in enumerate(metrics_list):
         mcls = type(m)
-        if mcls not in _SUPPORTED_METRIC_CLASSES or mcls in metrics_by_cls:
+        if mcls in _SUPPORTED_METRIC_CLASSES and mcls not in metrics_by_cls and not _has_callable_instance_override(m):
+            metrics_by_cls[mcls] = m
+            pos_by_cls[mcls] = idx
+        elif allow_extra_metrics:
+            extra_metrics.append(m)
+        else:
             return None
-        if _has_callable_instance_override(m):
-            return None
-        metrics_by_cls[mcls] = m
-        pos_by_cls[mcls] = idx
+
+    if extra_metrics:
+        native_ids = {id(m) for m in metrics_by_cls.values()}
+        for em in extra_metrics:
+            if _extra_metric_references_native(em, native_ids):
+                return None
 
     # Verify dependency wiring and ordering matches standard MetricsEngine execution
     lc_m = metrics_by_cls.get(EgoLaneChangeStatistics)
@@ -246,6 +346,13 @@ def _validate_and_extract_metrics_config(
                 return None
 
     # Populate NativeMetricsConfig thresholds from instantiated metrics (or stock defaults if omitted)
+    ms_m = metrics_by_cls.get(EgoMeanSpeedStatistics)
+    l2_m = metrics_by_cls.get(EgoExpertL2ErrorStatistics)
+    l2y_m = metrics_by_cls.get(EgoExpertL2ErrorWithYawStatistics)
+    if l2_m is not None and float(l2_m._discount_factor) != 1.0:
+        return None
+    if l2y_m is not None and float(l2y_m._discount_factor) != 1.0:
+        return None
     jerk_m = metrics_by_cls.get(EgoJerkStatistics)
     lat_m = metrics_by_cls.get(EgoLatAccelerationStatistics)
     lon_m = metrics_by_cls.get(EgoLonAccelerationStatistics)
@@ -282,8 +389,24 @@ def _validate_and_extract_metrics_config(
         ),
         "dd_violation_threshold": float(dd_m._driving_direction_violation_threshold) if dd_m is not None else 6.0,
         "dd_time_horizon": float(dd_m._time_horizon) if dd_m is not None else 1.0,
+        "compute_mean_speed": ms_m is not None,
+        "compute_l2_error": l2_m is not None,
+        "l2_discount_factor": float(l2_m._discount_factor) if l2_m is not None else 1.0,
+        "compute_l2_error_with_yaw": l2y_m is not None,
+        "l2_yaw_discount_factor": float(l2y_m._discount_factor) if l2y_m is not None else 1.0,
+        "l2_yaw_heading_weight": float(l2y_m._heading_diff_weight) if l2y_m is not None else 2.5,
     }
-    return mcfg, pathlib.Path(save_dir), metrics_by_cls
+    return mcfg, pathlib.Path(save_dir), metrics_by_cls, extra_metrics
+
+
+def _validate_and_extract_metrics_config(
+    mc: Optional[MetricCallback],
+) -> Optional[Tuple[Dict[str, Any], Optional[pathlib.Path], Dict[type, Any]]]:
+    """Validate MetricCallback + MetricsEngine and return ``(mcfg_dict, save_dir, metrics_by_cls)``."""
+    res = _validate_and_split_metrics_config(mc, allow_extra_metrics=False)
+    if res is None:
+        return None
+    return res[0], res[1], res[2]
 
 
 def _metric_schema_signature(
@@ -318,28 +441,25 @@ def _resolve_native_threads(worker: Any, num_cpus: Optional[int], n_specs: int) 
         if num_cpus is not None and num_cpus > 0:
             n_thr = max(1, n_thr // max(1, int(num_cpus)))
         return max(1, min(n_thr, n_specs))
-    # Custom or distributed worker pools (e.g. RayDistributed): defer to Layer A.
+    if _is_ray_worker(worker) and getattr(getattr(worker, "config", None), "number_of_nodes", 0) == 1:
+        n_thr = max(1, int(getattr(worker, "number_of_threads", 1)))
+        if num_cpus is not None and num_cpus > 0:
+            n_thr = max(1, n_thr // max(1, int(num_cpus)))
+        return max(1, min(n_thr, n_specs))
+    # Custom or multi-node distributed worker pools: defer to Layer A.
     return None
 
 
 def _build_pa_list_array(pa: Any, packed: Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]) -> Any:
-    offsets, flat_vals, null_mask = packed
-    off_pa = pa.array(offsets, type=pa.int32())
-    val_pa = pa.array(flat_vals)
-    mask_pa = pa.array(null_mask.astype(bool), type=pa.bool_()) if null_mask is not None else None
-    return pa.ListArray.from_arrays(off_pa, val_pa, mask=mask_pa)
+    return pa_list_from_packed(pa, packed)
 
 
 def _const_str_col(pa: Any, str_pa_type: Any, val: Optional[str], n: int) -> Any:
-    if val is None:
-        return pa.nulls(n, type=pa.null())
-    return pa.array([val] * n, type=str_pa_type)
+    return pa_const_str(pa, str_pa_type, val, n)
 
 
 def _masked_str_col(pa: Any, str_pa_type: Any, val: str, present: np.ndarray) -> Any:
-    if bool(np.all(present)):
-        return pa.array([val] * len(present), type=str_pa_type)
-    return pa.array([val if p else None for p in present], type=str_pa_type)
+    return pa_masked_str(pa, str_pa_type, val, present)
 
 
 def _build_all_metric_tables(
@@ -355,10 +475,10 @@ def _build_all_metric_tables(
 
     n = len(scenario_names)
     str_t = _get_pandas_pyarrow_str_type(pa)
-    pa_log = pa.array(log_names, type=str_t)
-    pa_scen = pa.array(scenario_names, type=str_t)
-    pa_stype = pa.array(scenario_types, type=str_t)
-    pa_plan = pa.array(planner_names, type=str_t)
+    pa_log = pa_str_from_seq(pa, log_names, str_t)
+    pa_scen = pa_str_from_seq(pa, scenario_names, str_t)
+    pa_stype = pa_str_from_seq(pa, scenario_types, str_t)
+    pa_plan = pa_str_from_seq(pa, planner_names, str_t)
     pa_null = pa.nulls(n, type=pa.null())
     pa_shared_ts = _build_pa_list_array(pa, raw_metrics["timestamps_ts"])
 
@@ -449,7 +569,7 @@ def _build_all_metric_tables(
             f"number_of_{mname}",
             _const_str_col(pa, str_t, "COUNT", n),
             _const_str_col(pa, str_t, "count", n),
-            pa.array(d["count"], type=pa.int64()),
+            pa_i64_from_numpy(pa, d["count"]),
         )
         if any_lc:
             _append_stat(
@@ -458,7 +578,7 @@ def _build_all_metric_tables(
                 f"max_{mname}_duration",
                 _masked_str_col(pa, str_t, "MAX", has_lc),
                 _masked_str_col(pa, str_t, "seconds", has_lc),
-                pa.array(d["max_dur"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["max_dur"]),
             )
             _append_stat(
                 names,
@@ -466,7 +586,7 @@ def _build_all_metric_tables(
                 f"avg_{mname}_duration",
                 _masked_str_col(pa, str_t, "MEAN", has_lc),
                 _masked_str_col(pa, str_t, "seconds", has_lc),
-                pa.array(d["avg_dur"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["avg_dur"]),
             )
             _append_stat(
                 names,
@@ -474,7 +594,7 @@ def _build_all_metric_tables(
                 f"ratio_of_failed_{mname}",
                 _masked_str_col(pa, str_t, "RATIO", has_lc),
                 _masked_str_col(pa, str_t, "ratio", has_lc),
-                pa.array(d["fail_ratio"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["fail_ratio"]),
             )
         _append_stat(
             names,
@@ -482,7 +602,7 @@ def _build_all_metric_tables(
             f"{mname}_fail_rate_below_threshold",
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["below_thresh"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["below_thresh"]),
         )
         _append_ts_none(names, arrays)
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -504,17 +624,17 @@ def _build_all_metric_tables(
         mname = cm.name
         names, arrays = _base_cols(mname, mname, cm.category, pa_null, pa_null)
         pa_unit = _const_str_col(pa, str_t, unit, n)
-        _append_stat(names, arrays, f"max_{mname}", _const_str_col(pa, str_t, "MAX", n), pa_unit, pa.array(d["max"], type=pa.float64(), from_pandas=True))
-        _append_stat(names, arrays, f"min_{mname}", _const_str_col(pa, str_t, "MIN", n), pa_unit, pa.array(d["min"], type=pa.float64(), from_pandas=True))
-        _append_stat(names, arrays, f"avg_{mname}", _const_str_col(pa, str_t, "MEAN", n), pa_unit, pa.array(d["mean"], type=pa.float64(), from_pandas=True))
-        _append_stat(names, arrays, f"p90_{mname}", _const_str_col(pa, str_t, "P90", n), pa_unit, pa.array(d["p90"], type=pa.float64(), from_pandas=True))
+        _append_stat(names, arrays, f"max_{mname}", _const_str_col(pa, str_t, "MAX", n), pa_unit, pa_f64_from_numpy(pa, d["max"]))
+        _append_stat(names, arrays, f"min_{mname}", _const_str_col(pa, str_t, "MIN", n), pa_unit, pa_f64_from_numpy(pa, d["min"]))
+        _append_stat(names, arrays, f"avg_{mname}", _const_str_col(pa, str_t, "MEAN", n), pa_unit, pa_f64_from_numpy(pa, d["mean"]))
+        _append_stat(names, arrays, f"p90_{mname}", _const_str_col(pa, str_t, "P90", n), pa_unit, pa_f64_from_numpy(pa, d["p90"]))
         _append_stat(
             names,
             arrays,
             f"abs_{mname}_within_bounds",
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["wb"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["wb"]),
         )
         _append_ts(names, arrays, pa_unit, pa_shared_ts, _build_pa_list_array(pa, d["ts"]))
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -534,7 +654,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             prog_m.category,
-            pa.array(d["ratio"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["ratio"]),
             su_arr,
         )
         _append_stat(
@@ -543,7 +663,7 @@ def _build_all_metric_tables(
             "expert_total_progress_along_route",
             _const_str_col(pa, str_t, "VALUE", n),
             _const_str_col(pa, str_t, "meters", n),
-            pa.array(d["expert_total"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["expert_total"]),
         )
         if any_r:
             _append_stat(
@@ -552,7 +672,7 @@ def _build_all_metric_tables(
                 "ego_total_progress_along_route",
                 _masked_str_col(pa, str_t, "VALUE", has_r),
                 _masked_str_col(pa, str_t, "meters", has_r),
-                pa.array(d["ego_total"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["ego_total"]),
             )
         _append_stat(
             names,
@@ -560,7 +680,7 @@ def _build_all_metric_tables(
             "ego_expert_progress_along_route_ratio",
             _const_str_col(pa, str_t, "RATIO", n),
             _const_str_col(pa, str_t, "ratio", n),
-            pa.array(d["ratio"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["ratio"]),
         )
         if any_r:
             _append_ts(
@@ -583,7 +703,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             driv_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, driv_m.metric_score_unit, n),
         )
         _append_stat(
@@ -592,7 +712,7 @@ def _build_all_metric_tables(
             mname,
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
         )
         _append_ts_none(names, arrays)
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -604,7 +724,7 @@ def _build_all_metric_tables(
             "corners_in_drivable_area",
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["corners_all"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["corners_all"]),
         )
         _append_ts(
             cnames,
@@ -622,9 +742,9 @@ def _build_all_metric_tables(
         mname = coll_m.name
         no_af = d["no_at_fault"].astype(bool)
         if bool(np.all(no_af)):
-            score_arr = pa.array(np.ones(n, dtype=np.int64), type=pa.int64())
+            score_arr = pa_i64_from_numpy(pa, np.ones(n, dtype=np.int64))
         else:
-            score_arr = pa.array(d["score"], type=pa.float64(), from_pandas=True)
+            score_arr = pa_f64_from_numpy(pa, d["score"])
         names, arrays = _base_cols(
             mname,
             mname,
@@ -638,7 +758,7 @@ def _build_all_metric_tables(
             mname,
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(no_af, type=pa.bool_()),
+            pa_bool_from_seq(pa, no_af),
         )
         _append_stat(
             names,
@@ -646,7 +766,7 @@ def _build_all_metric_tables(
             "number_of_all_at_fault_collisions",
             _const_str_col(pa, str_t, "COUNT", n),
             _const_str_col(pa, str_t, "count", n),
-            pa.array(d["total"], type=pa.int64()),
+            pa_i64_from_numpy(pa, d["total"]),
         )
         for label, key in (("VRUs", "vru"), ("vehicles", "veh"), ("objects", "obj")):
             _append_stat(
@@ -655,7 +775,7 @@ def _build_all_metric_tables(
                 f"number_of_at_fault_collisions_with_{label}",
                 _const_str_col(pa, str_t, "COUNT", n),
                 _const_str_col(pa, str_t, "count", n),
-                pa.array(d[key], type=pa.int64()),
+                pa_i64_from_numpy(pa, d[key]),
             )
         for label, key in (("VRUs", "vru"), ("vehicles", "veh"), ("objects", "obj")):
             present = d[key] > 0
@@ -666,7 +786,7 @@ def _build_all_metric_tables(
                     f"max_collision_energy_with_{label}",
                     _masked_str_col(pa, str_t, "MAX", present),
                     _masked_str_col(pa, str_t, "meters_per_second", present),
-                    pa.array(d[f"{key}_max"], type=pa.float64(), from_pandas=True),
+                    pa_f64_from_numpy(pa, d[f"{key}_max"]),
                 )
                 _append_stat(
                     names,
@@ -674,7 +794,7 @@ def _build_all_metric_tables(
                     f"min_collision_energy_with_{label}",
                     _masked_str_col(pa, str_t, "MIN", present),
                     _masked_str_col(pa, str_t, "meters_per_second", present),
-                    pa.array(d[f"{key}_min"], type=pa.float64(), from_pandas=True),
+                    pa_f64_from_numpy(pa, d[f"{key}_min"]),
                 )
                 _append_stat(
                     names,
@@ -682,7 +802,7 @@ def _build_all_metric_tables(
                     f"mean_collision_energy_with_{label}",
                     _masked_str_col(pa, str_t, "MEAN", present),
                     _masked_str_col(pa, str_t, "meters_per_second", present),
-                    pa.array(d[f"{key}_mean"], type=pa.float64(), from_pandas=True),
+                    pa_f64_from_numpy(pa, d[f"{key}_mean"]),
                 )
         _append_ts_none(names, arrays)
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -696,7 +816,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             ttc_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, ttc_m.metric_score_unit, n),
         )
         _append_stat(
@@ -705,7 +825,7 @@ def _build_all_metric_tables(
             "min_time_to_collision",
             _const_str_col(pa, str_t, "MIN", n),
             _const_str_col(pa, str_t, "seconds", n),
-            pa.array(d["min"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["min"]),
         )
         _append_stat(
             names,
@@ -713,7 +833,7 @@ def _build_all_metric_tables(
             mname,
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["wb"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["wb"]),
         )
         ts_unit = f"time_to_collision_under_{ttc_m._time_horizon}_seconds [s]"
         _append_ts(
@@ -738,15 +858,15 @@ def _build_all_metric_tables(
             mname,
             mname,
             spd_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, spd_m.metric_score_unit, n),
         )
         if any_v:
             if all_v:
-                nv_arr = pa.array(n_viol, type=pa.int64())
+                nv_arr = pa_i64_from_numpy(pa, n_viol)
             else:
                 nv_f = np.where(has_v, n_viol.astype(np.float64), np.nan)
-                nv_arr = pa.array(nv_f, type=pa.float64(), from_pandas=True)
+                nv_arr = pa_f64_from_numpy(pa, nv_f)
             _append_stat(
                 names,
                 arrays,
@@ -761,7 +881,7 @@ def _build_all_metric_tables(
                 f"max_violation_of_{mname}",
                 _masked_str_col(pa, str_t, "MAX", has_v),
                 _masked_str_col(pa, str_t, "meters_per_second", has_v),
-                pa.array(d["max_viol"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["max_viol"]),
             )
             _append_stat(
                 names,
@@ -769,7 +889,7 @@ def _build_all_metric_tables(
                 f"min_violation_of_{mname}",
                 _masked_str_col(pa, str_t, "MIN", has_v),
                 _masked_str_col(pa, str_t, "meters_per_second", has_v),
-                pa.array(d["min_viol"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["min_viol"]),
             )
             _append_stat(
                 names,
@@ -777,7 +897,7 @@ def _build_all_metric_tables(
                 f"mean_violation_of_{mname}",
                 _masked_str_col(pa, str_t, "MEAN", has_v),
                 _masked_str_col(pa, str_t, "meters_per_second", has_v),
-                pa.array(d["mean_viol"], type=pa.float64(), from_pandas=True),
+                pa_f64_from_numpy(pa, d["mean_viol"]),
             )
         _append_stat(
             names,
@@ -785,7 +905,7 @@ def _build_all_metric_tables(
             mname,
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["compliant"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["compliant"]),
         )
         spd_off, spd_vals, spd_mask = d["ts"]
         if not any_v and len(spd_vals) > 0 and bool(np.all(spd_vals == 0.0)):
@@ -810,7 +930,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             comf_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, comf_m.metric_score_unit, n),
         )
         _append_stat(
@@ -819,7 +939,7 @@ def _build_all_metric_tables(
             "ego_is_comfortable",
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["val"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["val"]),
         )
         _append_ts_none(names, arrays)
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -833,7 +953,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             mp_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, mp_m.metric_score_unit, n),
         )
         _append_stat(
@@ -842,7 +962,7 @@ def _build_all_metric_tables(
             "ego_is_making_progress",
             _const_str_col(pa, str_t, "BOOLEAN", n),
             _const_str_col(pa, str_t, "boolean", n),
-            pa.array(d["val"].astype(bool), type=pa.bool_()),
+            pa_bool_from_seq(pa, d["val"]),
         )
         _append_ts_none(names, arrays)
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
@@ -856,7 +976,7 @@ def _build_all_metric_tables(
             mname,
             mname,
             dd_m.category,
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
             _const_str_col(pa, str_t, dd_m.metric_score_unit, n),
         )
         _append_stat(
@@ -865,7 +985,7 @@ def _build_all_metric_tables(
             f"{mname}_score",
             _const_str_col(pa, str_t, "VALUE", n),
             _const_str_col(pa, str_t, "value", n),
-            pa.array(d["score"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["score"]),
         )
         _append_stat(
             names,
@@ -873,7 +993,7 @@ def _build_all_metric_tables(
             f"min_progress_along_driving_direction_in_{dd_m._time_horizon}_second_interval",
             _const_str_col(pa, str_t, "MIN", n),
             _const_str_col(pa, str_t, "meters", n),
-            pa.array(d["min_progress"], type=pa.float64(), from_pandas=True),
+            pa_f64_from_numpy(pa, d["min_progress"]),
         )
         ts_unit = f"progress_along_driving_direction_in_last_{dd_m._time_horizon}_seconds_[m]"
         _append_ts(
@@ -883,6 +1003,49 @@ def _build_all_metric_tables(
             pa_shared_ts,
             _build_pa_list_array(pa, d["ts"]),
         )
+        tables[mname] = pa.Table.from_arrays(arrays, names=names)
+
+    # 16. ego_mean_speed
+    ms_m = metrics_by_cls.get(EgoMeanSpeedStatistics)
+    if ms_m is not None and "ego_mean_speed" in raw_metrics:
+        d = raw_metrics["ego_mean_speed"]
+        mname = ms_m.name
+        names, arrays = _base_cols(mname, mname, ms_m.category, pa_null, pa_null)
+        _append_stat(
+            names,
+            arrays,
+            "ego_mean_speed_value",
+            _const_str_col(pa, str_t, "VALUE", n),
+            _const_str_col(pa, str_t, "meters_per_second", n),
+            pa_f64_from_numpy(pa, d["val"]),
+        )
+        _append_ts_none(names, arrays)
+        tables[mname] = pa.Table.from_arrays(arrays, names=names)
+
+    # 17. ego_expert_L2_error
+    l2_m = metrics_by_cls.get(EgoExpertL2ErrorStatistics)
+    if l2_m is not None and "ego_expert_L2_error" in raw_metrics:
+        d = raw_metrics["ego_expert_L2_error"]
+        mname = l2_m.name
+        names, arrays = _base_cols(mname, mname, l2_m.category, pa_null, pa_null)
+        pa_unit = _const_str_col(pa, str_t, "meters", n)
+        _append_stat(names, arrays, f"max_{mname}", _const_str_col(pa, str_t, "MAX", n), pa_unit, pa_f64_from_numpy(pa, d["max"]))
+        _append_stat(names, arrays, f"avg_{mname}", _const_str_col(pa, str_t, "MEAN", n), pa_unit, pa_f64_from_numpy(pa, d["mean"]))
+        _append_stat(names, arrays, f"p90_{mname}", _const_str_col(pa, str_t, "P90", n), pa_unit, pa_f64_from_numpy(pa, d["p90"]))
+        _append_ts(names, arrays, pa_unit, pa_shared_ts, _build_pa_list_array(pa, d["ts"]))
+        tables[mname] = pa.Table.from_arrays(arrays, names=names)
+
+    # 18. ego_expert_L2_error_with_yaw
+    l2y_m = metrics_by_cls.get(EgoExpertL2ErrorWithYawStatistics)
+    if l2y_m is not None and "ego_expert_L2_error_with_yaw" in raw_metrics:
+        d = raw_metrics["ego_expert_L2_error_with_yaw"]
+        mname = l2y_m.name
+        names, arrays = _base_cols(mname, mname, l2y_m.category, pa_null, pa_null)
+        pa_unit = _const_str_col(pa, str_t, "None", n)
+        _append_stat(names, arrays, f"max_{mname}", _const_str_col(pa, str_t, "MAX", n), pa_unit, pa_f64_from_numpy(pa, d["max"]))
+        _append_stat(names, arrays, f"avg_{mname}", _const_str_col(pa, str_t, "MEAN", n), pa_unit, pa_f64_from_numpy(pa, d["mean"]))
+        _append_stat(names, arrays, f"p90_{mname}", _const_str_col(pa, str_t, "P90", n), pa_unit, pa_f64_from_numpy(pa, d["p90"]))
+        _append_ts(names, arrays, pa_unit, pa_shared_ts, _build_pa_list_array(pa, d["ts"]))
         tables[mname] = pa.Table.from_arrays(arrays, names=names)
 
     return tables
@@ -1169,7 +1332,24 @@ def try_fast_execute_nuplan_runners(
     assert shared_metrics_by_cls is not None
 
     math_exact = is_exact_math_mode()
-    res = run_batch_c(specs_list, shared_mcfg, math_exact, n_threads)
+    # Overlap one-time PyArrow import (~160ms) with the GIL-free C++ evaluation pass.
+    pa_warmup_thr: Optional[threading.Thread] = None
+    if shared_mcfg["compute_metrics"] and "pyarrow.parquet" not in sys.modules:
+
+        def _warmup_pyarrow() -> None:
+            try:
+                import pyarrow  # noqa: F401
+                import pyarrow.parquet  # noqa: F401
+            except Exception:
+                pass
+
+        pa_warmup_thr = threading.Thread(target=_warmup_pyarrow, daemon=True)
+        pa_warmup_thr.start()
+    try:
+        res = run_batch_c(specs_list, shared_mcfg, math_exact, n_threads)
+    finally:
+        if pa_warmup_thr is not None:
+            pa_warmup_thr.join()
     if not res or not res.get("ok", False):
         logger.debug("Native C++ eval batch declined (%s); falling back to Python worker pool.", res.get("error"))
         return None

@@ -60,7 +60,7 @@ class SimulationHistoryBuffer:
         """
         :return: Size of the buffer.
         """
-        return len(self.ego_states)
+        return len(self._ego_state_buffer)
 
     @property
     def duration(self) -> Optional[float]:
@@ -74,7 +74,7 @@ class SimulationHistoryBuffer:
         """
         :return: current state of AV vehicle and its observations
         """
-        return self.ego_states[-1], self.observations[-1]
+        return self._ego_state_buffer[-1], self._observations_buffer[-1]
 
     @property
     def sample_interval(self) -> Optional[float]:

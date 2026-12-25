@@ -18,12 +18,21 @@ PointCloud = npt.NDArray[np.float32]  # Nx4 array of lidar points (TODO: wrap in
 
 
 def __getattr__(name: str) -> Any:
-    if name == "VectorLayer":
+    if name == "gpd":
         import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "VectorLayer":
+        gpd = globals()["gpd"] if "gpd" in globals() else __getattr__("gpd")
 
         globals()["VectorLayer"] = gpd.GeoDataFrame
         return gpd.GeoDataFrame
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd", "VectorLayer"})
 
 
 class SemanticMapLayer(IntEnum):

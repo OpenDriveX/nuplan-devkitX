@@ -25,8 +25,6 @@ from nuplan.common.actor_state.tracked_objects import TrackedObjects
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.maps_datatypes import TrafficLightStatusData, TrafficLightStatuses, Transform
-from nuplan.common.maps.nuplan_map.map_factory import get_maps_api
-from nuplan.common.maps.nuplan_map.utils import get_roadblock_ids_from_trajectory
 from nuplan.common.utils.helpers import get_unique_incremental_track_id
 from nuplan.database.common.blob_store.local_store import LocalStore
 from nuplan.database.common.blob_store.s3_store import S3Store
@@ -68,6 +66,32 @@ from nuplan.planning.simulation.observation.observation_type import (
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
 _ORIG_GET_MISSION_GOAL_FN = get_mission_goal_for_sensor_data_token_from_db
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "get_maps_api":
+        from nuplan.common.maps.nuplan_map.map_factory import get_maps_api
+
+        globals()["get_maps_api"] = get_maps_api
+        return get_maps_api
+    if name == "get_roadblock_ids_from_trajectory":
+        from nuplan.common.maps.nuplan_map.utils import get_roadblock_ids_from_trajectory
+
+        globals()["get_roadblock_ids_from_trajectory"] = get_roadblock_ids_from_trajectory
+        return get_roadblock_ids_from_trajectory
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"get_maps_api", "get_roadblock_ids_from_trajectory"})
 
 
 class NuPlanScenario(AbstractScenario):
@@ -259,7 +283,9 @@ class NuPlanScenario(AbstractScenario):
         return: Route roadblock ids extracted from expert trajectory.
         """
         expert_trajectory = list(self._extract_expert_trajectory())
-        return get_roadblock_ids_from_trajectory(self.map_api, expert_trajectory)  # type: ignore
+        get_roadblock_ids_fn = _get_lazy_attr("get_roadblock_ids_from_trajectory")
+
+        return get_roadblock_ids_fn(self.map_api, expert_trajectory)  # type: ignore
 
     @property
     def token(self) -> str:
@@ -285,7 +311,9 @@ class NuPlanScenario(AbstractScenario):
     @property
     def map_api(self) -> AbstractMap:
         """Inherited, see superclass."""
-        return get_maps_api(self._map_root, self._map_version, self._map_name)
+        get_maps_api_fn = _get_lazy_attr("get_maps_api")
+
+        return get_maps_api_fn(self._map_root, self._map_version, self._map_name)
 
     @property
     def map_root(self) -> str:

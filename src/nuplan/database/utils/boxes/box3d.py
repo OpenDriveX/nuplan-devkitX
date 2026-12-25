@@ -18,6 +18,39 @@ from nuplan.database.utils.label.label import Label
 if TYPE_CHECKING:
     import matplotlib.pyplot as plt
 
+_LAZY_ATTRS = ("matplotlib", "plt", "rainbow")
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "matplotlib":
+        import matplotlib.colors
+
+        globals()["matplotlib"] = matplotlib
+        return matplotlib
+    if name == "plt":
+        import matplotlib.pyplot as plt
+
+        globals()["plt"] = plt
+        return plt
+    if name == "rainbow":
+        from nuplan.database.utils.plot import rainbow
+
+        globals()["rainbow"] = rainbow
+        return rainbow
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
+
 # Type alias for RGBA colors.
 Color = Tuple[int, int, int, int]
 # Type alias for Matplotlib colors (<str> or normalized RGB tuple).
@@ -386,9 +419,9 @@ class Box3D(BoxInterface):
                 # Usually first three classes are vehicle, bike and pedestrian so reserve the standard colors for these.
                 # orange, Red, blue
                 fixed_colors = [(255, 61, 99, 0), (255, 158, 0, 0), (0, 0, 230, 0)]
-                from nuplan.database.utils.plot import rainbow
+                rainbow_fn = _get_lazy_attr("rainbow")
 
-                colors = [el + (255,) for el in rainbow(self.MAX_LABELS - 3)]
+                colors = [el + (255,) for el in rainbow_fn(self.MAX_LABELS - 3)]
                 random.Random(1).shuffle(colors)
                 colors = fixed_colors + colors
                 self._color = colors[self.label % self.MAX_LABELS]  # type: ignore
@@ -1124,9 +1157,9 @@ class Box3D(BoxInterface):
             colors = (color, color, 'k')
 
         # Replace string colors with numbers.
-        import matplotlib.colors
+        matplotlib_mod = _get_lazy_attr("matplotlib")
 
-        colors = tuple(matplotlib.colors.to_rgb(c) if isinstance(c, str) else c for c in colors)  # type: ignore
+        colors = tuple(matplotlib_mod.colors.to_rgb(c) if isinstance(c, str) else c for c in colors)  # type: ignore
 
         # Draw the bottom sides first to convey depth ordering.
         for i in [2, 3]:

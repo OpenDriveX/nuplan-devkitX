@@ -4,6 +4,7 @@ from typing import Any, List, Optional, Type, Union, cast
 import numpy as np
 import numpy.typing as npt
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.planning.simulation.observation.observation_type import DetectionsTracks, Observation
 from nuplan.planning.simulation.planner.abstract_planner import (
     AbstractPlanner,
@@ -12,7 +13,10 @@ from nuplan.planning.simulation.planner.abstract_planner import (
     PlannerReport,
 )
 from nuplan.planning.simulation.planner.ml_planner.model_loader import ModelLoader
-from nuplan.planning.simulation.planner.ml_planner.transform_utils import transform_predictions_to_states
+from nuplan.planning.simulation.planner.ml_planner.transform_utils import (
+    _transform_predictions_to_arrays_fast,
+    transform_predictions_to_states,
+)
 from nuplan.planning.simulation.planner.planner_report import MLPlannerReport
 from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
 from nuplan.planning.simulation.trajectory.interpolated_trajectory import InterpolatedTrajectory
@@ -94,10 +98,23 @@ class MLPlanner(AbstractPlanner):
         self._inference_runtimes.append(time.perf_counter() - start_time)
 
         # Convert relative poses to absolute states and wrap in a trajectory object.
-        states = transform_predictions_to_states(
-            predictions, history.ego_states, self._future_horizon, self._step_interval
-        )
-        trajectory = InterpolatedTrajectory(states)
+        ego_states_list = history.ego_states
+        if is_fast_enabled() and len(ego_states_list) >= 2 and len(predictions) >= 1:
+            future_times_us, abs_poses, vel_body, acc_body = _transform_predictions_to_arrays_fast(
+                predictions, ego_states_list, self._future_horizon, self._step_interval  # type: ignore[arg-type]
+            )
+            trajectory = InterpolatedTrajectory.from_ego_arrays(
+                current_ego=ego_states_list[-1],
+                future_times_us=future_times_us,
+                future_poses_xyh=abs_poses,
+                future_vel_body=vel_body,
+                future_acc_body=acc_body,
+            )
+        else:
+            states = transform_predictions_to_states(
+                predictions, ego_states_list, self._future_horizon, self._step_interval
+            )
+            trajectory = InterpolatedTrajectory(states)
 
         return trajectory
 

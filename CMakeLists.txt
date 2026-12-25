@@ -46,9 +46,11 @@ set(NUPLAN_FAST_CPP_SOURCES
     csrc/module.cpp
     csrc/native_db_loader.cpp
     csrc/native_eval_runner.cpp
+    csrc/native_external_eval.cpp
     csrc/native_map.cpp
     csrc/native_metrics_engine.cpp
     csrc/native_sim_engine.cpp
+    csrc/omegaconf_fast_c.cpp
     csrc/sqlite_bridge.cpp
 )
 

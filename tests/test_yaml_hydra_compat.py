@@ -426,3 +426,286 @@ def test_omegaconf_version_rejection_parametrized(bad_version: str) -> None:
         fake_pkg, AnyNode, DictConfig, ListConfig, Box, ContainerMetadata, Metadata, BaseContainer, Node
     )
     assert not ok
+
+
+def test_fast_yaml_loader_dumper_to_yaml_and_resolve_exact_parity() -> None:
+    """Verify fast YAML resolve, to_container, resolve(cfg), and to_yaml match stock OmegaConf byte-for-byte."""
+    code = """
+import json
+import yaml
+from omegaconf import OmegaConf
+
+sample_yaml = '''
+splitter:
+  log_splits:
+    train:
+    - 2021.05.12.22.00.38_veh-35_01008_01518
+    - 2021.05.12.22.00.38_veh-35_01519_02029
+    - 00a1b2c3d4e5f678
+    - '1234567890123456'
+    - '12345678e9012345'
+    - '2021-05-12'
+    - '0x1234'
+    - '0b1010'
+    - '0777'
+    - '1_000'
+    - 'null'
+    - 'Null'
+    - 'NULL'
+    - '~'
+    - 'y'
+    - 'n'
+    - 'yes'
+    - 'no'
+    - 'on'
+    - 'off'
+    - 'true'
+    - 'false'
+    - 'inf'
+    - 'nan'
+    - 'plain with spaces'
+    - 'colon: value'
+    - 'normal_identifier_1'
+scalars:
+  s_y: y
+  s_n: n
+  b_yes: yes
+  b_no: no
+  b_true: true
+  b_false: false
+  b_on: on
+  b_off: off
+  n_null: null
+  n_tilde: ~
+  n_empty:
+  i_dec: 42
+  i_hex: 0x10
+  i_oct: 010
+  i_sep: 1_000
+  f_std: 1.5
+  f_sci: 1e5
+  f_sex: 12:34.5
+  f_inf: .inf
+  f_nan: .nan
+  ts_str: 2021-05-12
+  log_str: 2021.05.12.22.00.38_veh-35_01008_01518
+interp:
+  base: hello
+  ref: ${interp.base}_world
+  plain_list:
+  - a0
+  - a1
+  - a2
+  - a3
+  - a4
+  - a5
+  - a6
+  - a7
+  - a8
+  - a9
+  interp_list:
+  - a0
+  - a1
+  - a2
+  - a3
+  - a4
+  - a5
+  - a6
+  - a7
+  - ${interp.base}
+'''
+
+# Stock OmegaConf (NUPLAN_FAST=0)
+cfg_stock = OmegaConf.create(sample_yaml)
+y_stock = OmegaConf.to_yaml(cfg_stock, resolve=False, sort_keys=False)
+y_stock_sorted = OmegaConf.to_yaml(cfg_stock, resolve=False, sort_keys=True)
+c_stock = OmegaConf.to_container(cfg_stock, resolve=False)
+OmegaConf.resolve(cfg_stock)
+y_stock_res = OmegaConf.to_yaml(cfg_stock, resolve=True, sort_keys=False)
+
+# Enable fast paths in-process
+from nuplan._fast.yaml_loader import enable_fast_yaml_loader
+enable_fast_yaml_loader()
+
+cfg_fast = OmegaConf.create(sample_yaml)
+y_fast = OmegaConf.to_yaml(cfg_fast, resolve=False, sort_keys=False)
+y_fast_sorted = OmegaConf.to_yaml(cfg_fast, resolve=False, sort_keys=True)
+c_fast = OmegaConf.to_container(cfg_fast, resolve=False)
+OmegaConf.resolve(cfg_fast)
+y_fast_res = OmegaConf.to_yaml(cfg_fast, resolve=True, sort_keys=False)
+
+# Shared list alias preservation check in to_yaml (plain Python dict via OmegaConf? No, nested check)
+print(json.dumps({
+    "yaml_eq": y_fast == y_stock,
+    "yaml_sorted_eq": y_fast_sorted == y_stock_sorted,
+    "yaml_res_eq": y_fast_res == y_stock_res,
+    "s_y_is_str": type(c_fast["scalars"]["s_y"]) is str and c_fast["scalars"]["s_y"] == "y",
+    "b_yes_is_bool": c_fast["scalars"]["b_yes"] is True,
+    "ts_is_str": c_fast["scalars"]["ts_str"] == "2021-05-12",
+    "f_sci": c_fast["scalars"]["f_sci"],
+    "interp_resolved": cfg_fast.interp.interp_list[-1],
+}))
+"""
+    res = _run_py_isolated(code)
+    assert res["yaml_eq"] is True
+    assert res["yaml_sorted_eq"] is True
+    assert res["yaml_res_eq"] is True
+    assert res["s_y_is_str"] is True
+    assert res["b_yes_is_bool"] is True
+    assert res["ts_is_str"] is True
+    assert res["f_sci"] == 1e5
+    assert res["interp_resolved"] == "hello"
+
+
+def test_hydra_run_prefetch_single_compose_and_multirun_fallback(tmp_path: Any) -> None:
+    """Hydra.get_mode -> Hydra.run reuses composed config (1 compose instead of 2) and falls back on multirun/sweep."""
+    cfg_dir = tmp_path / "conf"
+    cfg_dir.mkdir()
+    (cfg_dir / "demo.yaml").write_text("val: 1\nhydra:\n  run:\n    dir: " + str(tmp_path / "run_out") + "\n")
+
+    code = f"""
+import json
+from hydra._internal.hydra import Hydra
+from hydra._internal.utils import _run_app
+from hydra.core.hydra_config import HydraConfig
+from hydra.types import RunMode
+from nuplan._fast.yaml_loader import enable_fast_yaml_loader, get_fast_yaml_patch_status
+
+enable_fast_yaml_loader()
+status = get_fast_yaml_patch_status()
+assert status["hydra_run_prefetch"]["patched"] is True
+
+h = Hydra.create_main_hydra_file_or_module(calling_file="{tmp_path / 'app.py'}", calling_module=None, config_path="conf", job_name="demo_app")
+
+load_calls = 0
+orig_load = h.config_loader.load_configuration
+def counted_load(*args, **kwargs):
+    global load_calls
+    load_calls += 1
+    return orig_load(*args, **kwargs)
+h.config_loader.load_configuration = counted_load
+
+# 1. Standard RUN flow (mode=None -> _run_app appends hydra.mode=RUN -> hydra.run)
+seen = {{}}
+def task_fn(cfg):
+    hc = HydraConfig.get()
+    seen["val"] = int(cfg.val)
+    seen["mode"] = str(hc.mode)
+    seen["hydra_ov"] = list(hc.overrides.hydra)
+    return 42
+
+ov = ["val=7"]
+mode = h.get_mode(config_name="demo", overrides=ov)
+_run_app(run=True, multirun=False, mode=mode, hydra=h, config_name="demo", task_function=task_fn, overrides=ov)
+calls_after_run = load_calls
+
+# 2. Sweep override in get_mode must NOT crash and must fall back cleanly
+mode_sweep = h.get_mode(config_name="demo", overrides=["val=1,2"])
+# 3. Direct compose_config after get_mode must NOT consume prefetch stash outside Hydra.run
+load_calls = 0
+_ = h.get_mode(config_name="demo", overrides=["val=9"])
+c_direct = h.compose_config(config_name="demo", overrides=["val=9"], run_mode=RunMode.RUN)
+calls_direct = load_calls
+
+print(json.dumps({{
+    "calls_after_run": calls_after_run,
+    "seen": seen,
+    "mode_sweep": mode_sweep,
+    "calls_direct": calls_direct,
+    "direct_val": int(c_direct.val),
+}}))
+"""
+    res = _run_py_isolated(code)
+    assert res["calls_after_run"] == 1, f"Expected single compose_config call, got {res['calls_after_run']}"
+    assert res["seen"]["val"] == 7
+    assert "RUN" in res["seen"]["mode"]
+    assert "hydra.mode=RUN" in res["seen"]["hydra_ov"]
+    assert res["mode_sweep"] is None
+    assert res["calls_direct"] == 2
+    assert res["direct_val"] == 9
+
+
+def test_hydra_run_prefetch_skipped_under_hydra_1_4() -> None:
+    code = """
+import json
+import hydra
+from hydra._internal.hydra import Hydra
+
+orig_get_mode = Hydra.get_mode
+orig_run = Hydra.run
+orig_compose = Hydra.compose_config
+
+hydra.__version__ = "1.4.0"
+from nuplan._fast.yaml_loader import enable_fast_yaml_loader, get_fast_yaml_patch_status
+enable_fast_yaml_loader()
+status = get_fast_yaml_patch_status()
+print(json.dumps({
+    "patched": status["hydra_run_prefetch"]["patched"],
+    "reason": status["hydra_run_prefetch"]["reason"],
+    "untouched": (
+        Hydra.get_mode is orig_get_mode
+        and Hydra.run is orig_run
+        and Hydra.compose_config is orig_compose
+    ),
+}))
+"""
+    res = _run_py_isolated(code)
+    assert res["patched"] is False
+    assert "1.4.0" in res["reason"]
+    assert res["untouched"] is True
+
+
+def test_fast_yaml_edge_cases_newlines_wrapping_floats_and_object_type() -> None:
+    """Regression test: trailing-newline strings, multiline indent, line wrapping, 1_.2 float, and object_type clone."""
+    code = """
+import copy, json, yaml
+from omegaconf import OmegaConf, ListConfig
+
+tricky = [
+    "abc\\n", "a\\n", "\\n", "hello\\n\\nworld\\n", "a\\nb", "\\nhello",
+    "word " * 20, "x" * 64, "x" * 70, "0o123", "1_.2", "null", "true", "y", "n",
+]
+
+# Pre-compute stock OmegaConf outputs before patching
+stock_nested = {}
+stock_top = {}
+for i, s in enumerate(tricky):
+    lst = [f"item_{k}" for k in range(15)] + [s]
+    stock_nested[i] = OmegaConf.to_yaml(OmegaConf.create({"outer": {"nested": {"my_list": lst}}}))
+    stock_top[i] = OmegaConf.to_yaml(OmegaConf.create(lst))
+stock_key_nl = OmegaConf.to_yaml(OmegaConf.create({"bad_key\\n": [f"item_{k}" for k in range(16)]}))
+stock_1_2 = OmegaConf.to_container(OmegaConf.create("val: 1_.2\\n"))["val"]
+
+from nuplan._fast.yaml_loader import enable_fast_yaml_loader
+enable_fast_yaml_loader()
+
+diffs = []
+for i, s in enumerate(tricky):
+    lst = [f"item_{k}" for k in range(15)] + [s]
+    got_n = OmegaConf.to_yaml(OmegaConf.create({"outer": {"nested": {"my_list": lst}}}))
+    got_t = OmegaConf.to_yaml(OmegaConf.create(lst))
+    if got_n != stock_nested[i]:
+        diffs.append(("nested", s))
+    if got_t != stock_top[i]:
+        diffs.append(("top", s))
+if OmegaConf.to_yaml(OmegaConf.create({"bad_key\\n": [f"item_{k}" for k in range(16)]})) != stock_key_nl:
+    diffs.append(("key_nl", "bad_key\\n"))
+
+fast_1_2 = OmegaConf.to_container(OmegaConf.create("val: 1_.2\\n"))["val"]
+
+# Verify object_type on AnyNode is preserved across deepcopy & ListConfig clone
+src_lc = ListConfig([1, 2, 3, 4, 5, 6, 7, 8])
+src_lc.__dict__["_content"][0].__dict__["_metadata"].object_type = int
+cloned_lc = copy.deepcopy(src_lc)
+cloned_obj_type = cloned_lc.__dict__["_content"][0].__dict__["_metadata"].object_type
+
+print(json.dumps({
+    "diffs": diffs,
+    "float_1_2_eq": (type(fast_1_2) is type(stock_1_2) and fast_1_2 == stock_1_2),
+    "object_type_preserved": (cloned_obj_type is int),
+}))
+"""
+    res = _run_py_isolated(code)
+    assert res["diffs"] == [], f"Unexpected to_yaml diffs: {res['diffs']}"
+    assert res["float_1_2_eq"] is True
+    assert res["object_type_preserved"] is True

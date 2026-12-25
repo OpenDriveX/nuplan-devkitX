@@ -5,42 +5,144 @@ import concurrent.futures
 import logging
 import os
 import ssl
+import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple, Type, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Tuple, Type, TypeVar, Union
 from urllib import parse
 
 from nuplan.common.utils.retry_utils import retry
 
-try:
-    import urllib3
+if TYPE_CHECKING:
+    import boto3
 
-    _URLLIB3_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
-        urllib3.exceptions.ProtocolError,
-        urllib3.exceptions.SSLError,
-    )
-except ImportError:
-    _URLLIB3_EXCEPTIONS = ()
 
 class _UnavailableS3Error(Exception):
     """Sentinel exception class used when optional botocore is not installed."""
 
 
-try:
-    import boto3
-    from botocore.config import Config
-    from botocore.errorfactory import ClientError
-    from botocore.exceptions import BotoCoreError, ConnectTimeoutError, NoCredentialsError
+_S3_DEPS_LOADED: bool = False
+_HAS_S3_DEPS: Optional[bool] = None
+_URLLIB3_EXCEPTIONS: Tuple[Type[BaseException], ...] = ()
+_boto3_mod: Any = None
+_Config_cls: Any = None
+_ClientError_cls: Type[BaseException] = _UnavailableS3Error
+_BotoCoreError_cls: Type[BaseException] = _UnavailableS3Error
+_ConnectTimeoutError_cls: Type[BaseException] = _UnavailableS3Error
+_NoCredentialsError_cls: Type[BaseException] = _UnavailableS3Error
+_RETRYABLE_EXCEPTIONS_CACHE: Optional[Tuple[Type[BaseException], ...]] = None
 
-    _HAS_S3_DEPS = True
-except ImportError:
-    boto3 = None  # type: ignore[assignment]
-    Config = None  # type: ignore[assignment]
-    ClientError = _UnavailableS3Error  # type: ignore[assignment,misc]
-    BotoCoreError = _UnavailableS3Error  # type: ignore[assignment,misc]
-    ConnectTimeoutError = _UnavailableS3Error  # type: ignore[assignment,misc]
-    NoCredentialsError = _UnavailableS3Error  # type: ignore[assignment,misc]
-    _HAS_S3_DEPS = False
+
+def _ensure_s3_deps() -> None:
+    """Lazily import optional urllib3/boto3/botocore dependencies on first S3 usage."""
+    global _S3_DEPS_LOADED, _HAS_S3_DEPS, _URLLIB3_EXCEPTIONS
+    global _boto3_mod, _Config_cls, _ClientError_cls, _BotoCoreError_cls
+    global _ConnectTimeoutError_cls, _NoCredentialsError_cls
+    global _RETRYABLE_EXCEPTIONS_CACHE
+
+    if _S3_DEPS_LOADED:
+        return
+    try:
+        import urllib3
+
+        _URLLIB3_EXCEPTIONS = (
+            urllib3.exceptions.ProtocolError,
+            urllib3.exceptions.SSLError,
+        )
+    except ImportError:
+        _URLLIB3_EXCEPTIONS = ()
+
+    try:
+        import boto3 as _boto3
+        from botocore.config import Config as _Config
+        from botocore.errorfactory import ClientError as _ClientError
+        from botocore.exceptions import BotoCoreError as _BotoCoreError
+        from botocore.exceptions import ConnectTimeoutError as _ConnectTimeoutError
+        from botocore.exceptions import NoCredentialsError as _NoCredentialsError
+
+        _boto3_mod = _boto3
+        _Config_cls = _Config
+        _ClientError_cls = _ClientError
+        _BotoCoreError_cls = _BotoCoreError
+        _ConnectTimeoutError_cls = _ConnectTimeoutError
+        _NoCredentialsError_cls = _NoCredentialsError
+        if _HAS_S3_DEPS is None:
+            _HAS_S3_DEPS = True
+    except ImportError:
+        _boto3_mod = None
+        _Config_cls = None
+        _ClientError_cls = _UnavailableS3Error
+        _BotoCoreError_cls = _UnavailableS3Error
+        _ConnectTimeoutError_cls = _UnavailableS3Error
+        _NoCredentialsError_cls = _UnavailableS3Error
+        if _HAS_S3_DEPS is None:
+            _HAS_S3_DEPS = False
+
+    _RETRYABLE_EXCEPTIONS_CACHE = (
+        *_URLLIB3_EXCEPTIONS,
+        ssl.SSLError,
+        _BotoCoreError_cls,
+        _NoCredentialsError_cls,
+        _ConnectTimeoutError_cls,
+    )
+    _S3_DEPS_LOADED = True
+
+
+_LAZY_ATTRS: Tuple[str, ...] = (
+    "RETRYABLE_EXCEPTIONS",
+    "boto3",
+    "Config",
+    "ClientError",
+    "BotoCoreError",
+    "ConnectTimeoutError",
+    "NoCredentialsError",
+)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported S3 attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    _ensure_s3_deps()
+    return {
+        "boto3": _boto3_mod,
+        "Config": _Config_cls,
+        "ClientError": _ClientError_cls,
+        "BotoCoreError": _BotoCoreError_cls,
+        "ConnectTimeoutError": _ConnectTimeoutError_cls,
+        "NoCredentialsError": _NoCredentialsError_cls,
+    }[name]
+
+
+def _get_retryable_exceptions() -> Tuple[Type[BaseException], ...]:
+    if "RETRYABLE_EXCEPTIONS" in globals():
+        return globals()["RETRYABLE_EXCEPTIONS"]  # type: ignore[no-any-return]
+    _ensure_s3_deps()
+    assert _RETRYABLE_EXCEPTIONS_CACHE is not None
+    return _RETRYABLE_EXCEPTIONS_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RETRYABLE_EXCEPTIONS":
+        return _get_retryable_exceptions()
+    if name in ("boto3", "Config", "ClientError", "BotoCoreError", "ConnectTimeoutError", "NoCredentialsError"):
+        return _get_lazy_attr(name)
+    if name == "urllib3":
+        try:
+            import urllib3
+
+            return urllib3
+        except ImportError:
+            pass
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    names = set(globals()) | set(_LAZY_ATTRS)
+    if "urllib3" in sys.modules:
+        names.add("urllib3")
+    return sorted(names)
 
 
 _T = TypeVar("_T")
@@ -56,10 +158,16 @@ def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
 
 
 def _require_s3_deps() -> None:
+    if _HAS_S3_DEPS is False:
+        raise ImportError(
+            "S3 support requires optional dependencies. Install them with: pip install 'nuplan-devkitX[s3]'"
+        )
+    _ensure_s3_deps()
     if not _HAS_S3_DEPS:
         raise ImportError(
             "S3 support requires optional dependencies. Install them with: pip install 'nuplan-devkitX[s3]'"
         )
+
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +175,6 @@ logger = logging.getLogger(__name__)
 # This way, it can be shared with forked processes.
 G_ASYNC_SESSION = None
 G_SYNC_SESSION = None
-
-RETRYABLE_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
-    *_URLLIB3_EXCEPTIONS,
-    ssl.SSLError,
-    BotoCoreError,
-    NoCredentialsError,
-    ConnectTimeoutError,
-)
 
 
 def _get_session_internal(
@@ -122,7 +222,7 @@ def _get_session_internal(
         # For backward compatibility, set the profile name from the environment variable if not specified.
         session = create_session_func(**args)
         set_session_func(session)
-    except BotoCoreError as e:
+    except _get_lazy_attr("BotoCoreError") as e:
         # If we tried authenticating with a profile, try again with default credentials chain.
         if "profile_name" in args:
             logger.info(
@@ -153,7 +253,8 @@ def get_async_s3_session(
         G_ASYNC_SESSION = session
 
     def _create_session_func(**kwargs: Any) -> Any:
-        return boto3.Session(**kwargs)
+        boto3_mod = _get_lazy_attr("boto3")
+        return boto3_mod.Session(**kwargs)
 
     return _get_session_internal(
         profile_name, aws_access_key_id, aws_secret_access_key, _create_session_func, _set_async_session_func
@@ -185,7 +286,8 @@ def _get_sync_session(
         G_SYNC_SESSION = session
 
     def _create_session_func(**kwargs: Any) -> Any:
-        return boto3.Session(**kwargs)
+        boto3_mod = _get_lazy_attr("boto3")
+        return boto3_mod.Session(**kwargs)
 
     return _get_session_internal(
         profile_name, aws_access_key_id, aws_secret_access_key, _create_session_func, _set_sync_session_func
@@ -211,7 +313,8 @@ def get_s3_client(
     _require_s3_deps()
     session = _get_sync_session(profile_name, aws_access_key_id, aws_secret_access_key)
 
-    config = Config(retries={"max_attempts": max_attempts})
+    config_cls = _get_lazy_attr("Config")
+    config = config_cls(retries={"max_attempts": max_attempts})
     client = session.client("s3", config=config)
 
     return client
@@ -299,7 +402,7 @@ def download_file_from_s3(local_path: Path, s3_key: Path, s3_bucket: str) -> Non
     _run_async(download_file_from_s3_async(local_path, s3_key, s3_bucket))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def download_file_from_s3_async(local_path: Path, s3_key: Path, s3_bucket: str) -> None:
     """
     Downloads a file to local disk from S3 asynchronously.
@@ -315,7 +418,7 @@ async def download_file_from_s3_async(local_path: Path, s3_key: Path, s3_bucket:
     await asyncio.to_thread(client.download_file, s3_bucket, str(s3_key), str(local_path))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 def upload_file_to_s3(local_path: Path, s3_key: Path, s3_bucket: str) -> None:
     """
     Uploads a file from the local disk to S3.
@@ -326,7 +429,7 @@ def upload_file_to_s3(local_path: Path, s3_key: Path, s3_bucket: str) -> None:
     _run_async(upload_file_to_s3_async(local_path, s3_key, s3_bucket))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def upload_file_to_s3_async(local_path: Path, s3_key: Path, s3_bucket: str) -> None:
     """
     Uploads a file from local disk to S3 asynchronously.
@@ -339,7 +442,7 @@ async def upload_file_to_s3_async(local_path: Path, s3_key: Path, s3_bucket: str
     await asyncio.to_thread(client.upload_file, str(local_path), s3_bucket, str(s3_key))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 def delete_file_from_s3(s3_key: Path, s3_bucket: str) -> None:
     """
     Deletes a single file from S3.
@@ -349,7 +452,7 @@ def delete_file_from_s3(s3_key: Path, s3_bucket: str) -> None:
     _run_async(delete_file_from_s3_async(s3_key, s3_bucket))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def delete_file_from_s3_async(s3_key: Path, s3_bucket: str) -> None:
     """
     Deletes a single file from S3 asynchronously.
@@ -391,7 +494,7 @@ def read_binary_file_contents_from_s3(s3_key: Path, s3_bucket: str) -> bytes:
     return _run_async(read_binary_file_contents_from_s3_async(s3_key, s3_bucket))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def read_binary_file_contents_from_s3_async(s3_key: Path, s3_bucket: str) -> bytes:
     """
     Reads the entire contents of a file from S3 asynchronously.
@@ -409,7 +512,7 @@ async def read_binary_file_contents_from_s3_async(s3_key: Path, s3_bucket: str) 
     return await asyncio.to_thread(_download)
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
+@retry(_get_retryable_exceptions, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
 def check_s3_path_exists(s3_path: Optional[str]) -> bool:
     """
     Check whether the S3 path exists.
@@ -446,7 +549,7 @@ def check_s3_object_exists(s3_key: Path, s3_bucket: str) -> bool:
     return _run_async(check_s3_object_exists_async(s3_key, s3_bucket))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def check_s3_object_exists_async(s3_key: Path, s3_bucket: str) -> bool:
     """
     Checks if an object in S3 exists asynchronously.
@@ -459,11 +562,11 @@ async def check_s3_object_exists_async(s3_key: Path, s3_bucket: str) -> bool:
     try:
         await asyncio.to_thread(client.head_object, Bucket=s3_bucket, Key=str(s3_key))
         return True
-    except ClientError:
+    except _get_lazy_attr("ClientError"):
         return False
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
+@retry(_get_retryable_exceptions, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
 def expand_s3_dir(
     s3_path: str,
     client: Optional[boto3.client] = None,
@@ -502,7 +605,7 @@ def list_files_in_s3_directory(s3_key: Path, s3_bucket: str, filter_suffix: str 
     return _run_async(list_files_in_s3_directory_async(s3_key, s3_bucket, filter_suffix))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+@retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
 async def list_files_in_s3_directory_async(s3_key: Path, s3_bucket: str, filter_suffix: str = "") -> List[Path]:
     """
     Lists the files available in a particular S3 directory asynchronously.
@@ -545,7 +648,7 @@ def get_cache_metadata_paths(
     return _run_async(get_cache_metadata_paths_async(s3_key, s3_bucket, metadata_folder, filter_suffix))
 
 
-@retry(RETRYABLE_EXCEPTIONS, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
+@retry(_get_retryable_exceptions, backoff=2, tries=7, delay=0.5, jitter=(0.5, 3))
 async def get_cache_metadata_paths_async(
     s3_key: Path,
     s3_bucket: str,

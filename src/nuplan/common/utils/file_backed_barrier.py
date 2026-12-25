@@ -1,38 +1,72 @@
 import logging
 import os
 import ssl
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import List, Optional, Set, Tuple, Type, Union
+from typing import Any, List, Optional, Set, Tuple, Type, Union
 
 from nuplan.common.utils.retry_utils import retry
 from nuplan.common.utils.s3_utils import get_s3_client
 
-try:
-    import urllib3
-
-    _URLLIB3_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
-        urllib3.exceptions.ProtocolError,
-        urllib3.exceptions.SSLError,
-    )
-except ImportError:
-    _URLLIB3_EXCEPTIONS = ()
-
-try:
-    from botocore.exceptions import BotoCoreError, NoCredentialsError
-
-    _BOTOCORE_EXCEPTIONS: Tuple[Type[BaseException], ...] = (BotoCoreError, NoCredentialsError)
-except ImportError:
-    _BOTOCORE_EXCEPTIONS = ()
-
 logger = logging.getLogger(__name__)
 
-RETRYABLE_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
-    *_URLLIB3_EXCEPTIONS,
-    ssl.SSLError,
-    *_BOTOCORE_EXCEPTIONS,
-)
+_RETRYABLE_EXCEPTIONS_CACHE: Optional[Tuple[Type[BaseException], ...]] = None
+
+
+def _get_retryable_exceptions() -> Tuple[Type[BaseException], ...]:
+    global _RETRYABLE_EXCEPTIONS_CACHE
+    if "RETRYABLE_EXCEPTIONS" in globals():
+        return globals()["RETRYABLE_EXCEPTIONS"]  # type: ignore[no-any-return]
+    if _RETRYABLE_EXCEPTIONS_CACHE is not None:
+        return _RETRYABLE_EXCEPTIONS_CACHE
+    try:
+        import urllib3
+
+        urllib3_exc: Tuple[Type[BaseException], ...] = (
+            urllib3.exceptions.ProtocolError,
+            urllib3.exceptions.SSLError,
+        )
+    except ImportError:
+        urllib3_exc = ()
+    try:
+        from botocore.exceptions import BotoCoreError, NoCredentialsError
+
+        botocore_exc: Tuple[Type[BaseException], ...] = (BotoCoreError, NoCredentialsError)
+    except ImportError:
+        botocore_exc = ()
+    _RETRYABLE_EXCEPTIONS_CACHE = (*urllib3_exc, ssl.SSLError, *botocore_exc)
+    return _RETRYABLE_EXCEPTIONS_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RETRYABLE_EXCEPTIONS":
+        return _get_retryable_exceptions()
+    if name == "urllib3":
+        try:
+            import urllib3
+
+            return urllib3
+        except ImportError:
+            pass
+    if name in ("BotoCoreError", "NoCredentialsError"):
+        try:
+            from botocore.exceptions import BotoCoreError, NoCredentialsError
+
+            return BotoCoreError if name == "BotoCoreError" else NoCredentialsError
+        except ImportError:
+            pass
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    names = set(globals()) | {"RETRYABLE_EXCEPTIONS"}
+    if "urllib3" in sys.modules:
+        names.add("urllib3")
+    if "botocore.exceptions" in sys.modules:
+        names.update(("BotoCoreError", "NoCredentialsError"))
+    return sorted(names)
 
 # Multiplier for how long to sleep after all processes have completed, before cleaning up files
 # sleep time = multiplier * poll_interval_s
@@ -159,7 +193,7 @@ class FileBackedBarrier:
         else:
             activity_id_file_path.unlink()
 
-    @retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+    @retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
     def _create_activity_file_in_s3(self, s3_key: Path, s3_bucket: str) -> None:
         """
         Creates an activity file in S3
@@ -170,7 +204,7 @@ class FileBackedBarrier:
             logger.info(f"Creating activity file at {s3_key} in bucket {s3_bucket}...")
             s3_client.put_object(Body=self._activity_file_content.encode("utf-8"), Bucket=s3_bucket, Key=str(s3_key))
 
-    @retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+    @retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
     def _remove_activity_file_from_s3(self, s3_key: Path, s3_bucket: str) -> None:
         """
         Creates an activity file in S3
@@ -181,7 +215,7 @@ class FileBackedBarrier:
             logger.info(f"Removing activity file at {s3_key} in bucket {s3_bucket}...")
             s3_client.delete_object(Bucket=s3_bucket, Key=str(s3_key))
 
-    @retry(RETRYABLE_EXCEPTIONS, backoff=1, tries=3, delay=0.5)
+    @retry(_get_retryable_exceptions, backoff=1, tries=3, delay=0.5)
     def _list_files_in_s3_directory(self, s3_key: Path, s3_bucket: str) -> List[Path]:
         """
         Lists the files available in a particular S3 directory.

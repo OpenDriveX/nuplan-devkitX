@@ -525,8 +525,10 @@ public:
         return false;
     }
 
-    // Leaf-cached batch lookup for sorted (rowid, tag) items:
-    //  - Visits each B-tree leaf page ONCE even when dozens of consecutive rowids share a leaf!
+    // Leaf-cached & pread-coalesced batch lookup for sorted (rowid, tag) items:
+    //  - Traverses B-tree top-down skipping untouched subtrees in O(log n_cells).
+    //  - In pread mode, coalesces ascending contiguous leaf-page runs (up to 64 pages = 256 KB)
+    //    into a single ::pread() syscall, slashing multi-thread syscall contention.
     //  - Zero heap allocations per row (reuses stack FastCellBuf & overflow_buf across entire batch).
     //  - Callback signature: void fn(int64_t rowid, Tag tag, const SqliteCellVal* cols, int ncols)
     template <typename Tag, typename Fn>
@@ -539,188 +541,27 @@ public:
         if (n_items == 0) return true;
         if (rootpage == 0 || rootpage > page_count_) return false;
         std::vector<uint8_t> overflow_buf;
-        std::vector<uint8_t> leaf_buf;
-        if (data_ == nullptr) leaf_buf.resize(page_size_);
         FastCellBuf vals;
+        return lookup_table_rowids_page(
+            rootpage, 0, sorted_items, 0, n_items, fn, max_col_needed, overflow_buf, vals);
+    }
 
-        size_t idx = 0;
-        while (idx < n_items) {
-            const int64_t first_rid = sorted_items[idx].first;
-            // Descend B-tree to leaf page containing first_rid
-            uint32_t pgno = rootpage;
-            const uint8_t* leaf_pg = nullptr;
-            uint32_t leaf_hdr = 0;
-            uint16_t leaf_ncells = 0;
-            bool reached_leaf = false;
-            for (int depth = 0; depth < 24; ++depth) {
-                const uint8_t* pg = page_ptr(pgno);
-                if (!pg) return false;
-                const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-                if (hdr + 8 > usable_size_) return false;
-                const uint8_t ptype = pg[hdr];
-                const uint16_t n_cells = read_be16(pg + hdr + 3);
-                if (ptype == 0x05) {
-                    if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
-                    const uint8_t* ptrs = pg + hdr + 12;
-                    uint32_t lo = 0, hi = n_cells;
-                    while (lo < hi) {
-                        const uint32_t mid = lo + ((hi - lo) >> 1);
-                        const uint32_t coff = read_be16(ptrs + mid * 2);
-                        if (coff + 5U > usable_size_) return false;
-                        uint64_t key_u = 0;
-                        if (!read_varint(pg + coff + 4, pg + usable_size_, key_u)) return false;
-                        const int64_t key = static_cast<int64_t>(key_u);
-                        if (first_rid <= key) {
-                            hi = mid;
-                        } else {
-                            lo = mid + 1;
-                        }
-                    }
-                    if (lo < n_cells) {
-                        const uint32_t coff = read_be16(ptrs + lo * 2);
-                        if (coff + 4U > usable_size_) return false;
-                        pgno = read_be32(pg + coff);
-                    } else {
-                        pgno = read_be32(pg + hdr + 8);
-                    }
-                    if (pgno == 0 || pgno > page_count_) return false;
-                } else if (ptype == 0x0D) {
-                    if (data_ == nullptr) {
-                        std::memcpy(leaf_buf.data(), pg, page_size_);
-                        leaf_pg = leaf_buf.data();
-                    } else {
-                        leaf_pg = pg;
-                    }
-                    leaf_hdr = hdr;
-                    leaf_ncells = n_cells;
-                    reached_leaf = true;
-                    break;
-                } else {
-                    return false;
-                }
-            }
-            if (!reached_leaf) return false;
-            if (leaf_hdr + 8 + static_cast<uint32_t>(leaf_ncells) * 2 > usable_size_) return false;
-            if (leaf_ncells == 0) {
-                ++idx;
-                continue;
-            }
-            const uint8_t* ptrs = leaf_pg + leaf_hdr + 8;
-            const uint8_t* pend = leaf_pg + usable_size_;
-
-            // Read max rowid on this leaf page once
-            int64_t leaf_max_rid = 0;
-            {
-                const uint32_t last_off = read_be16(ptrs + static_cast<uint32_t>(leaf_ncells - 1U) * 2U);
-                if (last_off + 2U > usable_size_) return false;
-                const uint8_t* lp = leaf_pg + last_off;
-                uint64_t lpsz = 0, lrid_u = 0;
-                if (!read_varint_adv(lp, pend, lpsz) || !read_varint_adv(lp, pend, lrid_u)) return false;
-                leaf_max_rid = static_cast<int64_t>(lrid_u);
-            }
-
-            // Binary search initial cursor position on this leaf page
-            uint32_t cursor = 0;
-            {
-                uint32_t lo = 0, hi = leaf_ncells;
-                while (lo < hi) {
-                    const uint32_t mid = lo + ((hi - lo) >> 1);
-                    const uint32_t coff = read_be16(ptrs + mid * 2U);
-                    if (coff + 2U > usable_size_) return false;
-                    const uint8_t* p = leaf_pg + coff;
-                    uint64_t psz = 0, rid_u = 0;
-                    if (!read_varint_adv(p, pend, psz) || !read_varint_adv(p, pend, rid_u)) return false;
-                    if (static_cast<int64_t>(rid_u) < first_rid) {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                cursor = lo;
-            }
-
-            // Consume all items whose rowid <= leaf_max_rid directly on this leaf page!
-            const size_t start_idx = idx;
-            while (idx < n_items && sorted_items[idx].first <= leaf_max_rid) {
-                const int64_t want = sorted_items[idx].first;
-                // O(1) sequential check at cursor / cursor+1 before falling back to binary search
-                uint32_t hit_pos = leaf_ncells;
-                const uint8_t* hit_p = nullptr;
-                uint64_t hit_psz = 0;
-                if (cursor < leaf_ncells) {
-                    const uint32_t coff = read_be16(ptrs + cursor * 2U);
-                    if (coff + 2U > usable_size_) return false;
-                    const uint8_t* p = leaf_pg + coff;
-                    uint64_t psz = 0, rid_u = 0;
-                    if (!read_varint_adv(p, pend, psz) || !read_varint_adv(p, pend, rid_u)) return false;
-                    const int64_t crid = static_cast<int64_t>(rid_u);
-                    if (crid == want) {
-                        hit_pos = cursor;
-                        hit_p = p;
-                        hit_psz = psz;
-                    } else if (crid < want) {
-                        // Gallop / binary search in [cursor+1 .. leaf_ncells)
-                        uint32_t lo = cursor + 1U, hi = leaf_ncells;
-                        if (lo < hi) {
-                            const uint32_t coff2 = read_be16(ptrs + lo * 2U);
-                            if (coff2 + 2U > usable_size_) return false;
-                            const uint8_t* p2 = leaf_pg + coff2;
-                            uint64_t psz2 = 0, rid2_u = 0;
-                            if (!read_varint_adv(p2, pend, psz2) || !read_varint_adv(p2, pend, rid2_u)) return false;
-                            if (static_cast<int64_t>(rid2_u) == want) {
-                                hit_pos = lo;
-                                hit_p = p2;
-                                hit_psz = psz2;
-                            } else if (static_cast<int64_t>(rid2_u) < want) {
-                                lo = lo + 1U;
-                                while (lo < hi) {
-                                    const uint32_t mid = lo + ((hi - lo) >> 1);
-                                    const uint32_t cm = read_be16(ptrs + mid * 2U);
-                                    if (cm + 2U > usable_size_) return false;
-                                    const uint8_t* pm = leaf_pg + cm;
-                                    uint64_t pszm = 0, ridm_u = 0;
-                                    if (!read_varint_adv(pm, pend, pszm) || !read_varint_adv(pm, pend, ridm_u)) return false;
-                                    const int64_t rm = static_cast<int64_t>(ridm_u);
-                                    if (rm < want) {
-                                        lo = mid + 1U;
-                                    } else if (rm > want) {
-                                        hi = mid;
-                                    } else {
-                                        hit_pos = mid;
-                                        hit_p = pm;
-                                        hit_psz = pszm;
-                                        break;
-                                    }
-                                }
-                                if (hit_pos == leaf_ncells) cursor = lo;
-                            } else {
-                                cursor = lo;
-                            }
-                        }
-                    }
-                }
-                if (hit_pos < leaf_ncells) {
-                    const uint8_t* rec = nullptr;
-                    uint32_t rec_len = 0;
-                    if (!extract_payload(hit_p, pend, hit_psz, /*is_index=*/false, overflow_buf, rec, rec_len)) {
-                        return false;
-                    }
-                    if (!decode_record(rec, rec_len, vals, max_col_needed)) return false;
-                    // Handle duplicate rowid entries in sorted_items (same row requested by multiple tags)
-                    do {
-                        fn(want, sorted_items[idx].second, vals.data(), static_cast<int>(vals.size()));
-                        ++idx;
-                    } while (idx < n_items && sorted_items[idx].first == want);
-                    cursor = hit_pos + 1U;
-                } else {
-                    ++idx;
-                }
-            }
-            if (idx == start_idx) {
-                ++idx;  // first_rid > leaf_max_rid (absent rowid): advance safely
-            }
-        }
-        return true;
+    // Sorted multi-key batch lookup on a single-column ascending BLOB index B-tree.
+    // `sorted_keys[0..n_items)` must be sorted ascending by `Token16::compare_bytes`.
+    // Visits every shared interior and leaf page ONCE, invoking `fn(int64_t rowid, Tag tag)`
+    // for every matching index entry in exact B-tree order.
+    template <typename Tag, typename Fn>
+    [[nodiscard]] bool lookup_index_blobs_batch(
+        uint32_t idx_rootpage,
+        const std::pair<Token16, Tag>* sorted_keys,
+        size_t n_items,
+        Fn&& fn) const {
+        if (n_items == 0) return true;
+        if (idx_rootpage == 0 || idx_rootpage > page_count_) return false;
+        std::vector<uint8_t> overflow_buf;
+        FastCellBuf vals;
+        return lookup_index_blobs_page(
+            idx_rootpage, 0, sorted_keys, 0, n_items, fn, overflow_buf, vals);
     }
 
     // Fast early-reject table scan: decodes ONLY columns [0..filter_col], calls match_fn(ptr, len)
@@ -804,7 +645,8 @@ private:
     }
 
     struct PreadPageCache {
-        static constexpr uint32_t kSlots = 1024U;
+        // 512 x 4KB = 2 MB per thread balances index B-tree hit rate against first-DB page faults.
+        static constexpr uint32_t kSlots = 512U;
         uint64_t gen[kSlots]{};
         uint32_t pgno[kSlots]{};
         uint32_t cap_page_size{0};
@@ -995,6 +837,46 @@ private:
     }
 
     template <typename Fn>
+    [[nodiscard]] bool scan_table_leaf_buf(
+        const uint8_t* pg,
+        uint32_t pgno,
+        Fn& fn,
+        int max_col_needed,
+        std::vector<uint8_t>& overflow_buf,
+        FastCellBuf& vals,
+        bool& stopped) const {
+        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
+        if (hdr + 8 > usable_size_) return false;
+        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        if (hdr + 8 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
+        const uint8_t* ptrs = pg + hdr + 8;
+        const uint8_t* pend = pg + usable_size_;
+        const uint32_t max_local = usable_size_ - 35U;
+        for (uint16_t i = 0; i < n_cells; ++i) {
+            const uint32_t coff = read_be16(ptrs + i * 2);
+            if (coff + 2U > usable_size_) return false;
+            const uint8_t* p = pg + coff;
+            uint64_t psz = 0, rid_u = 0;
+            if (!read_varint_adv(p, pend, psz) || !read_varint_adv(p, pend, rid_u)) return false;
+            const uint8_t* rec = nullptr;
+            uint32_t rec_len = 0;
+            if (psz <= max_local) [[likely]] {
+                if (p + psz > pend) return false;
+                rec = p;
+                rec_len = static_cast<uint32_t>(psz);
+            } else if (!extract_payload(p, pend, psz, /*is_index=*/false, overflow_buf, rec, rec_len)) {
+                return false;
+            }
+            if (!decode_record(rec, rec_len, vals, max_col_needed)) return false;
+            if (!fn(static_cast<int64_t>(rid_u), vals.data(), static_cast<int>(vals.size()))) {
+                stopped = true;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    template <typename Fn>
     [[nodiscard]] bool scan_table_page(
         uint32_t pgno,
         int depth,
@@ -1022,6 +904,72 @@ private:
                 children.push_back(read_be32(pg + coff));
             }
             children.push_back(read_be32(pg + hdr + 8));
+#if !defined(_WIN32)
+            if (data_ == nullptr && fd_ >= 0 && children.size() >= 2 && depth < 8) {
+                thread_local std::vector<uint8_t> tl_scan_run_bufs[8];
+                std::vector<uint8_t>& run_buf = tl_scan_run_bufs[depth];
+                size_t ci = 0;
+                const size_t nc = children.size();
+                while (ci < nc) {
+                    const uint32_t p0 = children[ci];
+                    uint32_t p_last = p0;
+                    size_t run = 1;
+                    while (ci + run < nc) {
+                        const uint32_t nxt = children[ci + run];
+                        if (nxt > p_last && (nxt - p_last) <= 3U && (nxt - p0 + 1U) <= 64U) {
+                            p_last = nxt;
+                            ++run;
+                        } else {
+                            break;
+                        }
+                    }
+                    const uint32_t span = p_last - p0 + 1U;
+                    if (run >= 2 && p0 >= 1 && p_last <= page_count_) {
+                        const size_t total_b = static_cast<size_t>(span) * static_cast<size_t>(page_size_);
+                        const size_t off = static_cast<size_t>(p0 - 1) * static_cast<size_t>(page_size_);
+                        if (off + total_b <= file_size_) {
+                            if (run_buf.size() < total_b) run_buf.resize(total_b);
+                            size_t got = 0;
+                            bool read_ok = true;
+                            while (got < total_b) {
+                                const ssize_t r = ::pread(
+                                    fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
+                                if (r > 0) got += static_cast<size_t>(r);
+                                else if (r < 0 && errno == EINTR) continue;
+                                else { read_ok = false; break; }
+                            }
+                            if (!read_ok) return false;
+                            for (size_t k = 0; k < run; ++k) {
+                                const uint32_t cpg = children[ci + k];
+                                const uint8_t* cbuf =
+                                    run_buf.data() + static_cast<size_t>(cpg - p0) * static_cast<size_t>(page_size_);
+                                const uint32_t chdr = (cpg == 1) ? 100U : 0U;
+                                if (chdr + 8 > usable_size_) return false;
+                                if (cbuf[chdr] == 0x0D) {
+                                    if (!scan_table_leaf_buf(cbuf, cpg, fn, max_col_needed, overflow_buf, vals, stopped)) {
+                                        return false;
+                                    }
+                                    if (stopped) return true;
+                                } else {
+                                    if (!scan_table_page(cpg, depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
+                                        return false;
+                                    }
+                                    if (stopped) return true;
+                                }
+                            }
+                            ci += run;
+                            continue;
+                        }
+                    }
+                    if (!scan_table_page(children[ci], depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
+                        return false;
+                    }
+                    if (stopped) return true;
+                    ++ci;
+                }
+                return true;
+            }
+#endif
             for (uint32_t child : children) {
                 if (!scan_table_page(child, depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
                     return false;
@@ -1031,34 +979,525 @@ private:
             return true;
         }
         if (ptype == 0x0D) {
-            if (hdr + 8 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
             std::vector<uint8_t> leaf_copy;
             if (data_ == nullptr) {
                 leaf_copy.assign(pg, pg + page_size_);
                 pg = leaf_copy.data();
             }
-            const uint8_t* ptrs = pg + hdr + 8;
-            const uint8_t* pend = pg + usable_size_;
-            for (uint16_t i = 0; i < n_cells; ++i) {
-                const uint32_t coff = read_be16(ptrs + i * 2);
+            return scan_table_leaf_buf(pg, pgno, fn, max_col_needed, overflow_buf, vals, stopped);
+        }
+        return false;
+    }
+
+    template <typename Tag, typename Fn>
+    [[nodiscard]] bool lookup_table_rowids_leaf_buf(
+        const uint8_t* leaf_pg,
+        uint32_t pgno,
+        const std::pair<int64_t, Tag>* sorted_items,
+        size_t lo_item,
+        size_t hi_item,
+        Fn& fn,
+        int max_col_needed,
+        std::vector<uint8_t>& overflow_buf,
+        FastCellBuf& vals) const {
+        const uint32_t leaf_hdr = (pgno == 1) ? 100U : 0U;
+        if (leaf_hdr + 8 > usable_size_) return false;
+        const uint16_t leaf_ncells = read_be16(leaf_pg + leaf_hdr + 3);
+        if (leaf_hdr + 8 + static_cast<uint32_t>(leaf_ncells) * 2 > usable_size_) return false;
+        if (leaf_ncells == 0) return true;
+
+        const uint8_t* ptrs = leaf_pg + leaf_hdr + 8;
+        const uint8_t* pend = leaf_pg + usable_size_;
+        const uint32_t max_local = usable_size_ - 35U;
+
+        uint32_t cursor = 0;
+        {
+            const int64_t first_rid = sorted_items[lo_item].first;
+            uint32_t lo = 0, hi = leaf_ncells;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                const uint32_t coff = read_be16(ptrs + mid * 2U);
                 if (coff + 2U > usable_size_) return false;
-                const uint8_t* p = pg + coff;
+                const uint8_t* p = leaf_pg + coff;
                 uint64_t psz = 0, rid_u = 0;
                 if (!read_varint_adv(p, pend, psz) || !read_varint_adv(p, pend, rid_u)) return false;
+                if (static_cast<int64_t>(rid_u) < first_rid) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            cursor = lo;
+        }
+
+        size_t idx = lo_item;
+        while (idx < hi_item && cursor < leaf_ncells) {
+            const int64_t want = sorted_items[idx].first;
+            uint32_t hit_pos = leaf_ncells;
+            const uint8_t* hit_p = nullptr;
+            uint64_t hit_psz = 0;
+
+            const uint32_t coff = read_be16(ptrs + cursor * 2U);
+            if (coff + 2U > usable_size_) return false;
+            const uint8_t* p = leaf_pg + coff;
+            uint64_t psz = 0, rid_u = 0;
+            if (!read_varint_adv(p, pend, psz) || !read_varint_adv(p, pend, rid_u)) return false;
+            const int64_t crid = static_cast<int64_t>(rid_u);
+            if (crid == want) {
+                hit_pos = cursor;
+                hit_p = p;
+                hit_psz = psz;
+            } else if (crid < want) {
+                uint32_t lo = cursor + 1U, hi = leaf_ncells;
+                if (lo < hi) {
+                    const uint32_t coff2 = read_be16(ptrs + lo * 2U);
+                    if (coff2 + 2U > usable_size_) return false;
+                    const uint8_t* p2 = leaf_pg + coff2;
+                    uint64_t psz2 = 0, rid2_u = 0;
+                    if (!read_varint_adv(p2, pend, psz2) || !read_varint_adv(p2, pend, rid2_u)) return false;
+                    if (static_cast<int64_t>(rid2_u) == want) {
+                        hit_pos = lo;
+                        hit_p = p2;
+                        hit_psz = psz2;
+                    } else if (static_cast<int64_t>(rid2_u) < want) {
+                        lo = lo + 1U;
+                        while (lo < hi) {
+                            const uint32_t mid = lo + ((hi - lo) >> 1);
+                            const uint32_t cm = read_be16(ptrs + mid * 2U);
+                            if (cm + 2U > usable_size_) return false;
+                            const uint8_t* pm = leaf_pg + cm;
+                            uint64_t pszm = 0, ridm_u = 0;
+                            if (!read_varint_adv(pm, pend, pszm) || !read_varint_adv(pm, pend, ridm_u)) return false;
+                            const int64_t rm = static_cast<int64_t>(ridm_u);
+                            if (rm < want) {
+                                lo = mid + 1U;
+                            } else if (rm > want) {
+                                hi = mid;
+                            } else {
+                                hit_pos = mid;
+                                hit_p = pm;
+                                hit_psz = pszm;
+                                break;
+                            }
+                        }
+                        if (hit_pos == leaf_ncells) cursor = lo;
+                    } else {
+                        cursor = lo;
+                    }
+                } else {
+                    cursor = leaf_ncells;
+                }
+            }
+
+            if (hit_pos < leaf_ncells) {
                 const uint8_t* rec = nullptr;
                 uint32_t rec_len = 0;
-                if (!extract_payload(p, pend, psz, /*is_index=*/false, overflow_buf, rec, rec_len)) {
+                if (hit_psz <= max_local) [[likely]] {
+                    if (hit_p + hit_psz > pend) return false;
+                    rec = hit_p;
+                    rec_len = static_cast<uint32_t>(hit_psz);
+                } else if (!extract_payload(hit_p, pend, hit_psz, /*is_index=*/false, overflow_buf, rec, rec_len)) {
                     return false;
                 }
                 if (!decode_record(rec, rec_len, vals, max_col_needed)) return false;
-                if (!fn(static_cast<int64_t>(rid_u), vals.data(), static_cast<int>(vals.size()))) {
-                    stopped = true;
-                    return true;
+                do {
+                    fn(want, sorted_items[idx].second, vals.data(), static_cast<int>(vals.size()));
+                    ++idx;
+                } while (idx < hi_item && sorted_items[idx].first == want);
+                cursor = hit_pos + 1U;
+            } else {
+                ++idx;
+            }
+        }
+        return true;
+    }
+
+    template <typename Tag, typename Fn>
+    [[nodiscard]] bool lookup_table_rowids_page(
+        uint32_t pgno,
+        int depth,
+        const std::pair<int64_t, Tag>* sorted_items,
+        size_t lo_item,
+        size_t hi_item,
+        Fn& fn,
+        int max_col_needed,
+        std::vector<uint8_t>& overflow_buf,
+        FastCellBuf& vals) const {
+        if (lo_item >= hi_item) return true;
+        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
+        const uint8_t* pg = page_ptr(pgno);
+        if (!pg) return false;
+        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
+        if (hdr + 8 > usable_size_) return false;
+        const uint8_t ptype = pg[hdr];
+        const uint16_t n_cells = read_be16(pg + hdr + 3);
+
+        if (ptype == 0x0D) {
+            std::vector<uint8_t> leaf_copy;
+            if (data_ == nullptr) {
+                leaf_copy.assign(pg, pg + page_size_);
+                pg = leaf_copy.data();
+            }
+            return lookup_table_rowids_leaf_buf(
+                pg, pgno, sorted_items, lo_item, hi_item, fn, max_col_needed, overflow_buf, vals);
+        }
+        if (ptype != 0x05) return false;
+        if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
+        const uint8_t* ptrs = pg + hdr + 12;
+        const uint8_t* pend = pg + usable_size_;
+
+        struct ChildJob {
+            uint32_t child_pg;
+            size_t sub_lo;
+            size_t sub_hi;
+        };
+        std::vector<ChildJob> jobs;
+        jobs.reserve(std::min<size_t>(static_cast<size_t>(n_cells) + 1U, hi_item - lo_item));
+
+        size_t cur = lo_item;
+        uint32_t cell_lo = 0;
+        while (cur < hi_item) {
+            const int64_t want = sorted_items[cur].first;
+            uint32_t lo = cell_lo, hi = n_cells;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                const uint32_t coff = read_be16(ptrs + mid * 2U);
+                if (coff + 5U > usable_size_) return false;
+                uint64_t key_u = 0;
+                if (!read_varint(pg + coff + 4, pend, key_u)) return false;
+                if (want <= static_cast<int64_t>(key_u)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
                 }
+            }
+            if (lo < n_cells) {
+                const uint32_t coff = read_be16(ptrs + lo * 2U);
+                if (coff + 5U > usable_size_) return false;
+                const uint32_t cpg = read_be32(pg + coff);
+                uint64_t sep_u = 0;
+                if (!read_varint(pg + coff + 4, pend, sep_u)) return false;
+                const int64_t sep_key = static_cast<int64_t>(sep_u);
+                size_t sub_end = cur + 1;
+                while (sub_end < hi_item && sorted_items[sub_end].first <= sep_key) {
+                    ++sub_end;
+                }
+                jobs.push_back(ChildJob{cpg, cur, sub_end});
+                cur = sub_end;
+                cell_lo = lo + 1;
+            } else {
+                const uint32_t rchild = read_be32(pg + hdr + 8);
+                jobs.push_back(ChildJob{rchild, cur, hi_item});
+                break;
+            }
+        }
+
+#if !defined(_WIN32)
+        // Coalesce strictly contiguous ascending leaf-page runs (nxt == p_last + 1, up to 32 pages = 128 KB)
+        // into one ::pread()! Never bridge gaps (>1 page) because 10Hz subsampled queries skip alternate
+        // 20Hz frames and gap-bridging would double memory bandwidth across 48 threads.
+        if (data_ == nullptr && fd_ >= 0 && jobs.size() >= 2 && depth < 8) {
+            thread_local std::vector<uint8_t> tl_rowid_run_bufs[8];
+            std::vector<uint8_t>& run_buf = tl_rowid_run_bufs[depth];
+            size_t ji = 0;
+            const size_t nj = jobs.size();
+            while (ji < nj) {
+                const uint32_t p0 = jobs[ji].child_pg;
+                uint32_t p_last = p0;
+                size_t run = 1;
+                while (ji + run < nj) {
+                    const uint32_t nxt = jobs[ji + run].child_pg;
+                    if (nxt == p_last + 1U && run < 32U) {
+                        p_last = nxt;
+                        ++run;
+                    } else {
+                        break;
+                    }
+                }
+                if (run >= 2 && p0 >= 1 && p_last <= page_count_) {
+                    const size_t total_b = run * static_cast<size_t>(page_size_);
+                    const size_t off = static_cast<size_t>(p0 - 1) * static_cast<size_t>(page_size_);
+                    if (off + total_b <= file_size_) {
+                        if (run_buf.size() < total_b) run_buf.resize(total_b);
+                        size_t got = 0;
+                        bool read_ok = true;
+                        while (got < total_b) {
+                            const ssize_t r = ::pread(
+                                fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
+                            if (r > 0) got += static_cast<size_t>(r);
+                            else if (r < 0 && errno == EINTR) continue;
+                            else { read_ok = false; break; }
+                        }
+                        if (!read_ok) return false;
+                        for (size_t k = 0; k < run; ++k) {
+                            const auto& jb = jobs[ji + k];
+                            const uint8_t* cbuf =
+                                run_buf.data() + k * static_cast<size_t>(page_size_);
+                            const uint32_t chdr = (jb.child_pg == 1) ? 100U : 0U;
+                            if (chdr + 8 > usable_size_) return false;
+                            if (cbuf[chdr] == 0x0D) {
+                                if (!lookup_table_rowids_leaf_buf(
+                                        cbuf, jb.child_pg, sorted_items, jb.sub_lo, jb.sub_hi,
+                                        fn, max_col_needed, overflow_buf, vals)) {
+                                    return false;
+                                }
+                            } else {
+                                if (!lookup_table_rowids_page(
+                                        jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
+                                        fn, max_col_needed, overflow_buf, vals)) {
+                                    return false;
+                                }
+                            }
+                        }
+                        ji += run;
+                        continue;
+                    }
+                }
+                const auto& jb = jobs[ji];
+                if (!lookup_table_rowids_page(
+                        jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
+                        fn, max_col_needed, overflow_buf, vals)) {
+                    return false;
+                }
+                ++ji;
             }
             return true;
         }
-        return false;
+#endif
+        for (const auto& jb : jobs) {
+            if (!lookup_table_rowids_page(
+                    jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
+                    fn, max_col_needed, overflow_buf, vals)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static inline int compare_key_to_token16(const SqliteCellVal& k, const Token16& target) noexcept {
+        if (k.kind != SqliteCellVal::Kind::Blob) {
+            return -1;
+        }
+        uint8_t tb[16];
+        const uint32_t tlen = target.to_bytes(tb);
+        const uint32_t min_len = std::min(k.len, tlen);
+        if (min_len > 0) {
+            const int c = std::memcmp(k.ptr, tb, min_len);
+            if (c != 0) return c;
+        }
+        if (k.len < tlen) return -1;
+        if (k.len > tlen) return 1;
+        return 0;
+    }
+
+    template <typename Tag, typename Fn>
+    [[nodiscard]] bool lookup_index_blobs_leaf_buf(
+        const uint8_t* pg,
+        uint32_t pgno,
+        const std::pair<Token16, Tag>* sorted_keys,
+        size_t lo_item,
+        size_t hi_item,
+        Fn& fn,
+        std::vector<uint8_t>& overflow_buf,
+        FastCellBuf& vals) const {
+        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
+        if (hdr + 8 > usable_size_) return false;
+        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        if (hdr + 8 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
+        if (n_cells == 0) return true;
+        const uint8_t* ptrs = pg + hdr + 8;
+        const uint8_t* pend = pg + usable_size_;
+        const uint32_t max_local = ((usable_size_ - 12U) * 64U) / 255U - 23U;
+
+        auto decode_leaf = [&](uint32_t ci) -> bool {
+            const uint32_t coff = read_be16(ptrs + ci * 2U);
+            if (coff + 2U > usable_size_) return false;
+            const uint8_t* p = pg + coff;
+            uint64_t psz = 0;
+            if (!read_varint_adv(p, pend, psz)) return false;
+            const uint8_t* rec = nullptr;
+            uint32_t rec_len = 0;
+            if (psz <= max_local) [[likely]] {
+                if (p + psz > pend) return false;
+                rec = p;
+                rec_len = static_cast<uint32_t>(psz);
+            } else if (!extract_payload(p, pend, psz, /*is_index=*/true, overflow_buf, rec, rec_len)) {
+                return false;
+            }
+            return decode_record(rec, rec_len, vals, -1) && vals.size() >= 2;
+        };
+
+        uint32_t cell_lo = 0;
+        size_t idx = lo_item;
+        while (idx < hi_item && cell_lo < n_cells) {
+            const Token16& want = sorted_keys[idx].first;
+            size_t eq_end = idx + 1;
+            while (eq_end < hi_item && sorted_keys[eq_end].first == want) ++eq_end;
+
+            uint32_t lo = cell_lo, hi = n_cells;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                if (!decode_leaf(mid)) return false;
+                if (compare_key_to_token16(vals[0], want) < 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            uint32_t scan = lo;
+            while (scan < n_cells) {
+                if (!decode_leaf(scan)) return false;
+                const int cmp = compare_key_to_token16(vals[0], want);
+                if (cmp > 0) break;
+                if (cmp == 0) {
+                    const auto& rid_val = vals.back();
+                    if (rid_val.kind != SqliteCellVal::Kind::Int) return false;
+                    for (size_t j = idx; j < eq_end; ++j) {
+                        fn(rid_val.i, sorted_keys[j].second);
+                    }
+                }
+                ++scan;
+            }
+            cell_lo = scan;
+            idx = eq_end;
+        }
+        return true;
+    }
+
+    template <typename Tag, typename Fn>
+    [[nodiscard]] bool lookup_index_blobs_page(
+        uint32_t pgno,
+        int depth,
+        const std::pair<Token16, Tag>* sorted_keys,
+        size_t lo_item,
+        size_t hi_item,
+        Fn& fn,
+        std::vector<uint8_t>& overflow_buf,
+        FastCellBuf& vals) const {
+        if (lo_item >= hi_item) return true;
+        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
+        const uint8_t* pg = page_ptr(pgno);
+        if (!pg) return false;
+        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
+        if (hdr + 8 > usable_size_) return false;
+        const uint8_t ptype = pg[hdr];
+        const uint16_t n_cells = read_be16(pg + hdr + 3);
+
+        if (ptype == 0x0A) {
+            std::vector<uint8_t> leaf_copy;
+            if (data_ == nullptr) {
+                leaf_copy.assign(pg, pg + page_size_);
+                pg = leaf_copy.data();
+            }
+            return lookup_index_blobs_leaf_buf(pg, pgno, sorted_keys, lo_item, hi_item, fn, overflow_buf, vals);
+        }
+        if (ptype != 0x02) return false;
+        if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
+
+        if (data_ == nullptr && depth < 16) {
+            thread_local std::vector<uint8_t> tl_idx_int_bufs[16];
+            auto& ibuf = tl_idx_int_bufs[depth];
+            ibuf.assign(pg, pg + page_size_);
+            pg = ibuf.data();
+        }
+        const uint8_t* ptrs = pg + hdr + 12;
+        const uint8_t* pend = pg + usable_size_;
+        const uint32_t max_local = ((usable_size_ - 12U) * 64U) / 255U - 23U;
+
+        auto decode_int_cell = [&](uint32_t ci, uint32_t& out_left) -> bool {
+            const uint32_t coff = read_be16(ptrs + ci * 2U);
+            if (coff + 5U > usable_size_) return false;
+            const uint8_t* p = pg + coff;
+            out_left = read_be32(p);
+            p += 4;
+            uint64_t psz = 0;
+            if (!read_varint_adv(p, pend, psz)) return false;
+            const uint8_t* rec = nullptr;
+            uint32_t rec_len = 0;
+            if (psz <= max_local) [[likely]] {
+                if (p + psz > pend) return false;
+                rec = p;
+                rec_len = static_cast<uint32_t>(psz);
+            } else if (!extract_payload(p, pend, psz, /*is_index=*/true, overflow_buf, rec, rec_len)) {
+                return false;
+            }
+            return decode_record(rec, rec_len, vals, -1) && vals.size() >= 2;
+        };
+
+        size_t cur = lo_item;
+        uint32_t cell_lo = 0;
+        while (cur < hi_item) {
+            const Token16& want = sorted_keys[cur].first;
+            uint32_t lo = cell_lo, hi = n_cells;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                uint32_t dummy = 0;
+                if (!decode_int_cell(mid, dummy)) return false;
+                if (compare_key_to_token16(vals[0], want) < 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < n_cells) {
+                uint32_t left_child = 0;
+                if (!decode_int_cell(lo, left_child)) return false;
+                const auto rid_val = vals.back();
+                const bool sep_is_blob = (vals[0].kind == SqliteCellVal::Kind::Blob);
+                Token16 sep_tok{};
+                const bool sep_is_tok16 = sep_is_blob && Token16::try_from_blob(vals[0].ptr, vals[0].len, sep_tok);
+                std::string sep_blob_fallback;
+                if (sep_is_blob && !sep_is_tok16) {
+                    sep_blob_fallback.assign(reinterpret_cast<const char*>(vals[0].ptr), vals[0].len);
+                }
+                auto cmp_sep = [&](const Token16& q) noexcept -> int {
+                    if (!sep_is_blob) return -1;
+                    if (sep_is_tok16) return sep_tok.compare_bytes(q);
+                    uint8_t qb[16];
+                    const uint32_t qlen = q.to_bytes(qb);
+                    const size_t ml = std::min<size_t>(sep_blob_fallback.size(), qlen);
+                    if (ml > 0) {
+                        const int c = std::memcmp(sep_blob_fallback.data(), qb, ml);
+                        if (c != 0) return c;
+                    }
+                    return (sep_blob_fallback.size() < qlen) ? -1 : ((sep_blob_fallback.size() > qlen) ? 1 : 0);
+                };
+
+                size_t sub_end = cur;
+                while (sub_end < hi_item && cmp_sep(sorted_keys[sub_end].first) >= 0) {
+                    ++sub_end;
+                }
+                if (sub_end > cur) {
+                    if (!lookup_index_blobs_page(
+                            left_child, depth + 1, sorted_keys, cur, sub_end, fn, overflow_buf, vals)) {
+                        return false;
+                    }
+                }
+                size_t eq_start = sub_end;
+                while (eq_start > cur && cmp_sep(sorted_keys[eq_start - 1].first) == 0) {
+                    --eq_start;
+                }
+                if (eq_start < sub_end) {
+                    if (rid_val.kind != SqliteCellVal::Kind::Int) return false;
+                    for (size_t j = eq_start; j < sub_end; ++j) {
+                        fn(rid_val.i, sorted_keys[j].second);
+                    }
+                }
+                if (data_ == nullptr && depth >= 16) {
+                    pg = page_ptr(pgno);
+                    if (!pg) return false;
+                    ptrs = pg + hdr + 12;
+                    pend = pg + usable_size_;
+                }
+                cur = eq_start;
+                cell_lo = lo + 1;
+            } else {
+                const uint32_t rchild = read_be32(pg + hdr + 8);
+                return lookup_index_blobs_page(
+                    rchild, depth + 1, sorted_keys, cur, hi_item, fn, overflow_buf, vals);
+            }
+        }
+        return true;
     }
 
     template <typename MatchFn, typename RowFn>
@@ -1103,7 +1542,17 @@ private:
             bool fis_blob = false;
             bool ok_hdr = true;
             // Fast path for the common 1-byte header + fixed 8-byte (28) or 16-byte (44) BLOB col0/col1 layout
-            if (filter_col == 1 && rec_len >= 20U && rec[0] >= 3U && rec[0] < 128U &&
+            if (filter_col == 0 && rec_len >= 12U && rec[0] >= 2U && rec[0] < 128U &&
+                rec[1] == 28U && static_cast<uint32_t>(rec[0]) + 8U <= rec_len) [[likely]] {
+                fis_blob = true;
+                fptr = rec + rec[0];
+                flen = 8U;
+            } else if (filter_col == 0 && rec_len >= 20U && rec[0] >= 2U && rec[0] < 128U &&
+                       rec[1] == 44U && static_cast<uint32_t>(rec[0]) + 16U <= rec_len) {
+                fis_blob = true;
+                fptr = rec + rec[0];
+                flen = 16U;
+            } else if (filter_col == 1 && rec_len >= 20U && rec[0] >= 3U && rec[0] < 128U &&
                 rec[1] == 28U && rec[2] == 28U && static_cast<uint32_t>(rec[0]) + 16U <= rec_len) [[likely]] {
                 fis_blob = true;
                 fptr = rec + rec[0] + 8U;

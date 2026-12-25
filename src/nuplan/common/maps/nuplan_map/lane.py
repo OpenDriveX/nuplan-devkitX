@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import pandas as pd
 from shapely.geometry import Polygon
@@ -29,6 +29,19 @@ from nuplan.common.maps.nuplan_map.utils import get_all_rows_with_value, get_row
 
 if TYPE_CHECKING:
     from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer"})
 
 
 class NuPlanLane(Lane):

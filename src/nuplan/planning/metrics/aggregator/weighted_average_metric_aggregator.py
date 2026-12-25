@@ -4,19 +4,43 @@ import logging
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
-import pandas
 
 from nuplan._fast.config import is_fast_enabled
+from nuplan.common.utils.io_utils import safe_path_to_string
 from nuplan.common.utils.s3_utils import is_s3_path
 from nuplan.planning.metrics.aggregator.abstract_metric_aggregator import AbstractMetricAggregator
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
 
+if TYPE_CHECKING:
+    import pandas
+
 logger = logging.getLogger(__name__)
 metric_aggregator_dict_column = Dict[str, Dict[str, Any]]
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pandas":
+        import pandas
+
+        globals()["pandas"] = pandas
+        return pandas
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pandas"})
 
 
 class WeightedAverageMetricAggregator(AbstractMetricAggregator):
@@ -69,10 +93,15 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
 
         #  Aggregated metric dataframe: <scenario types, metric scores>
         self._aggregated_metric_dataframe: Optional[pandas.DataFrame] = None
+        self._aggregated_columns: Optional[Dict[str, List[Any]]] = None
 
     @property
     def aggregated_metric_dataframe(self) -> Optional[pandas.DataFrame]:
         """Return the aggregated metric dataframe."""
+        if self._aggregated_metric_dataframe is None and self._aggregated_columns is not None:
+            pandas = _get_lazy_attr("pandas")
+
+            self._aggregated_metric_dataframe = pandas.DataFrame(data=self._aggregated_columns)
         return self._aggregated_metric_dataframe
 
     @property
@@ -89,9 +118,12 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
         # The last column (bottom right) should always be the final metric score from this aggregator
         if self._aggregated_metric_dataframe is not None:
             return self._aggregated_metric_dataframe.iloc[-1, -1]  # type: ignore
-        else:
-            logger.warning('The metric not yet aggregated.')
-            return None
+        if self._aggregated_columns is not None:
+            last_col = next(reversed(self._aggregated_columns.values()), None)
+            if last_col:
+                return last_col[-1]  # type: ignore
+        logger.warning('The metric not yet aggregated.')
+        return None
 
     def _get_metric_weight(self, metric_name: str) -> float:
         """
@@ -256,6 +288,8 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
 
         scenario_metric_columns: metric_aggregator_dict_column = {}
         if is_fast_enabled():
+            pandas = _get_lazy_attr("pandas")
+
             agg_type = self._aggregator_type
             for metric_name, metric_dataframe in metric_dataframes.items():
                 raw_df = getattr(metric_dataframe, 'metric_statistics_dataframe', None)
@@ -410,13 +444,157 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
                 for column_name, value in weighted_average_dataframe_columns.items():
                     value += dataframe_columns[column_name]
         # Convert to pandas dataframe
+        pandas = _get_lazy_attr("pandas")
+
+        self._aggregated_columns = None
         self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
 
         # Save to a parquet file
         self._save_parquet(dataframe=self._aggregated_metric_dataframe, save_path=self._parquet_file)
 
+    def aggregate_from_arrow_tables(self, arrow_tables: Dict[str, Any]) -> None:
+        """Zero-pandas Arrow fast path producing a parquet file bit-identical to ``__call__``."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        planner_set = set()
+        col_cache: Dict[str, Tuple[List[Any], List[Any], List[Any], List[Any], List[Any], bool]] = {}
+        for stat_name, tbl in arrow_tables.items():
+            if tbl.num_rows == 0:
+                continue
+            names = set(tbl.column_names)
+            p_col = tbl.column("planner_name")
+            p_has_null = p_col.null_count > 0
+            p_list = p_col.to_pylist()
+            for p in p_list:
+                if p is not None:
+                    planner_set.add(p)
+            s_names = tbl.column("scenario_name").to_pylist() if "scenario_name" in names else [None] * tbl.num_rows
+            s_types = tbl.column("scenario_type").to_pylist()
+            l_names = tbl.column("log_name").to_pylist()
+            score_col = tbl.column("metric_score")
+            if score_col.null_count > 0 and (
+                pa.types.is_floating(score_col.type) or pa.types.is_integer(score_col.type)
+            ):
+                scores = [float("nan") if x is None else float(x) for x in score_col.to_pylist()]
+            else:
+                scores = score_col.to_pylist()
+            col_cache[stat_name] = (p_list, s_names, s_types, l_names, scores, p_has_null)
+
+        planner_names = sorted(planner_set)
+        metric_names_sorted = sorted(arrow_tables.keys())
+        agg_type = self._aggregator_type
+        template_columns = {
+            column: None
+            for column in ['log_name', 'planner_name', 'aggregator_type', 'scenario_type', 'num_scenarios']
+            + metric_names_sorted
+            + ['score']
+        }
+
+        weighted_average_dataframe_columns: Dict[str, List[Any]] = {}
+        for planner_name in planner_names:
+            metric_names = metric_names_sorted + ['score']
+            dataframe_columns: Dict[str, List[Any]] = {
+                'scenario': [],
+                'log_name': [],
+                'scenario_type': [],
+                'num_scenarios': [],
+                'planner_name': [],
+                'aggregator_type': [],
+            }
+            for metric_name in metric_names:
+                dataframe_columns[metric_name] = []
+
+            scenario_metric_columns: metric_aggregator_dict_column = {}
+            for metric_name in arrow_tables.keys():
+                cached = col_cache.get(metric_name)
+                if cached is None:
+                    continue
+                p_list, scen_names, scen_types, log_names, scores, p_has_null = cached
+                if len(planner_names) == 1 and not p_has_null:
+                    for scenario_name, scenario_type, log_name, score in zip(
+                        scen_names, scen_types, log_names, scores
+                    ):
+                        row_dict = scenario_metric_columns.get(scenario_name)
+                        if row_dict is None:
+                            row_dict = template_columns.copy()
+                            scenario_metric_columns[scenario_name] = row_dict
+                        row_dict['log_name'] = log_name
+                        row_dict['planner_name'] = planner_name
+                        row_dict['scenario_type'] = scenario_type
+                        row_dict['aggregator_type'] = agg_type
+                        row_dict[metric_name] = score
+                else:
+                    for p_name, scenario_name, scenario_type, log_name, score in zip(
+                        p_list, scen_names, scen_types, log_names, scores
+                    ):
+                        if p_name != planner_name:
+                            continue
+                        row_dict = scenario_metric_columns.get(scenario_name)
+                        if row_dict is None:
+                            row_dict = template_columns.copy()
+                            scenario_metric_columns[scenario_name] = row_dict
+                        row_dict['log_name'] = log_name
+                        row_dict['planner_name'] = p_name
+                        row_dict['scenario_type'] = scenario_type
+                        row_dict['aggregator_type'] = agg_type
+                        row_dict[metric_name] = score
+
+            self._compute_scenario_score(scenario_metric_columns=scenario_metric_columns)
+            scenario_type_metric_columns = self._group_scenario_type_metric(
+                scenario_metric_columns=scenario_metric_columns
+            )
+            scenario_type_final_metric_columns = self._group_final_score_metric(
+                scenario_type_metric_columns=scenario_type_metric_columns
+            )
+            scenario_metric_columns.update(scenario_type_metric_columns)
+            scenario_metric_columns.update(scenario_type_final_metric_columns)
+
+            for scenario_name, columns in scenario_metric_columns.items():
+                dataframe_columns['scenario'].append(scenario_name)
+                for key, value in columns.items():
+                    dataframe_columns[key].append(value)
+
+            if not weighted_average_dataframe_columns:
+                weighted_average_dataframe_columns.update(dataframe_columns)
+            else:
+                for column_name, value in weighted_average_dataframe_columns.items():
+                    value += dataframe_columns[column_name]
+
+        self._aggregated_columns = weighted_average_dataframe_columns
+        self._aggregated_metric_dataframe = None
+
+        if not weighted_average_dataframe_columns or is_s3_path(self._parquet_file):
+            pandas = _get_lazy_attr("pandas")
+
+            self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
+            self._save_parquet(dataframe=self._aggregated_metric_dataframe, save_path=self._parquet_file)
+            return
+
+        from nuplan._fast.arrow_nopandas import pa_f64_from_numpy, pa_str_from_seq
+        from nuplan._fast.metrics import _get_pandas_pyarrow_str_type
+
+        str_pa_type = _get_pandas_pyarrow_str_type(pa)
+        str_cols = frozenset(('scenario', 'log_name', 'scenario_type', 'planner_name', 'aggregator_type'))
+        pa_arrays = []
+        pa_names = []
+        for col_name, col_vals in weighted_average_dataframe_columns.items():
+            pa_names.append(col_name)
+            if col_name in str_cols:
+                pa_arrays.append(pa_str_from_seq(pa, col_vals, str_pa_type))
+            elif all(x is None for x in col_vals):
+                pa_arrays.append(pa.nulls(len(col_vals), type=pa.null()))
+            else:
+                pa_arrays.append(
+                    pa_f64_from_numpy(pa, [np.nan if x is None else float(x) for x in col_vals], nan_as_null=True)
+                )
+        pq.write_table(pa.Table.from_arrays(pa_arrays, names=pa_names), safe_path_to_string(self._parquet_file))
+
     def read_parquet(self) -> None:
         """Read a parquet file."""
+        pandas = _get_lazy_attr("pandas")
+
+        self._aggregated_columns = None
         self._aggregated_metric_dataframe = pandas.read_parquet(self._parquet_file)
 
     @property

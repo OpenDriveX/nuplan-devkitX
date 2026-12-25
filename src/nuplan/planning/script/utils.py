@@ -4,9 +4,8 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
-import pandas as pd
 from omegaconf import DictConfig
 
 from nuplan._fast.config import is_fast_enabled
@@ -32,6 +31,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_ROOT = os.path.expanduser('~/nuplan/dataset')
 DEFAULT_EXP_ROOT = os.path.expanduser('~/nuplan/exp')
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pd":
+        import pandas as pd
+
+        globals()["pd"] = pd
+        return pd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pd"})
 
 
 @dataclass
@@ -80,8 +100,12 @@ def save_runner_reports(reports: List[RunnerReport], output_dir: Path, report_na
             import pyarrow as pa
             import pyarrow.parquet as pq
 
+            from nuplan._fast.arrow_nopandas import pa_any_col_from_seq, pa_f64_from_numpy
+            from nuplan._fast.metrics import _get_pandas_pyarrow_str_type
+
             keys = list(report_dicts[0].keys())
             if all(len(d) == len(keys) and d.keys() == report_dicts[0].keys() for d in report_dicts):
+                str_t = _get_pandas_pyarrow_str_type(pa)
                 cols: dict = {k: [d[k] for d in report_dicts] for k in keys}
                 starts = np.asarray(cols["start_time"], dtype=np.float64)
                 ends = np.asarray(cols["end_time"], dtype=np.float64)
@@ -90,15 +114,17 @@ def save_runner_reports(reports: List[RunnerReport], output_dir: Path, report_na
                 pa_names = []
                 for k, v in cols.items():
                     if isinstance(v, np.ndarray):
-                        pa_arrays.append(pa.array(v, type=pa.float64()))
+                        pa_arrays.append(pa_f64_from_numpy(pa, v))
                     else:
-                        pa_arrays.append(pa.array(v))
+                        pa_arrays.append(pa_any_col_from_seq(pa, v, str_t))
                     pa_names.append(k)
                 pq.write_table(pa.Table.from_arrays(pa_arrays, names=pa_names), safe_path_to_string(save_path))
                 logger.info(f'Saved runner reports to {save_path}')
                 return
         except Exception:
             pass
+    pd = _get_lazy_attr("pd")
+
     df = pd.DataFrame(report_dicts)
     df['duration'] = df['end_time'] - df['start_time']
 

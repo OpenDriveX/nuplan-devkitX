@@ -81,16 +81,21 @@ def _ray_map_items(task: Task, *item_lists: Iterable[List[Any]], log_dir: Option
         len(cast(List, items)) == len(item_lists[0]) for items in item_lists  # type: ignore
     ), 'All lists must have equal size'
     fn = task.fn
+    ray_opts = {}
+    if task.num_gpus is not None:
+        ray_opts["num_gpus"] = task.num_gpus
+    if task.num_cpus is not None:
+        ray_opts["num_cpus"] = task.num_cpus
     # Wrap function in remote decorator and create ray objects
     if isinstance(fn, partial):
         _, _, pack = fn.__reduce__()  # type: ignore
         fn, _, args, _ = pack
         fn = wrap_function(fn, log_dir=log_dir)
-        remote_fn: RemoteFunction = ray.remote(fn).options(num_gpus=task.num_gpus, num_cpus=task.num_cpus)
+        remote_fn: RemoteFunction = ray.remote(fn).options(**ray_opts) if ray_opts else ray.remote(fn)
         object_ids = [remote_fn.remote(*items, **args) for items in zip(*item_lists)]
     else:
         fn = wrap_function(fn, log_dir=log_dir)
-        remote_fn = ray.remote(fn).options(num_gpus=task.num_gpus, num_cpus=task.num_cpus)
+        remote_fn = ray.remote(fn).options(**ray_opts) if ray_opts else ray.remote(fn)
         object_ids = [remote_fn.remote(*items) for items in zip(*item_lists)]
 
     # Create ordered map to track order of objects inserted in the queue

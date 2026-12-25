@@ -5,9 +5,7 @@ import pathlib
 import pickle
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Tuple
-
-import pandas
+from typing import Any, Dict, List, Optional, Tuple
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.metric_handoff import (
@@ -16,7 +14,6 @@ from nuplan._fast.metric_handoff import (
     is_parquet_handoff_active,
     publish_written_metric_parquets,
 )
-from nuplan._fast.metrics import MetricFileFastAggregator
 from nuplan.common.utils.io_utils import (
     delete_file,
     list_files_in_directory,
@@ -29,6 +26,49 @@ from nuplan.planning.metrics.metric_engine import JSON_FILE_EXTENSION
 from nuplan.planning.simulation.main_callback.abstract_main_callback import AbstractMainCallback
 
 logger = logging.getLogger(__name__)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pandas":
+        import pandas
+
+        globals()["pandas"] = pandas
+        return pandas
+    if name == "MetricFileFastAggregator":
+        from nuplan._fast.metrics import MetricFileFastAggregator
+
+        globals()["MetricFileFastAggregator"] = MetricFileFastAggregator
+        return MetricFileFastAggregator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pandas", "MetricFileFastAggregator"})
+
+
+def _concat_pa_tables_safe(tbl_list: List[Any]) -> Tuple[Any, bool]:
+    """Concatenate PyArrow tables with permissive schema promotion and pandas fallback."""
+    import pyarrow as pa
+
+    if len(tbl_list) == 1:
+        return tbl_list[0], True
+    try:
+        return pa.concat_tables(tbl_list, promote_options="permissive"), True
+    except Exception:
+        try:
+            return pa.concat_tables(tbl_list, promote=True), True
+        except Exception:
+            pandas = _get_lazy_attr("pandas")
+
+            return pandas.concat([t.to_pandas() for t in tbl_list], ignore_index=True), False
 
 
 class MetricFileCallback(AbstractMainCallback):
@@ -61,20 +101,30 @@ class MetricFileCallback(AbstractMainCallback):
 
         # Integrate scenario metric files into metric statistic files
         metrics = defaultdict(list)
-        fast_aggregator = MetricFileFastAggregator() if fast_mode else None
+        fast_aggregator: Optional[Any] = None
         pending_pa_tables: Dict[str, List[Any]] = {}
+
+        def _get_fast_aggregator() -> Any:
+            nonlocal fast_aggregator
+            if fast_aggregator is None:
+                aggregator_cls = _get_lazy_attr("MetricFileFastAggregator")
+
+                fast_aggregator = aggregator_cls()
+            return fast_aggregator
 
         # Stop if no metric path exists
         exact_mode = is_exact_math_mode()
         for scenario_metric_path in self._scenario_metric_paths:
             # If it's an dir in S3, path_exists will be False but there may be files
             s3_dir = is_s3_path(scenario_metric_path)
-            if fast_aggregator is not None and not s3_dir:
+            if fast_mode and not s3_dir:
                 dir_tables, dir_records = consume_pending_metric_handoff(scenario_metric_path)
                 for mname, tbls in dir_tables.items():
                     pending_pa_tables.setdefault(mname, []).extend(tbls)
-                for rec_batch in dir_records:
-                    fast_aggregator.add_records(rec_batch)
+                if dir_records:
+                    agg = _get_fast_aggregator()
+                    for rec_batch in dir_records:
+                        agg.add_records(rec_batch)
             if not s3_dir and not path_exists(scenario_metric_path):
                 continue
 
@@ -85,7 +135,9 @@ class MetricFileCallback(AbstractMainCallback):
             if not valid_files:
                 continue
 
-            if fast_aggregator is not None and not s3_dir:
+            if fast_mode and not s3_dir:
+                agg = _get_fast_aggregator()
+
                 def _read_local_bytes(path: pathlib.Path) -> bytes:
                     return path.read_bytes()
 
@@ -97,7 +149,7 @@ class MetricFileCallback(AbstractMainCallback):
                         for raw in io_pool.map(
                             _read_local_bytes, valid_files, chunksize=max(1, len(valid_files) // (n_io * 4))
                         ):
-                            fast_aggregator.add_records(pickle.loads(raw))
+                            agg.add_records(pickle.loads(raw))
                         # Defer unlinking until every temp file has been read, unpickled, and aggregated.
                         if self._delete_scenario_metric_files:
                             list(
@@ -107,16 +159,18 @@ class MetricFileCallback(AbstractMainCallback):
                             )
                 else:
                     for scenario_metric_file in valid_files:
-                        fast_aggregator.add_records(pickle.loads(_read_local_bytes(scenario_metric_file)))
+                        agg.add_records(pickle.loads(_read_local_bytes(scenario_metric_file)))
                     if self._delete_scenario_metric_files:
                         for scenario_metric_file in valid_files:
                             os.unlink(scenario_metric_file)
             else:
                 for scenario_metric_file in valid_files:
                     json_dataframe = read_pickle(scenario_metric_file)
-                    if fast_aggregator is not None:
-                        fast_aggregator.add_records(json_dataframe)
+                    if fast_mode:
+                        _get_fast_aggregator().add_records(json_dataframe)
                     else:
+                        pandas = _get_lazy_attr("pandas")
+
                         for dataframe in json_dataframe:
                             pandas_dataframe = pandas.DataFrame(dataframe)
                             metrics[dataframe['metric_statistics_name']].append(pandas_dataframe)
@@ -125,33 +179,36 @@ class MetricFileCallback(AbstractMainCallback):
                     if self._delete_scenario_metric_files:
                         delete_file(scenario_metric_file)
 
-        if fast_aggregator is not None:
+        if fast_mode:
             out_s3 = is_s3_path(self._metric_file_output_path)
             if not out_s3:
-                payloads = fast_aggregator.prepare_parquet_payloads()
+                payloads = fast_aggregator.prepare_parquet_payloads() if fast_aggregator is not None else []
                 if pending_pa_tables:
-                    import pyarrow as pa
-
                     payload_map: Dict[str, Tuple[Any, bool]] = {m: (p, is_pa) for m, p, is_pa in payloads}
                     for mname, tbls in pending_pa_tables.items():
-                        merged_tbl = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
+                        merged_obj, merged_is_pa = _concat_pa_tables_safe(tbls)
                         existing = payload_map.get(mname)
                         if existing is None:
-                            payload_map[mname] = (merged_tbl, True)
+                            payload_map[mname] = (merged_obj, merged_is_pa)
                         else:
                             ex_obj, ex_is_pa = existing
-                            if ex_is_pa:
-                                payload_map[mname] = (pa.concat_tables([merged_tbl, ex_obj]), True)
+                            if merged_is_pa and ex_is_pa:
+                                payload_map[mname] = _concat_pa_tables_safe([merged_obj, ex_obj])
                             else:
-                                combined_df = pandas.concat([merged_tbl.to_pandas(), ex_obj], ignore_index=True)
+                                pandas = _get_lazy_attr("pandas")
+
+                                m_df = merged_obj.to_pandas() if merged_is_pa else merged_obj
+                                e_df = ex_obj.to_pandas() if ex_is_pa else ex_obj
+                                combined_df = pandas.concat([m_df, e_df], ignore_index=True)
                                 payload_map[mname] = (combined_df, False)
                     payloads = [(m, obj, is_pa) for m, (obj, is_pa) in payload_map.items()]
                 if payloads:
                     import pyarrow.parquet as pq
 
+                    proj_cols_list = list(PROJECTED_AGG_COLUMNS)
                     proj_cols_set = set(PROJECTED_AGG_COLUMNS)
                     publish_active = is_parquet_handoff_active(self._metric_file_output_path)
-                    published_entries: Dict[str, Tuple[int, int, str, pandas.DataFrame]] = {}
+                    published_entries: Dict[str, Tuple[int, int, str, Any]] = {}
                     pub_lock = __import__("threading").Lock()
 
                     def _write_payload(item: Tuple[str, Any, bool]) -> None:
@@ -169,16 +226,17 @@ class MetricFileCallback(AbstractMainCallback):
                             if is_pa:
                                 avail = set(payload.column_names)
                                 if proj_cols_set.issubset(avail):
-                                    proj_df = payload.select(list(PROJECTED_AGG_COLUMNS)).to_pandas()
+                                    # Keep lightweight Arrow projection (zero pandas conversion/import!).
+                                    proj_tbl = payload.select(proj_cols_list)
                                     with pub_lock:
                                         published_entries[os.path.realpath(save_path)] = (
                                             st.st_mtime_ns,
                                             st.st_size,
                                             metric_name,
-                                            proj_df,
+                                            proj_tbl,
                                         )
-                            elif isinstance(payload, pandas.DataFrame) and proj_cols_set.issubset(payload.columns):
-                                proj_df = payload.loc[:, list(PROJECTED_AGG_COLUMNS)].copy()
+                            elif hasattr(payload, "columns") and proj_cols_set.issubset(payload.columns):
+                                proj_df = payload.loc[:, proj_cols_list].copy()
                                 with pub_lock:
                                     published_entries[os.path.realpath(save_path)] = (
                                         st.st_mtime_ns,
@@ -208,7 +266,9 @@ class MetricFileCallback(AbstractMainCallback):
                     if published_entries:
                         publish_written_metric_parquets(self._metric_file_output_path, published_entries)
             else:
-                finalized = fast_aggregator.finalize()
+                pandas = _get_lazy_attr("pandas")
+
+                finalized = fast_aggregator.finalize() if fast_aggregator is not None else {}
                 for mname, tbls in pending_pa_tables.items():
                     import pyarrow as pa
 
@@ -222,6 +282,8 @@ class MetricFileCallback(AbstractMainCallback):
                     save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
                     concat_pandas.to_parquet(safe_path_to_string(save_path))
         else:
+            pandas = _get_lazy_attr("pandas")
+
             for metric_statistics_name, dataframe in metrics.items():
                 save_path = self._metric_file_output_path / (metric_statistics_name + '.parquet')
                 concat_pandas = pandas.concat([*dataframe], ignore_index=True)

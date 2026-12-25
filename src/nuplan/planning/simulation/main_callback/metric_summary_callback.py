@@ -15,7 +15,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.ticker import PercentFormatter
 from tqdm import tqdm
 
-from nuplan._fast.config import is_exact_math_mode
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan.common.utils.io_utils import safe_path_to_string
 from nuplan.common.utils.s3_utils import is_s3_path
 from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
@@ -232,7 +232,7 @@ class MetricSummaryCallback(AbstractMainCallback):
         :param ax_title: Axis title.
         """
         value_categories = {key: 0.0 for key in x_range}
-        if is_exact_math_mode():
+        if is_exact_math_mode() or is_fast_enabled():
             for value in x_values:
                 if is_missing_scalar(value):
                     continue

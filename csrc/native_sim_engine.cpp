@@ -1567,6 +1567,11 @@ public:
 struct NativeIdmAgent {
     uint64_t track_lo{0};
     uint64_t track_hi{0};
+    uint64_t box_lo{0};
+    uint64_t box_hi{0};
+    int64_t initial_ts_us{0};
+    uint8_t track_nbytes{8};
+    uint8_t box_nbytes{0};
     double width{0.0};
     double length{0.0};
     double height{0.0};
@@ -1735,6 +1740,11 @@ struct NativeIdmAgent {
         NativeBoxObj b{};
         b.track_lo = track_lo;
         b.track_hi = track_hi;
+        b.box_lo = box_lo;
+        b.box_hi = box_hi;
+        b.ts_us = initial_ts_us;
+        b.track_nbytes = track_nbytes;
+        b.box_nbytes = box_nbytes;
         b.cx = cx;
         b.cy = cy;
         b.yaw = h;
@@ -1893,6 +1903,11 @@ public:
             NativeIdmAgent ag{};
             ag.track_lo = ob.track_lo;
             ag.track_hi = ob.track_hi;
+            ag.box_lo = ob.box_lo;
+            ag.box_hi = ob.box_hi;
+            ag.initial_ts_us = (ob.ts_us != 0) ? ob.ts_us : ego0.time_us;
+            ag.track_nbytes = ob.track_nbytes;
+            ag.box_nbytes = ob.box_nbytes;
             ag.width = ob.width;
             ag.length = ob.length;
             ag.height = ob.height;
@@ -3311,6 +3326,281 @@ bool run_native_simulation_single(
             static_cast<unsigned long long>(idm_mgr.prof_geos_d));
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Step-by-Step C++20 Simulator Slot for External / Custom Planners
+// ---------------------------------------------------------------------------
+struct NativeExternalSimSlotImpl {
+    bool reactive{false};
+    bool done{false};
+    size_t step{0};
+    size_t n_sim{0};
+    NativeEgoState cur_ego{};
+    NativeIdmAgentManager idm_mgr{};
+    std::vector<NativeBoxObj> cur_sim_obs;
+    NativeSimHistory hist{};
+    PlannedTrajBuf traj_buf{};
+};
+
+NativeExternalSimSlot::NativeExternalSimSlot() = default;
+NativeExternalSimSlot::~NativeExternalSimSlot() = default;
+NativeExternalSimSlot::NativeExternalSimSlot(NativeExternalSimSlot&&) noexcept = default;
+NativeExternalSimSlot& NativeExternalSimSlot::operator=(NativeExternalSimSlot&&) noexcept = default;
+void NativeExternalSimSlot::reset() noexcept { impl.reset(); }
+
+bool init_native_external_slot(
+    const NativeScenarioSpec& spec,
+    const NativeDbScenarioData& db,
+    const NativeCityMap& cmap,
+    bool math_exact,
+    NativeExternalSimSlot& slot,
+    std::string& err_out) {
+    const size_t n_frames = db.timestamps.size();
+    if (n_frames == 0 || db.expert.size() != n_frames) {
+        err_out = "Empty scenario timeline";
+        return false;
+    }
+    if (!slot.impl) {
+        slot.impl = std::make_unique<NativeExternalSimSlotImpl>();
+    }
+    auto& st = *slot.impl;
+    st.reactive = spec.idm_agents.enabled;
+    // Match StepSimulationTimeController: reached_end() is index >= n_frames - 1,
+    // so an n_frames scenario executes exactly max(0, n_frames - 1) planner steps.
+    st.n_sim = (n_frames > 0) ? (n_frames - 1) : 0;
+    st.done = (st.n_sim == 0);
+    st.step = 0;
+    st.cur_ego = db.expert[0];
+
+    st.hist.ego_states.clear();
+    st.hist.ego_states.reserve(n_frames);
+    st.hist.obs_from_db = !st.reactive;
+    st.hist.sim_obj_offsets.clear();
+    st.hist.sim_objs.clear();
+    st.cur_sim_obs.clear();
+
+    if (st.reactive) {
+        const uint32_t o0 = db.obj_offsets[0], o1 = db.obj_offsets[1];
+        st.idm_mgr.initialize(
+            spec.idm_agents, spec.vehicle, st.cur_ego,
+            db.objs.data() + o0, static_cast<size_t>(o1 - o0), cmap, math_exact);
+        st.hist.sim_obj_offsets.reserve(n_frames + 1);
+        st.hist.sim_objs.reserve(n_frames * 48);
+        st.idm_mgr.snapshot_active_obs(
+            db.objs.data() + o0, static_cast<size_t>(o1 - o0), st.cur_sim_obs);
+    }
+    return true;
+}
+
+bool get_native_external_slot_view(
+    const NativeExternalSimSlot& slot,
+    const NativeDbScenarioData& db,
+    size_t& out_step,
+    size_t& out_n_sim,
+    bool& out_done,
+    NativeEgoState& out_ego,
+    const NativeBoxObj*& out_obs_ptr,
+    size_t& out_n_obs,
+    const NativeTlEntry*& out_tl_ptr,
+    size_t& out_n_tl) noexcept {
+    if (!slot.impl) return false;
+    const auto& st = *slot.impl;
+    out_step = st.step;
+    out_n_sim = st.n_sim;
+    out_done = st.done;
+    out_ego = st.cur_ego;
+    if (st.done || st.step >= st.n_sim) {
+        out_obs_ptr = nullptr;
+        out_n_obs = 0;
+        out_tl_ptr = nullptr;
+        out_n_tl = 0;
+        return true;
+    }
+    if (st.reactive) {
+        out_obs_ptr = st.cur_sim_obs.data();
+        out_n_obs = st.cur_sim_obs.size();
+    } else {
+        const uint32_t o0 = db.obj_offsets[st.step], o1 = db.obj_offsets[st.step + 1];
+        out_obs_ptr = db.objs.data() + o0;
+        out_n_obs = static_cast<size_t>(o1 - o0);
+    }
+    const uint32_t tl0 = db.tl_offsets[st.step], tl1 = db.tl_offsets[st.step + 1];
+    out_tl_ptr = db.tl_entries.data() + tl0;
+    out_n_tl = static_cast<size_t>(tl1 - tl0);
+    return true;
+}
+
+bool get_native_external_slot_frame_obs(
+    const NativeExternalSimSlot& slot,
+    const NativeDbScenarioData& db,
+    size_t frame_idx,
+    const NativeBoxObj*& out_obs_ptr,
+    size_t& out_n_obs,
+    int64_t& out_ts_us) noexcept {
+    if (!slot.impl) return false;
+    const auto& st = *slot.impl;
+    if (frame_idx >= db.timestamps.size()) return false;
+    out_ts_us = db.timestamps[frame_idx];
+    if (!st.reactive) {
+        if (frame_idx + 1 >= db.obj_offsets.size()) return false;
+        const uint32_t o0 = db.obj_offsets[frame_idx], o1 = db.obj_offsets[frame_idx + 1];
+        out_obs_ptr = db.objs.data() + o0;
+        out_n_obs = static_cast<size_t>(o1 - o0);
+        return true;
+    }
+    // Reactive mode: frames 0 .. (recorded-1) live in st.hist.sim_objs; current active frame `st.step` lives in st.cur_sim_obs.
+    const size_t n_rec = st.hist.ego_states.size();
+    if (frame_idx < n_rec) {
+        if (frame_idx + 1 < st.hist.sim_obj_offsets.size()) {
+            const uint32_t o0 = st.hist.sim_obj_offsets[frame_idx];
+            const uint32_t o1 = st.hist.sim_obj_offsets[frame_idx + 1];
+            out_obs_ptr = st.hist.sim_objs.data() + o0;
+            out_n_obs = static_cast<size_t>(o1 - o0);
+            return true;
+        }
+        // Last recorded frame before final sentinel offset was pushed: spans [offsets[frame_idx], sim_objs.size())
+        if (frame_idx < st.hist.sim_obj_offsets.size()) {
+            const uint32_t o0 = st.hist.sim_obj_offsets[frame_idx];
+            out_obs_ptr = st.hist.sim_objs.data() + o0;
+            out_n_obs = st.hist.sim_objs.size() - static_cast<size_t>(o0);
+            return true;
+        }
+        return false;
+    }
+    if (!st.done && frame_idx == st.step) {
+        out_obs_ptr = st.cur_sim_obs.data();
+        out_n_obs = st.cur_sim_obs.size();
+        return true;
+    }
+    return false;
+}
+
+bool step_native_external_slot(
+    NativeExternalSimSlot& slot,
+    const NativeScenarioSpec& spec,
+    const NativeDbScenarioData& db,
+    const NativeCityMap& cmap,
+    bool math_exact,
+    const int64_t* t_us,
+    const double* rx,
+    const double* ry,
+    const double* rh,
+    size_t k_len,
+    std::string& err_out,
+    size_t rx_stride,
+    size_t ry_stride,
+    const double* h_unw_opt) {
+    if (!slot.impl) {
+        err_out = "Uninitialized NativeExternalSimSlot";
+        return false;
+    }
+    auto& st = *slot.impl;
+    if (st.done || st.step >= st.n_sim) {
+        return true;
+    }
+
+    // 1. Record current ego state & observation into history
+    st.hist.ego_states.push_back(st.cur_ego);
+    if (st.reactive) {
+        st.hist.sim_obj_offsets.push_back(static_cast<uint32_t>(st.hist.sim_objs.size()));
+        st.hist.sim_objs.insert(st.hist.sim_objs.end(), st.cur_sim_obs.begin(), st.cur_sim_obs.end());
+    }
+
+    // 2. Final step: record sample and finish without running controller/observations
+    if (st.step + 1 >= st.n_sim) {
+        if (st.reactive) {
+            st.hist.sim_obj_offsets.push_back(static_cast<uint32_t>(st.hist.sim_objs.size()));
+        }
+        st.step = st.n_sim;
+        st.done = true;
+        return true;
+    }
+
+    // 3. Validate & unpack planned trajectory into PlannedTrajBuf (np.unwrap-exact heading)
+    if (k_len < 2 || !t_us || !rx || !ry || !rh) {
+        err_out = "External planner returned trajectory with < 2 states";
+        return false;
+    }
+    auto& tb = st.traj_buf;
+    tb.times_us.resize(k_len);
+    tb.ra_x.resize(k_len);
+    tb.ra_y.resize(k_len);
+    tb.h_raw.resize(k_len);
+    tb.h_unw.resize(k_len);
+
+    constexpr double kExtPi = 3.14159265358979323846;
+    const size_t srx = (rx_stride == 0) ? 1 : rx_stride;
+    const size_t sry = (ry_stride == 0) ? 1 : ry_stride;
+    for (size_t i = 0; i < k_len; ++i) {
+        const double x_i = rx[i * srx];
+        const double y_i = ry[i * sry];
+        const double h_i = rh[i];
+        if (i > 0 && t_us[i] <= t_us[i - 1]) {
+            err_out = "External planner trajectory timestamps are not strictly increasing";
+            return false;
+        }
+        if (!std::isfinite(x_i) || !std::isfinite(y_i) || !std::isfinite(h_i)) {
+            err_out = "External planner trajectory contains non-finite coordinates";
+            return false;
+        }
+        tb.times_us[i] = t_us[i];
+        tb.ra_x[i] = x_i;
+        tb.ra_y[i] = y_i;
+        tb.h_raw[i] = h_i;
+        if (h_unw_opt != nullptr) {
+            tb.h_unw[i] = h_unw_opt[i];
+        } else if (i == 0) {
+            tb.h_unw[0] = h_i;
+        } else {
+            const double dd = h_i - rh[i - 1];
+            double ddmod = std::fmod(dd + kExtPi, 2.0 * kExtPi);
+            if (ddmod < 0.0) ddmod += 2.0 * kExtPi;
+            ddmod -= kExtPi;
+            if (ddmod == -kExtPi && dd > 0.0) ddmod = kExtPi;
+            tb.h_unw[i] = tb.h_unw[i - 1] + ddmod;
+        }
+    }
+    if (st.cur_ego.time_us < tb.times_us.front() || st.cur_ego.time_us > tb.times_us.back()) {
+        err_out = "Current simulation timestamp outside external planner trajectory time range";
+        return false;
+    }
+
+    // 4. Track trajectory with LQRTracker
+    double accel_cmd = 0.0, steer_rate_cmd = 0.0;
+    if (!run_lqr_track_step(
+            spec.controller, spec.vehicle, st.cur_ego, tb, math_exact, accel_cmd, steer_rate_cmd)) {
+        err_out = "LQR tracking step failed";
+        return false;
+    }
+
+    // 5. Propagate ego with KinematicBicycleModel
+    const int64_t next_t_us = db.timestamps[st.step + 1];
+    const NativeEgoState next_ego = propagate_kinematic_bicycle(
+        spec.controller, spec.vehicle, st.cur_ego, accel_cmd, steer_rate_cmd, next_t_us, math_exact);
+
+    // 6. Propagate IDMAgents (if R mode) using cur_ego, then snapshot obs for step + 1
+    if (st.reactive) {
+        const double tspan = static_cast<double>(next_t_us) * 1e-6 - static_cast<double>(st.cur_ego.time_us) * 1e-6;
+        const uint32_t ntl0 = db.tl_offsets[st.step + 1], ntl1 = db.tl_offsets[st.step + 2];
+        const uint32_t no0 = db.obj_offsets[st.step + 1], no1 = db.obj_offsets[st.step + 2];
+        st.idm_mgr.propagate_step(
+            st.cur_ego, spec.vehicle, tspan,
+            db.tl_entries.data() + ntl0, static_cast<size_t>(ntl1 - ntl0),
+            db.objs.data() + no0, static_cast<size_t>(no1 - no0),
+            cmap, false);
+        st.idm_mgr.snapshot_active_obs(
+            db.objs.data() + no0, static_cast<size_t>(no1 - no0), st.cur_sim_obs);
+    }
+
+    st.cur_ego = next_ego;
+    st.step += 1;
+    return true;
+}
+
+NativeSimHistory take_native_external_slot_history(NativeExternalSimSlot& slot) noexcept {
+    if (!slot.impl) return NativeSimHistory{};
+    return std::move(slot.impl->hist);
 }
 
 }  // namespace nuplan_fast

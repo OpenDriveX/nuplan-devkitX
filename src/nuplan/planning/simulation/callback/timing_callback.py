@@ -77,13 +77,24 @@ class TimingCallback(AbstractCallback):
             "mean_planner_step_time": np.mean(self._planner_step_duration),
         }
 
-        # Publish timings
+        # Publish timings (prefer batched dict logging for Trackio; fall back to SummaryWriter add_scalar)
         step = self._tensorboard_global_step
-        self._writer.add_scalar("simulation_elapsed_time", timings["simulation_elapsed_time"], step)
-        self._writer.add_scalar("mean_step_time", timings["mean_step_time"], step)
-        self._writer.add_scalar("max_step_time", timings["max_step_time"], step)
-        self._writer.add_scalar("max_planner_step_time", timings["max_planner_step_time"], step)
-        self._writer.add_scalar("mean_planner_step_time", timings["mean_planner_step_time"], step)
+        if hasattr(self._writer, "log_metrics") and callable(self._writer.log_metrics):
+            self._writer.log_metrics(
+                {k: float(v) for k, v in timings.items()},
+                step=step,
+            )
+        elif hasattr(self._writer, "log") and callable(self._writer.log):
+            self._writer.log(
+                {k: float(v) for k, v in timings.items()},
+                step=step,
+            )
+        else:
+            self._writer.add_scalar("simulation_elapsed_time", timings["simulation_elapsed_time"], step)
+            self._writer.add_scalar("mean_step_time", timings["mean_step_time"], step)
+            self._writer.add_scalar("max_step_time", timings["max_step_time"], step)
+            self._writer.add_scalar("max_planner_step_time", timings["max_planner_step_time"], step)
+            self._writer.add_scalar("mean_planner_step_time", timings["mean_planner_step_time"], step)
         self._tensorboard_global_step += 1
 
         # Store timings

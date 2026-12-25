@@ -16,8 +16,26 @@ def find_last_checkpoint_in_dir(group_dir: pathlib.Path, experiment_uid: pathlib
         return None
 
     checkpoints = list(last_checkpoint_dir.iterdir())
-    last_epoch = max(int(path.stem[6:]) for path in checkpoints if path.stem.startswith('epoch'))
-    return last_checkpoint_dir / f'epoch={last_epoch}.ckpt'
+    epoch_candidates: dict[int, pathlib.Path] = {}
+    for path in checkpoints:
+        if not path.is_file() or path.name.endswith(".state.pt"):
+            continue
+        if path.suffix not in (".safetensors", ".ckpt", ".pt"):
+            continue
+        if not path.stem.startswith("epoch="):
+            continue
+        epoch_token = path.stem[len("epoch=") :].split("-", 1)[0]
+        if not epoch_token.isdigit():
+            continue
+        epoch_num = int(epoch_token)
+        prev = epoch_candidates.get(epoch_num)
+        # Prefer .safetensors when both formats exist for the same epoch
+        if prev is None or (path.suffix == ".safetensors" and prev.suffix != ".safetensors"):
+            epoch_candidates[epoch_num] = path
+    if not epoch_candidates:
+        return None
+    last_epoch = max(epoch_candidates)
+    return epoch_candidates[last_epoch]
 
 
 def extract_last_checkpoint_from_experiment(output_dir: pathlib.Path, date_format: str) -> Optional[pathlib.Path]:

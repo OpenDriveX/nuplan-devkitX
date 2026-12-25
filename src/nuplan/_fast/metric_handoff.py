@@ -28,15 +28,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
-import pandas as pd
-
 _LOCK = threading.Lock()
 _ACTIVE_HANDOFF_DIRS: Dict[str, int] = {}
 _ACTIVE_PARQUET_OUT_DIRS: Dict[str, int] = {}
 _PENDING_PA_TABLES: Dict[str, Dict[str, List[Any]]] = {}
 _PENDING_RECORDS: Dict[str, List[List[Dict[str, Any]]]] = {}
-# Map resolved_output_dir -> (pid, {resolved_file_path: (mtime_ns, size, metric_name, projected_df)})
-_WRITTEN_PARQUETS: Dict[str, Tuple[int, Dict[str, Tuple[int, int, str, pd.DataFrame]]]] = {}
+# Map resolved_output_dir -> (pid, {resolved_file_path: (mtime_ns, size, metric_name, projected_df_or_pa_table)})
+_WRITTEN_PARQUETS: Dict[str, Tuple[int, Dict[str, Tuple[int, int, str, Any]]]] = {}
 
 PROJECTED_AGG_COLUMNS: Tuple[str, ...] = (
     "metric_statistics_name",
@@ -138,9 +136,9 @@ def consume_pending_metric_handoff(
 
 def publish_written_metric_parquets(
     output_dir: Path | str,
-    entries: Dict[str, Tuple[int, int, str, pd.DataFrame]],
+    entries: Dict[str, Tuple[int, int, str, Any]],
 ) -> None:
-    """Publish ``{resolved_parquet_path: (mtime_ns, size, metric_name, projected_df)}`` if handoff is active."""
+    """Publish ``{resolved_parquet_path: (mtime_ns, size, metric_name, projected_df_or_pa_table)}`` if active."""
     key = _norm_dir(output_dir)
     pid = os.getpid()
     with _LOCK:
@@ -162,8 +160,10 @@ def lookup_written_metric_parquets(
     metric_save_path: Path | str,
     challenge_files: Sequence[Path],
     projected_columns: Optional[Sequence[str]],
-) -> Optional[Dict[str, pd.DataFrame]]:
-    """Return validated projected DataFrames for ``challenge_files`` if on-disk stamps match 100%.
+    *,
+    as_arrow: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Return validated projected DataFrames (or PyArrow Tables if ``as_arrow=True``) if stamps match 100%.
 
     Returns ``None`` on any cache miss, extra/untracked file, column mismatch, or file modification
     so ``MetricAggregatorCallback`` falls back cleanly to reading parquet files from disk.
@@ -184,22 +184,30 @@ def lookup_written_metric_parquets(
     if not stamped_map:
         return None
 
-    result: Dict[str, pd.DataFrame] = {}
+    result: Dict[str, Any] = {}
     for file_path in challenge_files:
         norm_file = os.path.realpath(os.fspath(file_path))
         entry = stamped_map.get(norm_file)
         if entry is None:
             return None
-        exp_mtime, exp_size, metric_name, proj_df = entry
+        exp_mtime, exp_size, metric_name, proj_obj = entry
         try:
             st = os.stat(norm_file)
         except OSError:
             return None
         if st.st_mtime_ns != exp_mtime or st.st_size != exp_size:
             return None
-        if not req_cols.issubset(proj_df.columns):
-            return None
-        result[metric_name] = proj_df
+        is_pa = hasattr(proj_obj, "column_names") and not hasattr(proj_obj, "iloc")
+        if is_pa:
+            if not req_cols.issubset(proj_obj.column_names):
+                return None
+            result[metric_name] = proj_obj if as_arrow else proj_obj.to_pandas()
+        else:
+            if as_arrow:
+                return None
+            if not req_cols.issubset(proj_obj.columns):
+                return None
+            result[metric_name] = proj_obj
     return result
 
 

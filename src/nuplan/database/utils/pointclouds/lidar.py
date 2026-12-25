@@ -13,6 +13,44 @@ if TYPE_CHECKING:
     from matplotlib import axes
     from PIL import Image
 
+_LAZY_ATTRS = ("axes", "cm", "Image", "rainbow")
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "axes":
+        from matplotlib import axes
+
+        globals()["axes"] = axes
+        return axes
+    if name == "cm":
+        from matplotlib import cm
+
+        globals()["cm"] = cm
+        return cm
+    if name == "Image":
+        from PIL import Image
+
+        globals()["Image"] = Image
+        return Image
+    if name == "rainbow":
+        from nuplan.database.utils.plot import rainbow
+
+        globals()["rainbow"] = rainbow
+        return rainbow
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
+
 # Field name used to find lidar sweep time data in pcd files.
 PCD_TIMESTAMP_FIELD_NAME = 'time_delta'
 
@@ -293,12 +331,12 @@ class LidarPointCloud:
         color_values = 255.0 * (color_values - np.amin(color_values)) / (np.amax(color_values) - np.amin(color_values))
 
         # Rounds to ints and generate colors that will be used in the image.
-        from matplotlib import cm
-        from PIL import Image
+        cm_mod = _get_lazy_attr("cm")
+        image_mod = _get_lazy_attr("Image")
 
         points = np.int16(np.round(points[:2, :]))
         color_values = np.int16(np.round(color_values))
-        cmap = [cm.jet(i / 255, bytes=True)[:3] for i in range(256)]
+        cmap = [cm_mod.jet(i / 255, bytes=True)[:3] for i in range(256)]
 
         # Populate canvas, use maximum color_value for each bin
         render = np.tile(np.expand_dims(np.zeros(canvas_size, dtype=np.uint8), axis=2), [1, 1, 3])  # type: ignore
@@ -308,7 +346,7 @@ class LidarPointCloud:
                 color_value_array[row, col] = color_value
                 render[row, col] = cmap[color_value]
 
-        return Image.fromarray(render)
+        return image_mod.fromarray(render)
 
     def render_height(
         self,
@@ -370,10 +408,10 @@ class LidarPointCloud:
         label = self.points[-1]
         colors: Dict[int, Tuple[Any, ...]] = {}
         if id2color is None:
-            from nuplan.database.utils.plot import rainbow
+            rainbow_fn = _get_lazy_attr("rainbow")
 
             unique_label = np.unique(label)  # type: ignore
-            color_rainbow = rainbow(len(unique_label), normalized=True)
+            color_rainbow = rainbow_fn(len(unique_label), normalized=True)
             for label_id, c in zip(unique_label, color_rainbow):
                 colors[label_id] = c
         else:

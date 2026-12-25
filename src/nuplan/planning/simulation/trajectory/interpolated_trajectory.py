@@ -23,16 +23,27 @@ from nuplan.common.utils.interpolatable_state import InterpolatableState
 from nuplan.common.utils.split_state import SplitState
 from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
 
-sp_interp: Any = None
+_LAZY_ATTRS = ("sp_interp",)
 
 
 def _get_sp_interp() -> Any:
-    global sp_interp
-    if sp_interp is None:
-        import scipy.interpolate as _sp_interp
+    module_globals = globals()
+    if "sp_interp" in module_globals:
+        return module_globals["sp_interp"]
+    return __getattr__("sp_interp")
 
-        sp_interp = _sp_interp
-    return sp_interp
+
+def __getattr__(name: str) -> Any:
+    if name == "sp_interp":
+        import scipy.interpolate as sp_interp
+
+        globals()["sp_interp"] = sp_interp
+        return sp_interp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 class InterpolatedTrajectory(AbstractTrajectory):

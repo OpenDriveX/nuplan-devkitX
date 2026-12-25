@@ -20,6 +20,29 @@ from nuplan.common.actor_state.transform_state import (
 )
 from nuplan.planning.simulation.history.simulation_history import SimulationHistory
 
+_LAZY_ATTRS = ("savgol_filter",)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "savgol_filter":
+        from scipy.signal import savgol_filter
+
+        globals()["savgol_filter"] = savgol_filter
+        return savgol_filter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
+
 
 def get_rectangle_corners(
     center: StateSE2,
@@ -115,9 +138,9 @@ def approximate_derivatives(
             y, polyorder=poly_order, window_length=window_length, deriv=deriv_order, delta=dx, axis=axis
         )
     else:
-        from scipy.signal import savgol_filter
+        savgol_filter_fn = _get_lazy_attr("savgol_filter")
 
-        derivative = savgol_filter(
+        derivative = savgol_filter_fn(
             y, polyorder=poly_order, window_length=window_length, deriv=deriv_order, delta=dx, axis=axis
         )
     return derivative
@@ -225,9 +248,9 @@ def extract_ego_acceleration(
             acceleration, polyorder=poly_order, window_length=min(window_length, len(acceleration))
         )
     else:
-        from scipy.signal import savgol_filter
+        savgol_filter_fn = _get_lazy_attr("savgol_filter")
 
-        acceleration = savgol_filter(
+        acceleration = savgol_filter_fn(
             acceleration, polyorder=poly_order, window_length=min(window_length, len(acceleration))
         )
     acceleration = np.round(acceleration, decimals=decimals)

@@ -28,6 +28,19 @@ if TYPE_CHECKING:
 
 from nuplan._fast.sqlite import connect_sqlite_ro
 
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd"})
+
 _DRIVABLE_SUBLAYERS: Tuple[str, ...] = (
     "road_segments",
     "intersections",

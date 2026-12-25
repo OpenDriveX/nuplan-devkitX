@@ -7,13 +7,16 @@ import math
 import sys
 import threading
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Type
 
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
 
 from nuplan._fast.config import is_exact_math_mode
+
+if TYPE_CHECKING:
+    import pandas as pd
+
 from nuplan._fast.exact_math import exact_agent_relative_angle, exact_swept_obb_ttc_polar
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan.common.actor_state.agent import Agent
@@ -22,6 +25,27 @@ from nuplan.common.actor_state.oriented_box import OrientedBox, in_collision
 from nuplan.common.actor_state.state_representation import StateSE2
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pd":
+        import pandas as pd
+
+        globals()["pd"] = pd
+        return pd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pd"})
 
 _RAD_30 = float(np.deg2rad(30))
 _RAD_150 = float(np.deg2rad(150))
@@ -884,6 +908,8 @@ def _resolve_concat_column_dtype(type_samples: Dict[type, Any], has_missing: boo
     cached = _CONCAT_DTYPE_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    pd = _get_lazy_attr("pd")
+
     probe_dfs: List[pd.DataFrame] = []
     if has_missing:
         probe_dfs.append(pd.DataFrame({"_k": [0]}))
@@ -909,8 +935,18 @@ def _get_pandas_pyarrow_str_type(pa_mod: Any) -> Any:
     """Return the exact Arrow string type ``pd.DataFrame.to_parquet`` emits on the active pandas version."""
     global _PANDAS_PA_STR_TYPE
     if _PANDAS_PA_STR_TYPE is None:
+        pd_mod = sys.modules.get("pandas")
+        if pd_mod is not None:
+            try:
+                _PANDAS_PA_STR_TYPE = pa_mod.Table.from_pandas(pd_mod.DataFrame({"_s": ["a"]})).schema.field("_s").type
+                return _PANDAS_PA_STR_TYPE
+            except Exception:
+                pass
         try:
-            _PANDAS_PA_STR_TYPE = pa_mod.Table.from_pandas(pd.DataFrame({"_s": ["a"]})).schema.field("_s").type
+            import importlib.metadata
+
+            major = int(importlib.metadata.version("pandas").split(".", 1)[0])
+            _PANDAS_PA_STR_TYPE = pa_mod.large_string() if major >= 3 else pa_mod.string()
         except Exception:
             _PANDAS_PA_STR_TYPE = pa_mod.string()
     return _PANDAS_PA_STR_TYPE
@@ -1099,6 +1135,8 @@ class _ColumnarMetricBuffer:
         return pa.Table.from_arrays(arrays, names=names)
 
     def to_dataframe(self) -> pd.DataFrame:
+        pd = _get_lazy_attr("pd")
+
         n = self.n_rows
         series_map: Dict[str, Any] = {}
         has_missing = self.has_missing
@@ -1180,10 +1218,14 @@ class MetricFileFastAggregator:
                     buffers[metric_name] = buf
                 buf.append_row(dataframe)
             else:
+                pd = _get_lazy_attr("pd")
+
                 self._flush_buffer(metric_name)
                 self.metrics[metric_name].append(pd.DataFrame(dataframe))
 
     def finalize(self) -> Dict[str, pd.DataFrame]:
+        pd = _get_lazy_attr("pd")
+
         for metric_name in list(self._buffers.keys()):
             self._flush_buffer(metric_name)
         return {
@@ -1211,12 +1253,17 @@ class MetricFileFastAggregator:
                     continue
             if buf.n_rows > 0:
                 self.metrics[metric_name].append(buf.to_dataframe())
+            pd = _get_lazy_attr("pd")
+
             dfs = self.metrics[metric_name]
             df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
             payloads.append((metric_name, df, False))
 
-        for metric_name, dfs in self.metrics.items():
-            if metric_name not in seen and dfs:
-                df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
-                payloads.append((metric_name, df, False))
+        if self.metrics:
+            pd = _get_lazy_attr("pd")
+
+            for metric_name, dfs in self.metrics.items():
+                if metric_name not in seen and dfs:
+                    df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
+                    payloads.append((metric_name, df, False))
         return payloads

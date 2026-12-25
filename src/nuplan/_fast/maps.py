@@ -31,6 +31,32 @@ if TYPE_CHECKING:
 
     from nuplan.common.maps.maps_datatypes import VectorLayer
 
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd", "VectorLayer"})
+
 # Process-wide read-only caches used only when NUPLAN_FAST is active.
 _FAST_GPKG_DB_CACHE: Dict[Tuple[str, str], Any] = {}
 _MapFileIdent = Tuple[int, int, int, int, bytes, Optional[Tuple[int, int, int]], Optional[Tuple[int, int, int]], Optional[bytes]]
@@ -212,7 +238,7 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
             xs, ys = tr.transform(xy[:, 0], xy[:, 1])
             return np.column_stack((xs, ys))
 
-        import geopandas as gpd
+        gpd = _get_lazy_attr("gpd")
 
         new_geoms = shapely.transform(arr, _transform_xy)
         out = gdf.copy(deep=False)

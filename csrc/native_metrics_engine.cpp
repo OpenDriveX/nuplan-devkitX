@@ -1427,6 +1427,54 @@ bool compute_native_metrics_single(
         }
     }
 
+    // =========================================================================
+    // 16..18. Optional stock common_metrics (EgoMeanSpeed, EgoExpertL2Error, EgoExpertL2ErrorWithYaw)
+    // =========================================================================
+    if (mcfg.compute_mean_speed) {
+        double sum_v = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            sum_v += hist.ego_states[i].speed();
+        }
+        out.mean_speed_val = (n > 0) ? (sum_v / static_cast<double>(n)) : std::numeric_limits<double>::quiet_NaN();
+    }
+    if ((mcfg.compute_l2_error || mcfg.compute_l2_error_with_yaw) && db.expert.size() >= n) {
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+        constexpr double kM2Pi = 6.283185307179586476925286766559;
+        constexpr double kMPi = 3.1415926535897932384626433832795;
+        if (mcfg.compute_l2_error) {
+            std::vector<double> errs(n);
+            const double df = mcfg.l2_discount_factor;
+            for (size_t i = 0; i < n; ++i) {
+                double d = std::hypot(
+                    hist.ego_states[i].cx - db.expert[i].cx,
+                    hist.ego_states[i].cy - db.expert[i].cy);
+                if (df != 1.0) d *= std::pow(df, static_cast<double>(i));
+                errs[i] = d;
+            }
+            compute_within_bound_stats(errs, -kInf, kInf, out.expert_l2_error);
+        }
+        if (mcfg.compute_l2_error_with_yaw) {
+            std::vector<double> errs(n);
+            const double df = mcfg.l2_yaw_discount_factor;
+            const double hw = mcfg.l2_yaw_heading_weight;
+            for (size_t i = 0; i < n; ++i) {
+                double d = std::hypot(
+                    hist.ego_states[i].cx - db.expert[i].cx,
+                    hist.ego_states[i].cy - db.expert[i].cy);
+                if (hw != 0.0) {
+                    const double dh = hist.ego_states[i].ra_h - db.expert[i].ra_h;
+                    double pv = std::fmod(dh + kMPi, kM2Pi);
+                    if (pv < 0.0) pv += kM2Pi;
+                    pv -= kMPi;
+                    d += std::fabs(pv) * hw;
+                }
+                if (df != 1.0) d *= std::pow(df, static_cast<double>(i));
+                errs[i] = d;
+            }
+            compute_within_bound_stats(errs, -kInf, kInf, out.expert_l2_error_with_yaw);
+        }
+    }
+
     out.success = true;
     return true;
 }

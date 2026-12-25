@@ -33,6 +33,27 @@ from nuplan.planning.simulation.occupancy_map.strtree_occupancy_map import STRTr
 UniqueIDMAgents = Dict[str, IDMAgent]
 
 
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "cdist":
+        from scipy.spatial.distance import cdist
+
+        globals()["cdist"] = cdist
+        return cdist
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"cdist"})
+
+
 class IDMAgentManager:
     """IDM smart-agents manager."""
 
@@ -330,7 +351,7 @@ class IDMAgentManager:
             fast_filter_idm_agents_out_of_range(self.agents, self.agent_occupancy, ego_state, radius)
             return
 
-        from scipy.spatial.distance import cdist
+        cdist = _get_lazy_attr("cdist")
 
         agents: npt.NDArray[np.int32] = np.array([agent.to_se2().point.array for agent in self.agents.values()])
         distances = cdist(np.expand_dims(ego_state.center.point.array, axis=0), agents)

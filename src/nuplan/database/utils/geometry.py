@@ -1,9 +1,33 @@
 import math
+from typing import Any, List
 
 import numpy as np
 import numpy.typing as npt
 
 from nuplan.common.geometry.quaternion import Quaternion
+
+_LAZY_ATTRS = ("ConvexHull",)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ConvexHull":
+        from scipy.spatial import ConvexHull
+
+        globals()["ConvexHull"] = ConvexHull
+        return ConvexHull
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 def quaternion_yaw(q: Quaternion) -> float:
@@ -136,12 +160,12 @@ def minimum_bounding_rectangle(points: npt.NDArray[np.float64]) -> npt.NDArray[n
     assert points.shape[1] == 2, "Points shape: n x 2 where n>= 3."
     assert points.shape[0] >= 3, "Points shape: n x 2 where n>= 3."
 
-    from scipy.spatial import ConvexHull
+    convex_hull_cls = _get_lazy_attr("ConvexHull")
 
     pi2 = np.pi / 2.0
 
     # Get the convex hull for the points.
-    hull_points = points[ConvexHull(points).vertices]
+    hull_points = points[convex_hull_cls(points).vertices]
 
     # Calculate the angles that the edges of the convex hull make with the x-axis.
     edges = hull_points[1:] - hull_points[:-1]
