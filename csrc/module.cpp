@@ -19,6 +19,7 @@
 #include "exact_ode.hpp"
 #include "geos_bridge.hpp"
 #include "native_eval.hpp"
+#include "native_features.hpp"
 #include "native_map.hpp"
 #include "sqlite_bridge.hpp"
 
@@ -1427,5 +1428,6 @@ NB_MODULE(_fast_sim_cpp, m) {
         nb::arg("num_threads") = 1,
         "Run full closed-loop evaluation batch (map preload + DB load + NR/R sim + all 15 metrics) in GIL-free C++20.");
     nuplan_fast::register_native_external_eval(m);
+    nuplan_fast::register_native_features(m);
     nuplan_fast::register_omegaconf_fast_c(m);
 }

@@ -126,6 +126,18 @@ class VectorMapFeatureBuilder(ScriptableFeatureBuilder):
     @torch.jit.unused
     def get_features_from_scenario(self, scenario: AbstractScenario) -> VectorMap:
         """Inherited, see superclass."""
+        if type(self) is VectorMapFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_vector_map
+
+            fast = fast_build_vector_map(
+                self,
+                scenario.initial_ego_state.rear_axle,
+                scenario.map_api,
+                scenario.get_route_roadblock_ids(),
+                list(scenario.get_traffic_light_status_at_iteration(0)),
+            )
+            if fast is not None:
+                return fast
         with torch.no_grad():
             ego_state = scenario.initial_ego_state
             ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
@@ -164,6 +176,20 @@ class VectorMapFeatureBuilder(ScriptableFeatureBuilder):
         self, current_input: PlannerInput, initialization: PlannerInitialization
     ) -> VectorMap:
         """Inherited, see superclass."""
+        if type(self) is VectorMapFeatureBuilder:
+            if current_input.traffic_light_data is None:
+                raise ValueError("Cannot build VectorMap feature. PlannerInput.traffic_light_data is None")
+            from nuplan._fast.feature_builders import fast_build_vector_map
+
+            fast = fast_build_vector_map(
+                self,
+                current_input.history.current_state[0].rear_axle,
+                initialization.map_api,
+                initialization.route_roadblock_ids,
+                current_input.traffic_light_data,
+            )
+            if fast is not None:
+                return fast
         with torch.no_grad():
             ego_state = current_input.history.ego_states[-1]
             ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)

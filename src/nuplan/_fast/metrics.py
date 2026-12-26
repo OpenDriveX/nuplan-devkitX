@@ -1108,13 +1108,19 @@ class _ColumnarMetricBuffer:
             if tkeys <= _SIMPLE_NONE_SET:
                 arr = pa.nulls(n, type=pa.null())
             elif tkeys <= _SIMPLE_STR_NONE_SET:
-                arr = pa.array(vals, type=str_pa_type)
+                # pandas pd.concat of 1-row DataFrames with mixed str + None produces object dtype
+                # which PyArrow serializes as pa.string(), whereas pure str uses str_pa_type.
+                arr = pa.array(vals, type=pa.string() if type(None) in tkeys else str_pa_type)
             elif tkeys <= _SIMPLE_INT_SET:
                 arr = pa.array(np.asarray(vals, dtype=np.int64), type=pa.int64())
             elif tkeys <= _SIMPLE_BOOL_SET:
                 arr = pa.array(np.asarray(vals, dtype=bool), type=pa.bool_())
             elif tkeys <= _SIMPLE_FLOAT_SET or tkeys <= _SIMPLE_FLOAT_NONE_SET or tkeys <= _SIMPLE_FLOAT_INT_SET:
                 arr = pa.array(np.asarray(vals, dtype=np.float64), type=pa.float64(), from_pandas=True)
+                if type(None) in tkeys and arr.null_count == n:
+                    # pd.concat of 1-row DataFrames with only None and NaN produces object dtype,
+                    # which PyArrow serializes as pa.null() rather than pa.float64().
+                    arr = pa.nulls(n, type=pa.null())
             elif tkeys <= _SIMPLE_LIST_NONE_SET:
                 packed = pack_list_c(vals) if pack_list_c is not None else None
                 if packed is None:

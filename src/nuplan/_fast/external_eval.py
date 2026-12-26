@@ -24,6 +24,10 @@ import logging
 import multiprocessing
 import os
 import pathlib
+import pickle
+import selectors
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -50,6 +54,7 @@ from nuplan._fast.native_eval import (
     _resolve_local_gpkg_path,
     _validate_and_split_metrics_config,
 )
+from nuplan._fast.native_map_api import get_native_backed_map_api
 from nuplan._fast.trajectory import _sync_traj_mode
 from nuplan.common.actor_state.state_representation import TimePoint
 from nuplan.common.actor_state.tracked_objects import TrackedObjects
@@ -108,6 +113,8 @@ class _NativeDetectionsTracks(DetectionsTracks):
     @tracked_objects.setter
     def tracked_objects(self, value: TrackedObjects) -> None:
         self._materialized = value
+        # Detach native C++ frame reference so C++ feature builders never read stale unmutated objects.
+        self._group = None
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, DetectionsTracks):
@@ -172,10 +179,18 @@ def _step_external_trajectory(
     if _is_standard_interpolated_trajectory(trajectory):
         if getattr(trajectory, "_fast_ego_enabled", False):
             _sync_traj_mode(trajectory)
-            t_us = np.ascontiguousarray(trajectory._fast_times_us, dtype=np.int64)
-            lin = np.ascontiguousarray(trajectory._fast_linear, dtype=np.float64)
-            h_raw = np.ascontiguousarray(trajectory._fast_heading_raw, dtype=np.float64)
-            h_unw = np.ascontiguousarray(trajectory._fast_heading_unwrapped, dtype=np.float64)
+            t_us = trajectory._fast_times_us
+            lin = trajectory._fast_linear
+            h_raw = trajectory._fast_heading_raw
+            h_unw = trajectory._fast_heading_unwrapped
+            if not (t_us.flags.c_contiguous and t_us.dtype == np.int64):
+                t_us = np.ascontiguousarray(t_us, dtype=np.int64)
+            if not (lin.flags.c_contiguous and lin.dtype == np.float64):
+                lin = np.ascontiguousarray(lin, dtype=np.float64)
+            if not (h_raw.flags.c_contiguous and h_raw.dtype == np.float64):
+                h_raw = np.ascontiguousarray(h_raw, dtype=np.float64)
+            if not (h_unw.flags.c_contiguous and h_unw.dtype == np.float64):
+                h_unw = np.ascontiguousarray(h_unw, dtype=np.float64)
             return group.step_linear(local_idx, t_us, lin, h_raw, h_unw, vp)
         sampled = trajectory.get_sampled_trajectory()
     else:
@@ -369,7 +384,18 @@ def _run_native_external_worker_batch(
 
                 try:
                     map_root, map_version, map_name = map_meta_by_gpkg[gpkg_path]
-                    map_api = get_maps_api(map_root, map_version, map_name)
+                    map_api: Any = None
+                    if (
+                        hasattr(cpp, "native_map_proximal_fids_c")
+                        and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
+                        and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
+                    ):
+                        try:
+                            map_api = get_native_backed_map_api(gpkg_path, map_root, map_version, map_name)
+                        except RuntimeError:
+                            map_api = None
+                    if map_api is None:
+                        map_api = get_maps_api(map_root, map_version, map_name)
 
                     ego_deque: deque = deque(past_egos, maxlen=hist_buf_size)
                     obs_deque: deque = deque(
@@ -1031,6 +1057,240 @@ def _write_standalone_external_pickles(
 
 
 _FORK_BATCH_STATE: Optional[Tuple[Any, ...]] = None
+_EXT_HDR = struct.Struct("<Q")
+_EXT_I32 = struct.Struct("<i")
+
+
+def _sock_send_all(sock: socket.socket, data: bytes) -> None:
+    view = memoryview(data)
+    total = 0
+    n = len(view)
+    while total < n:
+        sent = sock.send(view[total:])
+        if sent <= 0:
+            raise OSError("short write on fork CoW socket")
+        total += sent
+
+
+def _sock_recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _execute_fork_cow_batches(
+    batches: List[List[Tuple[int, Tuple[Any, ...], Any, Any, Optional[Any], float]]],
+    shared_mcfg: Dict[str, Any],
+    math_exact: bool,
+    exit_on_failure: bool,
+    map_meta_by_gpkg: Dict[str, Tuple[str, str, str]],
+    extra_metrics_arg: Optional[Tuple[Any, ...]],
+    pool_workers: int,
+    single_thread_blas: bool,
+) -> List[Tuple[Any, ...]]:
+    """Direct POSIX ``os.fork()`` + ``AF_UNIX`` work-stealing CoW pool.
+
+    Starts worker #0 on batch #0 immediately (~4 ms) while remaining workers fork in parallel,
+    eliminating Python ``ProcessPoolExecutor`` startup stalls (~1.0 s on 40 workers) and C++
+    static-map teardown TLB shootdowns on child exit.
+    """
+    n_batches = len(batches)
+    n_w = max(1, min(int(pool_workers), n_batches))
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+    pending: deque[int] = deque(range(n_w, n_batches))
+    sel = selectors.DefaultSelector()
+    pids: Dict[int, int] = {}
+    sockets_by_fd: Dict[int, socket.socket] = {}
+    inflight_by_fd: Dict[int, Optional[int]] = {}
+    recv_buf_by_fd: Dict[int, bytearray] = {}
+    results_by_bi: Dict[int, Tuple[Any, ...]] = {}
+    worker_errors: List[Tuple[str, str]] = []
+    stop_dispatch = False
+
+    try:
+        for w_idx in range(n_w):
+            p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    p_sock.close()
+                except OSError:
+                    pass
+                for s_other in sockets_by_fd.values():
+                    try:
+                        s_other.close()
+                    except OSError:
+                        pass
+                try:
+                    init_worker_process(single_thread_blas)
+                    bi = w_idx
+                    while bi >= 0:
+                        res = _run_native_external_worker_batch(
+                            batches[bi],
+                            shared_mcfg,
+                            math_exact,
+                            exit_on_failure,
+                            map_meta_by_gpkg,
+                            extra_metrics_arg,
+                        )
+                        payload = pickle.dumps(("ok", bi, res), protocol=pickle.HIGHEST_PROTOCOL)
+                        _sock_send_all(c_sock, _EXT_HDR.pack(len(payload)) + payload)
+                        hdr = _sock_recv_exact(c_sock, _EXT_I32.size)
+                        if hdr is None:
+                            break
+                        (bi,) = _EXT_I32.unpack(hdr)
+                except BaseException as exc:
+                    try:
+                        err_payload = pickle.dumps(
+                            ("err", str(exc), traceback.format_exc()),
+                            protocol=pickle.HIGHEST_PROTOCOL,
+                        )
+                        _sock_send_all(c_sock, _EXT_HDR.pack(len(err_payload)) + err_payload)
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        c_sock.close()
+                    except OSError:
+                        pass
+                    try:
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    # Never call atexit._run_exitfuncs() in a forked child: parent atexit handlers
+                    # (TemporaryDirectory, weakref.finalize, background clients) belong to the parent!
+                    os._exit(0)
+
+            c_sock.close()
+            p_fd = p_sock.fileno()
+            pids[p_fd] = pid
+            sockets_by_fd[p_fd] = p_sock
+            inflight_by_fd[p_fd] = w_idx
+            recv_buf_by_fd[p_fd] = bytearray()
+            p_sock.setblocking(False)
+            sel.register(p_sock, selectors.EVENT_READ)
+
+        while sel.get_map():
+            for key, _mask in sel.select():
+                p_sock = key.fileobj  # type: ignore[assignment]
+                p_fd = p_sock.fileno()
+                buf = recv_buf_by_fd[p_fd]
+                try:
+                    chunk = p_sock.recv(1 << 20)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    worker_errors.append((str(exc), f"Fork CoW socket read error: {exc}"))
+                    stop_dispatch = True
+                    sel.unregister(p_sock)
+                    p_sock.close()
+                    sockets_by_fd.pop(p_fd, None)
+                    continue
+
+                if not chunk:
+                    if inflight_by_fd.get(p_fd) is not None:
+                        worker_errors.append(
+                            (
+                                "Fork CoW worker exited unexpectedly",
+                                "Fork CoW worker exited unexpectedly before returning batch result",
+                            )
+                        )
+                        stop_dispatch = True
+                    sel.unregister(p_sock)
+                    p_sock.close()
+                    sockets_by_fd.pop(p_fd, None)
+                    continue
+
+                buf.extend(chunk)
+                while len(buf) >= _EXT_HDR.size:
+                    (sz,) = _EXT_HDR.unpack_from(buf, 0)
+                    if len(buf) < _EXT_HDR.size + sz:
+                        break
+                    frame = bytes(buf[_EXT_HDR.size : _EXT_HDR.size + sz])
+                    del buf[: _EXT_HDR.size + sz]
+                    msg = pickle.loads(frame)
+                    if msg[0] == "ok":
+                        _, done_bi, res = msg
+                        results_by_bi[done_bi] = res
+                        inflight_by_fd[p_fd] = None
+                        if pending and not stop_dispatch:
+                            nxt = pending.popleft()
+                            inflight_by_fd[p_fd] = nxt
+                            p_sock.setblocking(True)
+                            try:
+                                _sock_send_all(p_sock, _EXT_I32.pack(nxt))
+                            except OSError:
+                                pass
+                            p_sock.setblocking(False)
+                        else:
+                            p_sock.setblocking(True)
+                            try:
+                                _sock_send_all(p_sock, _EXT_I32.pack(-1))
+                            except OSError:
+                                pass
+                            sel.unregister(p_sock)
+                            p_sock.close()
+                            sockets_by_fd.pop(p_fd, None)
+                            break
+                    else:
+                        _, err_msg, err_tb = msg
+                        worker_errors.append((str(err_msg), str(err_tb)))
+                        inflight_by_fd[p_fd] = None
+                        stop_dispatch = True
+                        sel.unregister(p_sock)
+                        p_sock.close()
+                        sockets_by_fd.pop(p_fd, None)
+                        break
+    finally:
+        sel.close()
+        for p_sock in list(sockets_by_fd.values()):
+            try:
+                p_sock.setblocking(True)
+                _sock_send_all(p_sock, _EXT_I32.pack(-1))
+            except OSError:
+                pass
+            try:
+                p_sock.close()
+            except OSError:
+                pass
+        for pid in pids.values():
+            try:
+                _, wstatus = os.waitpid(pid, 0)
+                if wstatus != 0 and not worker_errors:
+                    if os.WIFSIGNALED(wstatus):
+                        worker_errors.append(
+                            (
+                                f"Fork CoW worker pid={pid} killed by signal {os.WTERMSIG(wstatus)}",
+                                f"Fork CoW worker pid={pid} killed by signal {os.WTERMSIG(wstatus)}",
+                            )
+                        )
+                    elif os.WIFEXITED(wstatus):
+                        worker_errors.append(
+                            (
+                                f"Fork CoW worker pid={pid} exited with status {os.WEXITSTATUS(wstatus)}",
+                                f"Fork CoW worker pid={pid} exited with status {os.WEXITSTATUS(wstatus)}",
+                            )
+                        )
+            except ChildProcessError:
+                pass
+
+    if worker_errors:
+        err_msg, err_tb = worker_errors[0]
+        if exit_on_failure and "Simulation failed" in err_msg:
+            raise RuntimeError(err_msg)
+        raise RuntimeError(f"Fork CoW native external worker failed:\n{err_tb}")
+
+    return [results_by_bi[bi] for bi in range(n_batches)]
 
 
 def _run_native_external_fork_batch_by_index(batch_idx: int) -> Tuple[Any, ...]:
@@ -1104,6 +1364,12 @@ def try_fast_execute_external_planner_runners(
     shared_extra_metrics: Optional[List[Any]] = None
     shared_msig: Optional[Tuple[Any, ...]] = None
 
+    valid_log_files: set[str] = set()
+    gpkg_cache: Dict[Tuple[str, str, str], Optional[str]] = {}
+    realpath_cache: Dict[str, str] = {}
+    mc_cache: Dict[Tuple[int, str], Tuple[Any, ...]] = {}
+    vp_cache: Dict[int, Tuple[float, ...]] = {}
+
     for orig_idx, runner in enumerate(runners):
         if type(runner) is not SimulationRunner or _has_callable_instance_override(runner):
             return None
@@ -1127,11 +1393,21 @@ def try_fast_execute_external_planner_runners(
         if type(scenario) is not NuPlanScenario or _has_callable_instance_override(scenario):
             return None
         log_file = getattr(scenario, "_log_file", None)
-        if not isinstance(log_file, str) or is_s3_path(log_file) or not os.path.isfile(log_file):
+        if not isinstance(log_file, str):
             return None
-        gpkg_path = _resolve_local_gpkg_path(scenario._map_root, scenario._map_version, scenario._map_name)
+        if log_file not in valid_log_files:
+            if is_s3_path(log_file) or not os.path.isfile(log_file):
+                return None
+            valid_log_files.add(log_file)
+        gpkg_key = (scenario._map_root, scenario._map_version, scenario._map_name)
+        gpkg_path = gpkg_cache.get(gpkg_key)
         if gpkg_path is None:
-            return None
+            if gpkg_key in gpkg_cache:
+                return None
+            gpkg_path = _resolve_local_gpkg_path(*gpkg_key)
+            gpkg_cache[gpkg_key] = gpkg_path
+            if gpkg_path is None:
+                return None
 
         time_ctrl = setup.time_controller
         if type(time_ctrl) is not StepSimulationTimeController or _has_callable_instance_override(time_ctrl):
@@ -1152,13 +1428,28 @@ def try_fast_execute_external_planner_runners(
         vp = scenario.ego_vehicle_parameters
         if motion_model._vehicle != vp or float(tracker._wheel_base) != float(vp.wheel_base):
             return None
-        q_lat = np.asarray(tracker._q_lateral, dtype=np.float64)
-        q_lon = np.asarray(tracker._q_longitudinal, dtype=np.float64)
-        r_lon = np.asarray(tracker._r_longitudinal, dtype=np.float64)
-        r_lat = np.asarray(tracker._r_lateral, dtype=np.float64)
+        q_lat = tracker._q_lateral
+        q_lon = tracker._q_longitudinal
+        r_lon = tracker._r_longitudinal
+        r_lat = tracker._r_lateral
+        if not isinstance(q_lat, np.ndarray) or q_lat.dtype != np.float64:
+            q_lat = np.asarray(q_lat, dtype=np.float64)
+        if not isinstance(q_lon, np.ndarray) or q_lon.dtype != np.float64:
+            q_lon = np.asarray(q_lon, dtype=np.float64)
+        if not isinstance(r_lon, np.ndarray) or r_lon.dtype != np.float64:
+            r_lon = np.asarray(r_lon, dtype=np.float64)
+        if not isinstance(r_lat, np.ndarray) or r_lat.dtype != np.float64:
+            r_lat = np.asarray(r_lat, dtype=np.float64)
         if q_lat.shape != (3, 3) or q_lon.shape != (1, 1) or r_lon.shape != (1, 1) or r_lat.shape != (1, 1):
             return None
-        if not np.all(q_lat - np.diag(np.diag(q_lat)) == 0.0):
+        if (
+            q_lat[0, 1] != 0.0
+            or q_lat[0, 2] != 0.0
+            or q_lat[1, 0] != 0.0
+            or q_lat[1, 2] != 0.0
+            or q_lat[2, 0] != 0.0
+            or q_lat[2, 1] != 0.0
+        ):
             return None
 
         obs = setup.observations
@@ -1199,16 +1490,37 @@ def try_fast_execute_external_planner_runners(
         cb_ok, mc = _extract_metric_callback(sim.callback)
         if not cb_ok:
             return None
-        mres = _validate_and_split_metrics_config(mc, allow_extra_metrics=True)
-        if mres is None:
-            return None
-        mcfg, save_dir, metrics_by_cls, extra_metrics = mres
-        msig = (
-            os.path.realpath(str(save_dir)) if save_dir is not None else None,
-            tuple(sorted(mcfg.items())),
-            tuple((cls, m.name, m.category, m.metric_score_unit) for cls, m in metrics_by_cls.items()),
-            tuple((type(m), m.name, m.category) for m in extra_metrics),
-        )
+        if mc is not None:
+            mc_dir_str = str(getattr(mc, "_directory", ""))
+            mc_key = (id(getattr(mc, "_metric_engine", None)), mc_dir_str)
+            cached_mc = mc_cache.get(mc_key)
+        else:
+            mc_key = (0, "")
+            cached_mc = mc_cache.get(mc_key)
+        if cached_mc is None:
+            mres = _validate_and_split_metrics_config(mc, allow_extra_metrics=True)
+            if mres is None:
+                return None
+            mcfg, save_dir, metrics_by_cls, extra_metrics = mres
+            if save_dir is not None:
+                sdir_s = str(save_dir)
+                rpath = realpath_cache.get(sdir_s)
+                if rpath is None:
+                    rpath = os.path.realpath(sdir_s)
+                    realpath_cache[sdir_s] = rpath
+            else:
+                rpath = None
+            msig = (
+                rpath,
+                tuple(sorted(mcfg.items())),
+                tuple((cls, m.name, m.category, m.metric_score_unit) for cls, m in metrics_by_cls.items()),
+                tuple((type(m), m.name, m.category) for m in extra_metrics),
+            )
+            cached_mc = (mcfg, save_dir, metrics_by_cls, extra_metrics, msig)
+            mc_cache[mc_key] = cached_mc
+        else:
+            mcfg, save_dir, metrics_by_cls, extra_metrics, msig = cached_mc
+
         if shared_msig is None:
             shared_msig = msig
             shared_mcfg = mcfg
@@ -1230,23 +1542,27 @@ def try_fast_execute_external_planner_runners(
         if hist_buf_size <= 0:
             return None
 
-        vp_tuple = (
-            float(vp.width),
-            float(vp.length),
-            float(vp.height),
-            float(vp.wheel_base),
-            float(vp.rear_axle_to_center),
-            float(vp.cog_position_from_rear_axle),
-            float(vp.front_length),
-            float(vp.rear_length),
-        )
+        vp_id = id(vp)
+        vp_tuple = vp_cache.get(vp_id)
+        if vp_tuple is None:
+            vp_tuple = (
+                float(vp.width),
+                float(vp.length),
+                float(vp.height),
+                float(vp.wheel_base),
+                float(vp.rear_axle_to_center),
+                float(vp.cog_position_from_rear_axle),
+                float(vp.front_length),
+                float(vp.rear_length),
+            )
+            vp_cache[vp_id] = vp_tuple
         ct_tuple = (
-            float(tracker._q_longitudinal[0, 0]),
-            float(tracker._r_longitudinal[0, 0]),
+            float(q_lon[0, 0]),
+            float(r_lon[0, 0]),
             float(q_lat[0, 0]),
             float(q_lat[1, 1]),
             float(q_lat[2, 2]),
-            float(tracker._r_lateral[0, 0]),
+            float(r_lat[0, 0]),
             float(tracker._discretization_time),
             int(tracker._tracking_horizon),
             float(tracker._jerk_penalty),
@@ -1298,6 +1614,66 @@ def try_fast_execute_external_planner_runners(
     math_exact = is_exact_math_mode()
     unique_gpkgs = list(map_meta_by_gpkg.keys())
     preload_fn = getattr(cpp, "preload_native_city_maps_c", None)
+
+    _pf_override = os.environ.get("NUPLAN_PRELOAD_MAP_FEATURES", "").strip().lower()
+    if _pf_override in ("0", "false", "no", "off"):
+        preload_map_features = False
+    elif _pf_override in ("1", "true", "yes", "on"):
+        preload_map_features = True
+    else:
+        _map_usage_names = frozenset(
+            {
+                "map_api",
+                "_map_api",
+                "get_proximal_map_objects",
+                "get_map_object",
+                "get_all_map_objects",
+                "get_one_map_object",
+                "is_in_layer",
+                "get_distance_to_nearest_map_object",
+                "feature_builders",
+                "_feature_builders",
+                "get_features_from_simulation",
+                "_model_loader",
+            }
+        )
+        preload_map_features = False
+        _seen_pcls: set = set()
+
+        def _cls_uses_map(cls: type) -> bool:
+            if cls in _seen_pcls:
+                return False
+            _seen_pcls.add(cls)
+            for base in cls.__mro__:
+                if base is object or base.__name__ == "AbstractPlanner":
+                    break
+                for attr in base.__dict__.values():
+                    code = getattr(attr, "__code__", None)
+                    if code is not None and _map_usage_names.intersection(code.co_names):
+                        return True
+            return False
+
+        for it in items:
+            p = it[2]
+            if hasattr(p, "_model_loader") or hasattr(p, "_feature_builders") or hasattr(p, "feature_builders"):
+                preload_map_features = True
+                break
+            if _cls_uses_map(type(p)):
+                preload_map_features = True
+                break
+            # Inspect 1-level-deep custom helper objects (e.g., self._helper.plan(init.map_api))
+            pdict = getattr(p, "__dict__", None)
+            if isinstance(pdict, dict):
+                for val in pdict.values():
+                    vcls = type(val)
+                    vmod = getattr(vcls, "__module__", "")
+                    if vmod and vmod != "builtins" and not vmod.startswith(("numpy", "torch", "scipy")):
+                        if _cls_uses_map(vcls):
+                            preload_map_features = True
+                            break
+            if preload_map_features:
+                break
+
     # Pass a tuple (never a list) through WorkerPool.map so align_size_of_arguments
     # broadcasts it as a scalar instead of trying to zip it against `batches`.
     extra_metrics_arg: Optional[Tuple[Any, ...]] = tuple(shared_extra_metrics) if shared_extra_metrics else None
@@ -1313,7 +1689,7 @@ def try_fast_execute_external_planner_runners(
 
     if is_seq or n_specs == 1 or (is_ray and bool(getattr(worker, "_local_mode", False))):
         if preload_fn is not None and len(unique_gpkgs) >= 1:
-            preload_fn(unique_gpkgs, min(len(unique_gpkgs), 4))
+            preload_fn(unique_gpkgs, min(len(unique_gpkgs), 4), preload_map_features)
         batch_results.append(
             _run_native_external_worker_batch(
                 items,
@@ -1331,7 +1707,7 @@ def try_fast_execute_external_planner_runners(
             if num_cpus is not None and num_cpus > 0:
                 n_thr = max(1, min(n_thr // max(1, int(num_cpus)), n_specs))
             if preload_fn is not None:
-                preload_fn(unique_gpkgs, max(1, min(n_thr, 16)))
+                preload_fn(unique_gpkgs, max(1, min(n_thr, 16)), preload_map_features)
             n_target_thr = min(n_specs, n_thr * 2) if n_thr >= 2 else n_thr
             batches = _build_city_db_batches(items, n_target_thr, group_by_city=False)
             if len(batches) == 1:
@@ -1504,7 +1880,7 @@ def try_fast_execute_external_planner_runners(
                             batch_results = []
                 if not batch_results:
                     if preload_fn is not None:
-                        preload_fn(unique_gpkgs, min(len(unique_gpkgs) * 4, 32))
+                        preload_fn(unique_gpkgs, min(len(unique_gpkgs) * 4, 32), preload_map_features)
                     batch_results.append(
                         _run_native_external_worker_batch(
                             items,
@@ -1534,16 +1910,23 @@ def try_fast_execute_external_planner_runners(
                 can_fork_cow = start_method == "fork" and worker._executor_inst is None
                 preloaded_cow = False
                 if can_fork_cow and preload_fn is not None:
-                    preload_fn(unique_gpkgs, max(1, min(n_w, 32)))
+                    preload_fn(unique_gpkgs, max(1, min(n_w, 32)), preload_map_features)
                     preloaded_cow = True
 
-                # 2x oversubscription provides smooth dynamic load balancing while preserving DB grouping
-                # (~1.01x DB opens vs ~1.25x at 4x) and halving IPC result transfers.
-                n_target = min(n_specs, n_w * 2) if n_w >= 2 else n_w
+                # 3x oversubscription on direct os.fork() work-stealing eliminates tail stragglers
+                # while preserving DB grouping (~1.02x DB opens).
+                use_direct_fork = (
+                    can_fork_cow
+                    and os.name == "posix"
+                    and hasattr(os, "fork")
+                    and hasattr(socket, "socketpair")
+                )
+                oversub = 3 if use_direct_fork else 2
+                n_target = min(n_specs, n_w * oversub) if n_w >= 2 else n_w
                 batches = _build_city_db_batches(items, n_target, group_by_city=(not preloaded_cow))
                 if len(batches) == 1:
                     if preload_fn is not None:
-                        preload_fn(unique_gpkgs, min(len(unique_gpkgs) * 4, 16))
+                        preload_fn(unique_gpkgs, min(len(unique_gpkgs) * 4, 16), preload_map_features)
                     batch_results.append(
                         _run_native_external_worker_batch(
                             batches[0],
@@ -1553,6 +1936,18 @@ def try_fast_execute_external_planner_runners(
                             map_meta_by_gpkg,
                             extra_metrics_arg,
                         )
+                    )
+                elif use_direct_fork:
+                    pool_workers = min(n_w, len(batches))
+                    batch_results = _execute_fork_cow_batches(
+                        batches,
+                        shared_mcfg,
+                        math_exact,
+                        exit_on_failure,
+                        map_meta_by_gpkg,
+                        extra_metrics_arg,
+                        pool_workers,
+                        plan.single_thread_blas,
                     )
                 elif can_fork_cow:
                     # Zero-copy CoW pre-fork dispatch: keep planners (including large PyTorch models

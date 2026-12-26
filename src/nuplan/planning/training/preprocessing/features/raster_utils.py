@@ -7,7 +7,17 @@ from typing import Dict, List, Tuple
 import cv2
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial.transform import Rotation as R
+
+_MAP_ALIGN_TRANSFORM = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+
+def __getattr__(name: str) -> object:
+    if name == "R":
+        from scipy.spatial.transform import Rotation as _R
+
+        globals()["R"] = _R
+        return _R
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.agent_state import AgentState
@@ -87,9 +97,8 @@ def _get_layer_coords(
     if len(geometry):
         global_transform = np.linalg.inv(agent.center.as_matrix())
 
-        # By default the map is right-oriented, this makes it top-oriented.
-        map_align_transform = R.from_euler('z', 90, degrees=True).as_matrix().astype(np.float32)
-        transform = map_align_transform @ global_transform
+        # By default the map is right-oriented, this makes it top-oriented (exact +90 deg Z rotation).
+        transform = _MAP_ALIGN_TRANSFORM @ global_transform
 
         if map_layer_geometry == 'polygon':
             _object_coords = _polygon_to_coords(geometry)

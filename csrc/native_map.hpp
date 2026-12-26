@@ -13,12 +13,34 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace nuplan_fast {
+
+// ---------------------------------------------------------------------------
+// Self-verified bivariate degree-5 Chebyshev/monomial UTM city-patch projector.
+// Matches Karney 6th-order Transverse Mercator to < 1e-10 m (verified at load
+// time on an 11x11 grid); transparently falls back to exact Karney outside bounds.
+// ---------------------------------------------------------------------------
+struct CityUtmProjector {
+    static constexpr int kDeg = 5;
+    static constexpr int kN = kDeg + 1;
+    int utm_zone{0};
+    bool utm_north{true};
+    bool valid{false};
+    double lon_min{0.0}, lon_max{0.0}, lat_min{0.0}, lat_max{0.0};
+    double lon_c{0.0}, inv_half_lon{0.0}, lat_c{0.0}, inv_half_lat{0.0};
+    double ce[kN][kN]{};  // monomial coeffs for Easting: sum_{i,j} ce[i][j] * u^i * v^j
+    double cn[kN][kN]{};  // monomial coeffs for Northing
+
+    void init_for_bounds(double min_lon, double max_lon, double min_lat, double max_lat, int zone, bool north) noexcept;
+
+    inline void project(double lon_deg, double lat_deg, double& out_e, double& out_n) const noexcept;
+};
 
 // ---------------------------------------------------------------------------
 // Compact immutable geometry primitives (UTM meters, float64)
@@ -160,7 +182,10 @@ struct NativeBvh {
 //   if lane_connector: lc_idx = edge_id - n_lanes
 struct NativeLane {
     int64_t fid{0};
+    int64_t gpkg_rowid{0};
     int64_t roadblock_fid{0};
+    int64_t left_boundary_fid{-1};
+    int64_t right_boundary_fid{-1};
     int32_t roadblock_idx{-1};
     int32_t lane_index{0};
     int32_t baseline_idx{-1};
@@ -176,8 +201,12 @@ struct NativeLane {
 
 struct NativeLaneConnector {
     int64_t fid{0};
+    int64_t gpkg_rowid{0};
     int64_t rbc_fid{0};
     int64_t poly_rowid{INT64_MAX};  // gen_lane_connectors_scaled_width_polygons rowid order
+    int64_t left_boundary_fid{-1};
+    int64_t right_boundary_fid{-1};
+    int64_t intersection_fid{-1};
     int32_t rbc_idx{-1};
     int32_t in_lane_idx{-1};   // exit_lane_fid (lane exiting INTO this LC -> LC.incoming_edges)
     int32_t out_lane_idx{-1};  // entry_lane_fid (lane this LC enters -> LC.outgoing_edges)
@@ -193,15 +222,85 @@ struct NativeLaneConnector {
 
 struct NativeRoadblock {
     int64_t fid{0};
+    int64_t gpkg_rowid{0};
+    int64_t from_rb_fid{-1};
+    int64_t to_rb_fid{-1};
+    int64_t intersection_fid{-1};
     bool is_connector{false};  // false = lane_groups_polygons, true = lane_group_connectors
     NativePolygonRef poly{};
     uint32_t edge_start{0};    // indices into rb_interior_edges (unified edge_id)
     uint32_t edge_count{0};
+    uint32_t in_rb_start{0};   // indices into rb_in_edges (roadblocks index)
+    uint32_t in_rb_count{0};
+    uint32_t out_rb_start{0};  // indices into rb_out_edges (roadblocks index)
+    uint32_t out_rb_count{0};
 };
 
 struct NativeStopLine {
     int64_t fid{0};
+    int64_t gpkg_rowid{0};
+    int32_t stop_line_type_fid{-1};
     NativePolygonRef poly{};
+};
+
+struct NativeNamedPoly {
+    int64_t fid{0};
+    int64_t gpkg_rowid{0};
+    NativePolygonRef poly{};
+};
+
+// Non-owning view into any flat polygon arena (NativeCityMap or NativeFeatureLayers)
+struct PolyArenaView {
+    const double* poly_xy{nullptr};
+    const NativeRing* rings{nullptr};
+    const NativePolyPart* parts{nullptr};
+};
+
+// Thread-safe immutable feature layers loaded lazily once per NativeCityMap
+// (boundaries, lane_connectors.geom LineStrings, crosswalks, walkways, carpark_areas, and extra BVHs).
+struct NativeFeatureLayers {
+    // Separate polygon arena for crosswalks / walkways / carpark_areas
+    std::vector<double> poly_xy;
+    std::vector<NativeRing> rings;
+    std::vector<NativePolyPart> parts;
+
+    // Separate polyline arena for boundaries and lane_connectors.geom
+    std::vector<double> line_xy;
+    std::vector<double> line_cum_s;
+    std::vector<double> line_headings;
+
+    std::vector<NativeBaseline> boundaries;
+    std::unordered_map<int64_t, uint32_t> boundary_fid_to_idx;
+
+    // O(1) boundary indices per lane / lane_connector (-1 if missing)
+    std::vector<int32_t> lane_left_bnd_idx;
+    std::vector<int32_t> lane_right_bnd_idx;
+    std::vector<int32_t> lc_left_bnd_idx;
+    std::vector<int32_t> lc_right_bnd_idx;
+
+    // lane_connectors.geom LineStrings (1-to-1 with NativeCityMap::lane_connectors)
+    std::vector<NativeBaseline> lc_geoms;
+    NativeBvh lc_geom_bvh;
+
+    // Polygon layers
+    std::vector<NativeNamedPoly> crosswalks;
+    std::vector<NativeNamedPoly> walkways;
+    std::vector<NativeNamedPoly> carpark_areas;
+    std::unordered_map<int64_t, uint32_t> cw_fid_to_idx;
+    std::unordered_map<int64_t, uint32_t> wk_fid_to_idx;
+    std::unordered_map<int64_t, uint32_t> cp_fid_to_idx;
+
+    // Extra spatial BVHs
+    NativeBvh rb_bvh;   // indices 0..num_roadblocks-1 into NativeCityMap::roadblocks
+    NativeBvh rbc_bvh;  // indices 0..(total-num_roadblocks-1); add num_roadblocks to index roadblocks
+    NativeBvh sl_bvh;   // indices into NativeCityMap::stop_lines
+    NativeBvh cw_bvh;   // indices into crosswalks
+    NativeBvh wk_bvh;   // indices into walkways
+    NativeBvh cp_bvh;   // indices into carpark_areas
+
+    [[nodiscard]] inline PolyArenaView arena_view() const noexcept {
+        return PolyArenaView{poly_xy.data(), rings.data(), parts.data()};
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -212,6 +311,7 @@ public:
     std::string gpkg_path;
     int utm_zone{0};
     bool utm_north{true};
+    CityUtmProjector utm_proj{};
 
     // Flat geometry arenas
     std::vector<double> poly_xy;       // [2 * pt]
@@ -230,12 +330,17 @@ public:
     uint32_t num_roadblocks{0};
     std::vector<NativeStopLine> stop_lines;
     std::vector<NativePolygonRef> drivable_polys;      // road_segments + intersections + generic_drivable + carpark
+    std::vector<int64_t> drivable_fids;                // matching GPKG fid per drivable polygon
     std::vector<NativePolygonRef> intersection_polys;  // intersections only
+    std::vector<int64_t> intersection_fids;
+    std::vector<int64_t> intersection_rowids;
 
     // Flat adjacency pools
     std::vector<uint32_t> lane_out_lcs;      // lc indices
     std::vector<uint32_t> lane_in_lcs;       // lc indices
     std::vector<uint32_t> rb_interior_edges; // unified edge_ids (0..n_lanes-1 = lane, n_lanes+ = lc)
+    std::vector<uint32_t> rb_in_edges;       // indices into roadblocks
+    std::vector<uint32_t> rb_out_edges;      // indices into roadblocks
     std::vector<uint32_t> lc_stop_lines;     // indices into stop_lines
 
     // Fast FID -> index lookup tables
@@ -244,6 +349,7 @@ public:
     std::unordered_map<int64_t, uint32_t> rb_fid_to_idx;
     std::unordered_map<int64_t, uint32_t> rbc_fid_to_idx;
     std::unordered_map<int64_t, uint32_t> sl_fid_to_idx;
+    std::unordered_map<int64_t, uint32_t> inter_fid_to_idx;
 
     // Spatial BVHs
     NativeBvh lane_bvh;
@@ -251,17 +357,47 @@ public:
     NativeBvh drivable_bvh;
     NativeBvh intersection_bvh;
 
+    // Thread-safe lazily loaded feature layers (boundaries, crosswalks, walkways, carparks, lc_geom, extra BVHs)
+    mutable std::once_flag feature_layers_once_;
+    mutable std::shared_ptr<const NativeFeatureLayers> feature_layers_;
+
     // Load map from GPKG file using optional parallel threads for WKB + UTM projection.
     [[nodiscard]] bool load_from_gpkg(const std::string& path, int num_threads = 1);
+
+    // Thread-safe on-demand load of extra vector feature layers (safe to call before fork() or concurrently).
+    [[nodiscard]] std::shared_ptr<const NativeFeatureLayers> ensure_feature_layers(int num_threads = 1) const;
+
+    [[nodiscard]] inline PolyArenaView arena_view() const noexcept {
+        return PolyArenaView{poly_xy.data(), rings.data(), parts.data()};
+    }
 
     // Exact WGS84 -> UTM projection (Karney 2011 6th-order, matching PROJ/pyproj to ~1e-10 m)
     static void wgs84_to_utm(double lon_deg, double lat_deg, int zone, bool north, double& out_e, double& out_n) noexcept;
     static bool parse_utm_epsg(std::string_view crs_str, int& zone, bool& north) noexcept;
 
+    // Static arena-parameterized exact geometry predicates (matching Shapely/GEOS semantics!)
+    [[nodiscard]] static bool ring_contains_strict_v(
+        const PolyArenaView& av, const NativeRing& r, double x, double y, bool& on_boundary) noexcept;
+    [[nodiscard]] static bool poly_contains_point_v(
+        const PolyArenaView& av, const NativePolygonRef& pref, double x, double y) noexcept;
+    [[nodiscard]] static double poly_distance_to_point_v(
+        const PolyArenaView& av, const NativePolygonRef& pref, double x, double y, double ub = 1e300) noexcept;
+    [[nodiscard]] static bool poly_intersects_box_v(
+        const PolyArenaView& av, const NativePolygonRef& pref,
+        double minx, double miny, double maxx, double maxy) noexcept;
+    [[nodiscard]] static bool line_intersects_box(
+        const double* xy, uint32_t pt_count, const NativeBBox& bbox,
+        double minx, double miny, double maxx, double maxy) noexcept;
+    [[nodiscard]] static double line_distance_to_point(
+        const double* xy, uint32_t pt_count, const NativeBBox& bbox,
+        double x, double y, double ub = 1e300) noexcept;
+
     // Exact geometry predicates (matching Shapely/GEOS semantics: strictly interior contains!)
     [[nodiscard]] bool ring_contains_strict(const NativeRing& r, double x, double y, bool& on_boundary) const noexcept;
     [[nodiscard]] bool poly_contains_point(const NativePolygonRef& pref, double x, double y) const noexcept;
     [[nodiscard]] double poly_distance_to_point(const NativePolygonRef& pref, double x, double y, double ub = 1e300) const noexcept;
+    [[nodiscard]] bool poly_intersects_box(
+        const NativePolygonRef& pref, double minx, double miny, double maxx, double maxy) const noexcept;
     [[nodiscard]] bool poly_intersects_linestring(const NativePolygonRef& pref, const NativeBaseline& bl) const noexcept;
     [[nodiscard]] bool poly_intersects_obb(
         const NativePolygonRef& pref, double cx, double cy, double hx, double hy, double ux, double uy) const noexcept;
@@ -299,6 +435,20 @@ public:
         return poly_contains_point(edge_poly(eid), x, y);
     }
 
+    // Static polyline queries parameterized by (bl, line_xy, line_cum_s) for baselines AND boundaries
+    [[nodiscard]] static double polyline_project_point_v(
+        const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+        double x, double y) noexcept;
+    static void polyline_interpolate_v(
+        const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+        double s, double& out_x, double& out_y) noexcept;
+    static void polyline_nearest_pose_v(
+        const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+        double x, double y, double& out_x, double& out_y, double& out_h, double& out_s) noexcept;
+    [[nodiscard]] static double polyline_curvature_at_v(
+        const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+        double s, double dist_curv = 2.0) noexcept;
+
     // Baseline path queries (matching NuPlanPolylineMapObject & route_extractor!)
     [[nodiscard]] double baseline_project_point(int32_t bl_idx, double x, double y, bool math_exact = false) const noexcept;
     void baseline_interpolate(int32_t bl_idx, double s, double& out_x, double& out_y) const noexcept;
@@ -310,5 +460,28 @@ public:
 [[nodiscard]] std::shared_ptr<const NativeCityMap> get_or_load_native_city_map(
     const std::string& gpkg_path, int num_threads = 1);
 void clear_native_city_map_cache();
+
+inline void CityUtmProjector::project(double lon_deg, double lat_deg, double& out_e, double& out_n) const noexcept {
+    if (!valid || lon_deg < lon_min || lon_deg > lon_max || lat_deg < lat_min || lat_deg > lat_max) [[unlikely]] {
+        NativeCityMap::wgs84_to_utm(lon_deg, lat_deg, utm_zone, utm_north, out_e, out_n);
+        return;
+    }
+    const double u = (lon_deg - lon_c) * inv_half_lon;
+    const double v = (lat_deg - lat_c) * inv_half_lat;
+    double e_val = 0.0;
+    double n_val = 0.0;
+    for (int i = kDeg; i >= 0; --i) {
+        double re = ce[i][kDeg];
+        double rn = cn[i][kDeg];
+        for (int j = kDeg - 1; j >= 0; --j) {
+            re = re * v + ce[i][j];
+            rn = rn * v + cn[i][j];
+        }
+        e_val = e_val * u + re;
+        n_val = n_val * u + rn;
+    }
+    out_e = e_val;
+    out_n = n_val;
+}
 
 }  // namespace nuplan_fast

@@ -95,19 +95,36 @@ class Agents(AbstractModelFeature):
         Implemented. See interface.
         Collates a list of features that each have batch size of 1.
         """
+        if len(batch) == 1 and cls is Agents and type(batch[0]) is Agents:
+            s = batch[0]
+            obj = object.__new__(Agents)
+            obj.ego = [s.ego[0]]
+            obj.agents = [s.agents[0]]
+            return obj
         return Agents(ego=[item.ego[0] for item in batch], agents=[item.agents[0] for item in batch])
 
     def to_feature_tensor(self) -> Agents:
         """Implemented. See interface."""
-        return Agents(ego=[to_tensor(ego) for ego in self.ego], agents=[to_tensor(agents) for agents in self.agents])
+        ego_t = [to_tensor(ego) for ego in self.ego]
+        agents_t = [to_tensor(agents) for agents in self.agents]
+        if type(self) is Agents:
+            obj = object.__new__(Agents)
+            obj.ego = ego_t
+            obj.agents = agents_t
+            return obj
+        return Agents(ego=ego_t, agents=agents_t)
 
     def to_device(self, device: torch.device) -> Agents:
         """Implemented. See interface."""
         non_blocking = torch.device(device).type == "cuda"
-        return Agents(
-            ego=[to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego],
-            agents=[to_tensor(agents).to(device=device, non_blocking=non_blocking) for agents in self.agents],
-        )
+        ego_d = [to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego]
+        agents_d = [to_tensor(agents).to(device=device, non_blocking=non_blocking) for agents in self.agents]
+        if type(self) is Agents:
+            obj = object.__new__(Agents)
+            obj.ego = ego_d
+            obj.agents = agents_d
+            return obj
+        return Agents(ego=ego_d, agents=agents_d)
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> Agents:

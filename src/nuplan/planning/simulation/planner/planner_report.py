@@ -19,7 +19,7 @@ class PlannerReport:
         """
         summary = {}
         for field in fields(self):
-            attr_value = getattr(self, field.name)
+            attr_value = np.asarray(getattr(self, field.name))
             # Compute summary stats for each field. They are all lists of floats, defined in PlannerReport.
             summary[f"{field.name}_mean"] = np.mean(attr_value)
             summary[f"{field.name}_median"] = np.median(attr_value)

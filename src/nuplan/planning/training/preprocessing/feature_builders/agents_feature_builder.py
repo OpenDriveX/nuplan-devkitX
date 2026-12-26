@@ -63,6 +63,12 @@ class AgentsFeatureBuilder(ScriptableFeatureBuilder):
     @torch.jit.unused
     def get_features_from_scenario(self, scenario: AbstractScenario) -> Agents:
         """Inherited, see superclass."""
+        if type(self) is AgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_scenario
+
+            fast = fast_build_agents_from_scenario(self, scenario, generic_mode=False)
+            if fast is not None:
+                return cast(Agents, fast)
         # Retrieve present/past ego states and agent boxes
         with torch.no_grad():
             anchor_ego_state = scenario.initial_ego_state
@@ -112,6 +118,12 @@ class AgentsFeatureBuilder(ScriptableFeatureBuilder):
         self, current_input: PlannerInput, initialization: PlannerInitialization
     ) -> Agents:
         """Inherited, see superclass."""
+        if type(self) is AgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_simulation
+
+            fast = fast_build_agents_from_simulation(self, current_input, generic_mode=False)
+            if fast is not None:
+                return cast(Agents, fast)
         with torch.no_grad():
             history = current_input.history
             assert isinstance(

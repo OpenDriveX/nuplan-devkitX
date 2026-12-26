@@ -164,39 +164,38 @@ class OverviewTab(BaseTab):
                     metric_aggregator_data.num_scenarios,
                 ]
 
-            # Sorted by scenario type
-            metric_aggregator_file_scenario_types: List[str] = []
-            for planner_name, values in metric_scores.items():
-                sorted_metric_scores: Dict[str, List[Any]] = dict(
-                    sorted(list(values.items()), key=lambda item: item[0])
-                )
-                # Make sure final_score is always the first when present
-                sorted_final_metric_scores: Dict[str, Any] = {}
-                if "final_score" in sorted_metric_scores:
-                    sorted_final_metric_scores[f'all ({sorted_metric_scores["final_score"][1]})'] = sorted_metric_scores[
-                        'final_score'
-                    ][0]
-                sorted_final_metric_scores.update(
-                    {
-                        f'{scenario_type} ({score[1]})': score[0]
-                        for scenario_type, score in sorted_metric_scores.items()
-                        if scenario_type != 'final_score'
-                    }
-                )
-                metric_file_scenario_types = list(sorted_final_metric_scores.keys())
-                metric_file_scenario_type_scores = list(sorted_final_metric_scores.values())
-                planner_name_columns[planner_name] += metric_file_scenario_type_scores
-                if not metric_aggregator_file_scenario_types:
-                    metric_aggregator_file_scenario_types += metric_file_scenario_types
+            # Compute unified ordered scenario types across all active planners in this file
+            scenario_type_counts: Dict[str, Any] = {}
+            for values in metric_scores.values():
+                for st_name, score_info in values.items():
+                    if st_name not in scenario_type_counts:
+                        scenario_type_counts[st_name] = score_info[1]
+
+            ordered_raw_types: List[str] = []
+            if "final_score" in scenario_type_counts:
+                ordered_raw_types.append("final_score")
+            ordered_raw_types.extend(sorted(st_name for st_name in scenario_type_counts if st_name != "final_score"))
+
+            metric_aggregator_file_scenario_types: List[str] = [
+                f'all ({scenario_type_counts[st_name]})'
+                if st_name == 'final_score'
+                else f'{st_name} ({scenario_type_counts[st_name]})'
+                for st_name in ordered_raw_types
+            ]
+
             if metric_aggregator_file_scenario_types:
                 metric_aggregator_files += [metric_file] + [''] * (len(metric_aggregator_file_scenario_types) - 1)
             scenario_types += metric_aggregator_file_scenario_types
 
-            # Fill in empty planners
+            # Align every planner column to the unified scenario types for this file
             for planner_name in planner_names:
-                if planner_name not in metric_scores:
-                    empty_scenario_scores = ['-'] * len(metric_aggregator_file_scenario_types)
-                    planner_name_columns[planner_name] += empty_scenario_scores
+                values = metric_scores.get(planner_name)
+                if values:
+                    planner_name_columns[planner_name] += [
+                        values[st_name][0] if st_name in values else '-' for st_name in ordered_raw_types
+                    ]
+                else:
+                    planner_name_columns[planner_name] += ['-'] * len(metric_aggregator_file_scenario_types)
         if planner_name_columns:
             data_sources: Dict[str, List[Any]] = {
                 'experiment': metric_aggregator_files,

@@ -7,6 +7,7 @@
 
 #include "native_eval.hpp"
 #include "native_eval_py_helpers.hpp"
+#include "native_features.hpp"
 #include "geos_bridge.hpp"
 
 #include <nanobind/nanobind.h>
@@ -976,7 +977,7 @@ PyObject* make_py_tracked_objects(
 // ---------------------------------------------------------------------------
 // Preload unique NativeCityMaps in parallel (safe to call before fork()!)
 // ---------------------------------------------------------------------------
-bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads) {
+bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads, bool preload_features = false) {
     (void)ensure_geos_bridge();
     std::vector<std::string> unique_paths;
     std::unordered_map<std::string, bool> seen;
@@ -995,6 +996,9 @@ bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads) {
         nb::gil_scoped_release release;
         if (n_maps == 1) {
             loaded[0] = get_or_load_native_city_map(unique_paths[0], n_thr);
+            if (loaded[0] && preload_features) {
+                (void)loaded[0]->ensure_feature_layers(n_thr);
+            }
         } else {
             // Allocate threads proportionally to GPKG file size so huge maps (e.g. Las Vegas)
             // receive the bulk of threads while smaller cities finish alongside them.
@@ -1031,6 +1035,9 @@ bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads) {
                 const int mt = map_thrs[mi];
                 ths.emplace_back([&, mi, mt]() {
                     loaded[mi] = get_or_load_native_city_map(unique_paths[mi], mt);
+                    if (loaded[mi] && preload_features) {
+                        (void)loaded[mi]->ensure_feature_layers(mt);
+                    }
                 });
             }
             for (auto& th : ths) th.join();
@@ -1235,6 +1242,140 @@ public:
         PyObject* tos = make_py_tracked_objects(ptr, n_obs, ts_us, track_interns[idx], preserve_order);
         if (!tos) throw nb::python_error();
         return nb::steal(tos);
+    }
+
+    nb::tuple extract_agents_features(
+        size_t idx,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> ego_f64,
+        nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> timestamps_us,
+        const std::vector<uint8_t>& is_past_flags,
+        const std::vector<size_t>& frame_indices,
+        const std::vector<uint8_t>& want_types,
+        bool generic_mode,
+        bool use_math_exact) {
+        if (!ok || idx >= specs.size()) {
+            throw std::out_of_range("Invalid scenario index");
+        }
+        const size_t T = ego_f64.shape(0);
+        if (ego_f64.shape(1) != 7 || timestamps_us.shape(0) != T ||
+            is_past_flags.size() != T || frame_indices.size() != T) {
+            throw nb::value_error("Mismatched frame count in extract_agents_features");
+        }
+        const auto& db = db_vec[idx];
+        std::vector<RawObsFrameView> views(T);
+        for (size_t t = 0; t < T; ++t) {
+            const NativeBoxObj* ptr = nullptr;
+            size_t n_obs = 0;
+            int64_t ts_us = 0;
+            if (is_past_flags[t]) {
+                const size_t fi = frame_indices[t];
+                if (fi >= db.past_timestamps.size() || fi + 1 >= db.past_obj_offsets.size()) {
+                    throw std::out_of_range("Invalid past frame index");
+                }
+                const uint32_t o0 = db.past_obj_offsets[fi];
+                const uint32_t o1 = db.past_obj_offsets[fi + 1];
+                ptr = db.past_objs.data() + o0;
+                n_obs = static_cast<size_t>(o1 - o0);
+            } else {
+                if (!get_native_external_slot_frame_obs(slots[idx], db, frame_indices[t], ptr, n_obs, ts_us)) {
+                    throw std::out_of_range("Invalid simulation frame index");
+                }
+            }
+            views[t] = RawObsFrameView{ptr, n_obs};
+        }
+        return extract_agents_features_from_views_py(
+            ego_f64.data(), timestamps_us.data(), T, views, want_types, generic_mode, use_math_exact);
+    }
+
+    nb::object extract_raster_agents_quads(
+        size_t idx,
+        bool is_past,
+        size_t frame_idx,
+        double ego_ra_x,
+        double ego_ra_y,
+        double ego_ra_h,
+        double xmin,
+        double xmax,
+        double ymin,
+        double ymax,
+        int width,
+        int height,
+        int bit_shift) {
+        if (!ok || idx >= specs.size()) {
+            throw std::out_of_range("Invalid scenario index");
+        }
+        const auto& db = db_vec[idx];
+        const NativeBoxObj* ptr = nullptr;
+        size_t n_obs = 0;
+        int64_t ts_us = 0;
+        if (is_past) {
+            if (frame_idx >= db.past_timestamps.size() || frame_idx + 1 >= db.past_obj_offsets.size()) {
+                throw std::out_of_range("Invalid past frame index");
+            }
+            const uint32_t o0 = db.past_obj_offsets[frame_idx];
+            const uint32_t o1 = db.past_obj_offsets[frame_idx + 1];
+            ptr = db.past_objs.data() + o0;
+            n_obs = static_cast<size_t>(o1 - o0);
+        } else {
+            if (!get_native_external_slot_frame_obs(slots[idx], db, frame_idx, ptr, n_obs, ts_us)) {
+                throw std::out_of_range("Invalid simulation frame index");
+            }
+        }
+        return extract_raster_agents_quads_from_view_py(
+            ego_ra_x, ego_ra_y, ego_ra_h, xmin, xmax, ymin, ymax, width, height, bit_shift, ptr, n_obs);
+    }
+
+    nb::object render_raster(
+        size_t idx,
+        bool is_past,
+        size_t frame_idx,
+        const std::string& gpkg_path,
+        double ego_cx,
+        double ego_cy,
+        double ego_ch,
+        double ego_ra_x,
+        double ego_ra_y,
+        double ego_ra_h,
+        const std::vector<int>& poly_layer_codes,
+        const std::vector<float>& poly_layer_colors,
+        double xmin,
+        double xmax,
+        double ymin,
+        double ymax,
+        int raster_rows,
+        int raster_cols,
+        double resolution,
+        int baseline_thickness,
+        double ego_longitudinal_offset,
+        int ego_width_px,
+        int ego_front_px,
+        int ego_rear_px) {
+        if (!ok || idx >= specs.size()) {
+            throw std::out_of_range("Invalid scenario index");
+        }
+        const auto& db = db_vec[idx];
+        const NativeBoxObj* ptr = nullptr;
+        size_t n_obs = 0;
+        int64_t ts_us = 0;
+        if (is_past) {
+            if (frame_idx >= db.past_timestamps.size() || frame_idx + 1 >= db.past_obj_offsets.size()) {
+                throw std::out_of_range("Invalid past frame index");
+            }
+            const uint32_t o0 = db.past_obj_offsets[frame_idx];
+            const uint32_t o1 = db.past_obj_offsets[frame_idx + 1];
+            ptr = db.past_objs.data() + o0;
+            n_obs = static_cast<size_t>(o1 - o0);
+        } else {
+            if (!get_native_external_slot_frame_obs(slots[idx], db, frame_idx, ptr, n_obs, ts_us)) {
+                throw std::out_of_range("Invalid simulation frame index");
+            }
+        }
+        return render_raster_from_view_py(
+            gpkg_path, ego_cx, ego_cy, ego_ch, ego_ra_x, ego_ra_y, ego_ra_h,
+            poly_layer_codes, poly_layer_colors, xmin, xmax, ymin, ymax,
+            raster_rows, raster_cols, resolution, baseline_thickness,
+            ego_longitudinal_offset, ego_width_px, ego_front_px, ego_rear_px,
+            ptr, n_obs, 1);
     }
 
     nb::tuple step_linear(
@@ -1514,7 +1655,8 @@ void register_native_external_eval(nb::module_& m) {
         &preload_native_city_maps_py,
         nb::arg("gpkg_paths"),
         nb::arg("num_threads") = 1,
-        "Preload unique NativeCityMaps in parallel (joins all threads before returning; fork-safe).");
+        nb::arg("preload_features") = false,
+        "Preload unique NativeCityMaps (and optionally feature layers) in parallel (joins all threads before returning; fork-safe).");
 
     nb::class_<NativeExternalDbGroup>(m, "NativeExternalDbGroup")
         .def(
@@ -1532,6 +1674,60 @@ void register_native_external_eval(nb::module_& m) {
             nb::arg("idx"),
             nb::arg("is_past"),
             nb::arg("frame_idx"))
+        .def(
+            "extract_agents_features",
+            &NativeExternalDbGroup::extract_agents_features,
+            nb::arg("idx"),
+            nb::arg("ego_f64"),
+            nb::arg("timestamps_us"),
+            nb::arg("is_past_flags"),
+            nb::arg("frame_indices"),
+            nb::arg("want_types"),
+            nb::arg("generic_mode") = false,
+            nb::arg("math_exact") = false)
+        .def(
+            "extract_raster_agents_quads",
+            &NativeExternalDbGroup::extract_raster_agents_quads,
+            nb::arg("idx"),
+            nb::arg("is_past"),
+            nb::arg("frame_idx"),
+            nb::arg("ego_ra_x"),
+            nb::arg("ego_ra_y"),
+            nb::arg("ego_ra_h"),
+            nb::arg("xmin"),
+            nb::arg("xmax"),
+            nb::arg("ymin"),
+            nb::arg("ymax"),
+            nb::arg("width"),
+            nb::arg("height"),
+            nb::arg("bit_shift") = 9)
+        .def(
+            "render_raster",
+            &NativeExternalDbGroup::render_raster,
+            nb::arg("idx"),
+            nb::arg("is_past"),
+            nb::arg("frame_idx"),
+            nb::arg("gpkg_path"),
+            nb::arg("ego_cx"),
+            nb::arg("ego_cy"),
+            nb::arg("ego_ch"),
+            nb::arg("ego_ra_x"),
+            nb::arg("ego_ra_y"),
+            nb::arg("ego_ra_h"),
+            nb::arg("poly_layer_codes"),
+            nb::arg("poly_layer_colors"),
+            nb::arg("xmin"),
+            nb::arg("xmax"),
+            nb::arg("ymin"),
+            nb::arg("ymax"),
+            nb::arg("raster_rows"),
+            nb::arg("raster_cols"),
+            nb::arg("resolution"),
+            nb::arg("baseline_thickness"),
+            nb::arg("ego_longitudinal_offset"),
+            nb::arg("ego_width_px"),
+            nb::arg("ego_front_px"),
+            nb::arg("ego_rear_px"))
         .def(
             "step_linear",
             &NativeExternalDbGroup::step_linear,

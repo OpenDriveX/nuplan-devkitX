@@ -1746,15 +1746,12 @@ inline Sector2D shift_sector(const Sector2D& s, double sx, double sy) noexcept {
 }
 
 // Local-frame slice view tests (obb / sc already shifted into v's local frame (ox, oy))
-inline bool slice_view_intersects_obb_local(const CorridorSliceView& v, const OBB2D& obb) noexcept {
+inline int slice_view_intersects_obb_local_kind(const CorridorSliceView& v, const OBB2D& obb) noexcept {
     if (obb.maxx < v.loc_minx || obb.minx > v.loc_maxx || obb.maxy < v.loc_miny || obb.miny > v.loc_maxy) {
-        return false;
+        return 0;
     }
     for (int i = 0; i < v.n_extra; ++i) {
-        if (obb_exact_intersects_obb(v.extra_segs[i], obb)) return true;
-    }
-    for (int i = 0; i < v.n_extra_sec; ++i) {
-        if (obb_exact_intersects_sector(obb, v.extra_sectors[i])) return true;
+        if (obb_exact_intersects_obb(v.extra_segs[i], obb)) return 1;
     }
     const PrecomputedPathSegments& pre = *v.base;
     if (v.seg_lo < v.seg_hi) {
@@ -1775,10 +1772,13 @@ inline bool slice_view_intersects_obb_local(const CorridorSliceView& v, const OB
                 const Py_ssize_t k0 = std::max(v.seg_lo, blk.seg_start);
                 const Py_ssize_t k1 = std::min(v.seg_hi, blk.seg_end);
                 for (Py_ssize_t k = k0; k < k1; ++k) {
-                    if (pre.seg_valid[k] && obb_exact_intersects_obb(pre.seg_obbs[k], obb)) return true;
+                    if (pre.seg_valid[k] && obb_exact_intersects_obb(pre.seg_obbs[k], obb)) return 1;
                 }
             }
         }
+    }
+    for (int i = 0; i < v.n_extra_sec; ++i) {
+        if (obb_exact_intersects_sector(obb, v.extra_sectors[i])) return 2;
     }
     if (v.sec_lo < v.sec_hi) {
         const Py_ssize_t b0 = v.sec_lo / kBlockSegs;
@@ -1800,19 +1800,27 @@ inline bool slice_view_intersects_obb_local(const CorridorSliceView& v, const OB
                 const Py_ssize_t k0 = std::max(v.sec_lo, blk.seg_start);
                 const Py_ssize_t k1 = std::min(v.sec_hi, blk.seg_end);
                 for (Py_ssize_t k = k0; k < k1; ++k) {
-                    if (pre.sector_valid[k] && obb_exact_intersects_sector(obb, pre.join_sectors[k])) return true;
+                    if (pre.sector_valid[k] && obb_exact_intersects_sector(obb, pre.join_sectors[k])) return 2;
                 }
             }
         }
     }
-    return false;
+    return 0;
+}
+
+inline bool slice_view_intersects_obb_local(const CorridorSliceView& v, const OBB2D& obb) noexcept {
+    return slice_view_intersects_obb_local_kind(v, obb) != 0;
+}
+
+inline int slice_view_intersects_obb_kind(const CorridorSliceView& v, const OBB2D& obb_global) noexcept {
+    if (obb_global.maxx < v.minx || obb_global.minx > v.maxx || obb_global.maxy < v.miny || obb_global.miny > v.maxy) {
+        return 0;
+    }
+    return slice_view_intersects_obb_local_kind(v, shift_obb(obb_global, -v.ox, -v.oy));
 }
 
 inline bool slice_view_intersects_obb(const CorridorSliceView& v, const OBB2D& obb_global) noexcept {
-    if (obb_global.maxx < v.minx || obb_global.minx > v.maxx || obb_global.maxy < v.miny || obb_global.miny > v.maxy) {
-        return false;
-    }
-    return slice_view_intersects_obb_local(v, shift_obb(obb_global, -v.ox, -v.oy));
+    return slice_view_intersects_obb_kind(v, obb_global) != 0;
 }
 
 inline bool slice_view_intersects_sector_local(const CorridorSliceView& v, const Sector2D& sc) noexcept {
@@ -1872,9 +1880,9 @@ inline void shift_block_aabb(
     out_maxy = ly1 + py;
 }
 
-inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const ExactCorridor& b) noexcept {
+inline int slice_view_intersects_corridor_kind(const CorridorSliceView& v, const ExactCorridor& b) noexcept {
     if (b.maxx < v.minx || b.minx > v.maxx || b.maxy < v.miny || b.miny > v.maxy) {
-        return false;
+        return 0;
     }
     const double dx = b.ox - v.ox;
     const double dy = b.oy - v.oy;
@@ -1889,7 +1897,7 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
     const double b_ly0 = by0_raw - bpy;
     const double b_ly1 = by1_raw + bpy;
     if (b_lx1 < v.loc_minx || b_lx0 > v.loc_maxx || b_ly1 < v.loc_miny || b_ly0 > v.loc_maxy) {
-        return false;
+        return 0;
     }
 
     const bool use_b_cobb = b.has_corr_obb;
@@ -1958,9 +1966,10 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
         }
     }
     if (n_es == 0 && n_ec == 0 && tl_v_seg_blks.empty() && tl_v_sec_blks.empty()) {
-        return false;
+        return 0;
     }
 
+    bool sec_hit = false;
     for (size_t bbi = 0; bbi < b.seg_blocks.size(); ++bbi) {
         const auto& bb = b.seg_blocks[bbi];
         double bbx0 = 0.0, bby0 = 0.0, bbx1 = 0.0, bby1 = 0.0;
@@ -1975,10 +1984,12 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
                 (!has_bb_obb || obb_exact_intersects_obb(bb_obb, s))) { any_es = true; break; }
         }
         bool any_ec = false;
-        for (int e = 0; e < n_ec; ++e) {
-            const auto& sc = v.extra_sectors[ec_idx[e]];
-            if (!(bbx1 < sc.minx || bbx0 > sc.maxx || bby1 < sc.miny || bby0 > sc.maxy) &&
-                (!has_bb_obb || obb_exact_intersects_sector(bb_obb, sc))) { any_ec = true; break; }
+        if (!sec_hit) {
+            for (int e = 0; e < n_ec; ++e) {
+                const auto& sc = v.extra_sectors[ec_idx[e]];
+                if (!(bbx1 < sc.minx || bbx0 > sc.maxx || bby1 < sc.miny || bby0 > sc.maxy) &&
+                    (!has_bb_obb || obb_exact_intersects_sector(bb_obb, sc))) { any_ec = true; break; }
+            }
         }
         bool any_vb = false;
         for (const Py_ssize_t bi : tl_v_seg_blks) {
@@ -1989,11 +2000,13 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
             }
         }
         bool any_vc = false;
-        for (const Py_ssize_t bi : tl_v_sec_blks) {
-            const auto& vb = pre.sec_blocks[bi];
-            if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy) &&
-                (!has_bb_obb || pre.sec_block_obbs[bi].hx < 0.0 || obb_exact_intersects_obb(bb_obb, pre.sec_block_obbs[bi]))) {
-                any_vc = true; break;
+        if (!sec_hit) {
+            for (const Py_ssize_t bi : tl_v_sec_blks) {
+                const auto& vb = pre.sec_blocks[bi];
+                if (!(bbx1 < vb.minx || bbx0 > vb.maxx || bby1 < vb.miny || bby0 > vb.maxy) &&
+                    (!has_bb_obb || pre.sec_block_obbs[bi].hx < 0.0 || obb_exact_intersects_obb(bb_obb, pre.sec_block_obbs[bi]))) {
+                    any_vc = true; break;
+                }
             }
         }
         if (!any_es && !any_ec && !any_vb && !any_vc) continue;
@@ -2002,12 +2015,7 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
             const OBB2D sb = shift_obb(b.seg_obbs[i], dx, dy);
             if (any_es) {
                 for (int e = 0; e < n_es; ++e) {
-                    if (obb_exact_intersects_obb(v.extra_segs[es_idx[e]], sb)) return true;
-                }
-            }
-            if (any_ec) {
-                for (int e = 0; e < n_ec; ++e) {
-                    if (obb_exact_intersects_sector(sb, v.extra_sectors[ec_idx[e]])) return true;
+                    if (obb_exact_intersects_obb(v.extra_segs[es_idx[e]], sb)) return 1;
                 }
             }
             if (any_vb) {
@@ -2017,23 +2025,36 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
                     const Py_ssize_t k0 = std::max(v.seg_lo, vb.seg_start);
                     const Py_ssize_t k1 = std::min(v.seg_hi, vb.seg_end);
                     for (Py_ssize_t k = k0; k < k1; ++k) {
-                        if (pre.seg_valid[k] && obb_exact_intersects_obb(pre.seg_obbs[k], sb)) return true;
+                        if (pre.seg_valid[k] && obb_exact_intersects_obb(pre.seg_obbs[k], sb)) return 1;
                     }
                 }
             }
-            if (any_vc) {
+            if (!sec_hit && any_ec) {
+                for (int e = 0; e < n_ec; ++e) {
+                    if (obb_exact_intersects_sector(sb, v.extra_sectors[ec_idx[e]])) {
+                        sec_hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!sec_hit && any_vc) {
                 for (const Py_ssize_t bi : tl_v_sec_blks) {
                     const auto& vb = pre.sec_blocks[bi];
                     if (sb.maxx < vb.minx || sb.minx > vb.maxx || sb.maxy < vb.miny || sb.miny > vb.maxy) continue;
                     const Py_ssize_t k0 = std::max(v.sec_lo, vb.seg_start);
                     const Py_ssize_t k1 = std::min(v.sec_hi, vb.seg_end);
                     for (Py_ssize_t k = k0; k < k1; ++k) {
-                        if (pre.sector_valid[k] && obb_exact_intersects_sector(sb, pre.join_sectors[k])) return true;
+                        if (pre.sector_valid[k] && obb_exact_intersects_sector(sb, pre.join_sectors[k])) {
+                            sec_hit = true;
+                            break;
+                        }
                     }
+                    if (sec_hit) break;
                 }
             }
         }
     }
+    if (sec_hit) return 2;
 
     for (const auto& bb : b.sec_blocks) {
         double bbx0 = 0.0, bby0 = 0.0, bbx1 = 0.0, bby1 = 0.0;
@@ -2065,12 +2086,12 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
             const Sector2D sc = shift_sector(b.join_sectors[i], dx, dy);
             if (any_es) {
                 for (int e = 0; e < n_es; ++e) {
-                    if (obb_exact_intersects_sector(v.extra_segs[es_idx[e]], sc)) return true;
+                    if (obb_exact_intersects_sector(v.extra_segs[es_idx[e]], sc)) return 2;
                 }
             }
             if (any_ec) {
                 for (int e = 0; e < n_ec; ++e) {
-                    if (sector_exact_intersects_sector(v.extra_sectors[ec_idx[e]], sc)) return true;
+                    if (sector_exact_intersects_sector(v.extra_sectors[ec_idx[e]], sc)) return 2;
                 }
             }
             if (any_vb) {
@@ -2080,7 +2101,7 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
                     const Py_ssize_t k0 = std::max(v.seg_lo, vb.seg_start);
                     const Py_ssize_t k1 = std::min(v.seg_hi, vb.seg_end);
                     for (Py_ssize_t k = k0; k < k1; ++k) {
-                        if (pre.seg_valid[k] && obb_exact_intersects_sector(pre.seg_obbs[k], sc)) return true;
+                        if (pre.seg_valid[k] && obb_exact_intersects_sector(pre.seg_obbs[k], sc)) return 2;
                     }
                 }
             }
@@ -2091,13 +2112,17 @@ inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const Exa
                     const Py_ssize_t k0 = std::max(v.sec_lo, vb.seg_start);
                     const Py_ssize_t k1 = std::min(v.sec_hi, vb.seg_end);
                     for (Py_ssize_t k = k0; k < k1; ++k) {
-                        if (pre.sector_valid[k] && sector_exact_intersects_sector(pre.join_sectors[k], sc)) return true;
+                        if (pre.sector_valid[k] && sector_exact_intersects_sector(pre.join_sectors[k], sc)) return 2;
                     }
                 }
             }
         }
     }
-    return false;
+    return 0;
+}
+
+inline bool slice_view_intersects_corridor(const CorridorSliceView& v, const ExactCorridor& b) noexcept {
+    return slice_view_intersects_corridor_kind(v, b) != 0;
 }
 
 inline bool corridor_exact_intersects_obb_local(const ExactCorridor& c, const OBB2D& obb) noexcept {
@@ -3407,6 +3432,55 @@ inline bool corridor_is_straight(const ExactCorridor& c, double min_cos = 0.9999
     return true;
 }
 
+// Check if all join sectors in an ExactCorridor are gentle (cos >= 0.9801).
+inline bool corridor_is_gentle(const ExactCorridor& c, double min_cos = 0.9801) noexcept {
+    for (const auto& sc : c.join_sectors) {
+        if (sc.ax * sc.bx + sc.ay * sc.by < min_cos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Verify S <= G at both flat endcaps (no interior segment rectangle overhangs past start/end flat cap!).
+inline bool corridor_endcap_safe(const ExactCorridor& c) noexcept {
+    if (!corridor_is_gentle(c)) return false;
+    const size_t nseg = c.seg_obbs.size();
+    if (nseg < 2) return true;
+    const auto& s0 = c.seg_obbs[0];
+    const auto& sl = c.seg_obbs[nseg - 1];
+    if (s0.hx <= 5e-10 || sl.hx <= 5e-10) return false;
+    const double hw0 = s0.hy;
+    const double p0x = s0.cx - s0.hx * s0.ux;
+    const double p0y = s0.cy - s0.hx * s0.uy;
+    double cum_s = 2.0 * s0.hx;
+    for (size_t k = 1; k < nseg; ++k) {
+        const auto& sk = c.seg_obbs[k];
+        const double dot_u = s0.ux * sk.ux + s0.uy * sk.uy;
+        if (dot_u <= 0.0) return false;
+        const double sin_a = std::fabs(s0.ux * sk.uy - s0.uy * sk.ux);
+        const double dmin = (sk.cx - p0x) * s0.ux + (sk.cy - p0y) * s0.uy - sk.hx * dot_u - sk.hy * sin_a;
+        if (dmin <= (sin_a > 1e-12 ? 1e-4 : -1e-9)) return false;
+        if (cum_s > 4.0 * hw0) break;
+        cum_s += 2.0 * sk.hx;
+    }
+    const double hwl = sl.hy;
+    const double pmx = sl.cx + sl.hx * sl.ux;
+    const double pmy = sl.cy + sl.hx * sl.uy;
+    double cum_e = 2.0 * sl.hx;
+    for (size_t step = 1; step < nseg; ++step) {
+        const auto& sk = c.seg_obbs[nseg - 1 - step];
+        const double dot_u = sl.ux * sk.ux + sl.uy * sk.uy;
+        if (dot_u <= 0.0) return false;
+        const double sin_a = std::fabs(sl.ux * sk.uy - sl.uy * sk.ux);
+        const double dmax = (sk.cx - pmx) * sl.ux + (sk.cy - pmy) * sl.uy + sk.hx * dot_u + sk.hy * sin_a;
+        if (dmax >= (sin_a > 1e-12 ? -1e-4 : 1e-9)) return false;
+        if (cum_e > 4.0 * hwl) break;
+        cum_e += 2.0 * sk.hx;
+    }
+    return true;
+}
+
 // O(log S) check whether all join sectors in CorridorSliceView are gentle (cos >= 0.9801).
 inline bool slice_view_is_gentle(const CorridorSliceView& v) noexcept {
     for (int i = 0; i < v.n_extra_sec; ++i) {
@@ -3417,6 +3491,131 @@ inline bool slice_view_is_gentle(const CorridorSliceView& v) noexcept {
         const auto& ss = v.base->sharp_secs;
         auto it = std::lower_bound(ss.begin(), ss.end(), v.sec_lo);
         if (it != ss.end() && *it < v.sec_hi) return false;
+    }
+    return true;
+}
+
+// Verify S <= G at both flat endcaps of a build_tail_flat CorridorSliceView.
+inline bool slice_view_endcap_safe(const CorridorSliceView& v) noexcept {
+    if (v.n_extra > 1) return false;
+    if (!slice_view_is_gentle(v)) return false;
+    const bool has_mid = (v.base != nullptr && v.seg_lo < v.seg_hi);
+    if (!has_mid) return true;  // 0 or 1 segment
+    if (v.n_extra == 0 && v.seg_lo + 1 == v.seg_hi) return true;  // 1 segment
+    const auto& pre = *v.base;
+    const OBB2D& s0 = (v.n_extra == 1) ? v.extra_segs[0] : pre.seg_obbs[v.seg_lo];
+    const OBB2D& sl = pre.seg_obbs[v.seg_hi - 1];
+    if (s0.hx <= 5e-10 || sl.hx <= 5e-10) return false;
+
+    const double hw0 = s0.hy;
+    const double p0x = s0.cx - s0.hx * s0.ux;
+    const double p0y = s0.cy - s0.hx * s0.uy;
+    double cum_s = 2.0 * s0.hx;
+    const Py_ssize_t k_start = (v.n_extra == 1) ? v.seg_lo : (v.seg_lo + 1);
+    for (Py_ssize_t k = k_start; k < v.seg_hi; ++k) {
+        if (!pre.seg_valid[static_cast<size_t>(k)]) continue;
+        const auto& sk = pre.seg_obbs[static_cast<size_t>(k)];
+        const double dot_u = s0.ux * sk.ux + s0.uy * sk.uy;
+        if (dot_u <= 0.0) return false;
+        const double sin_a = std::fabs(s0.ux * sk.uy - s0.uy * sk.ux);
+        const double dmin = (sk.cx - p0x) * s0.ux + (sk.cy - p0y) * s0.uy - sk.hx * dot_u - sk.hy * sin_a;
+        if (dmin <= (sin_a > 1e-12 ? 1e-4 : -1e-9)) return false;
+        if (cum_s > 4.0 * hw0) break;
+        cum_s += 2.0 * sk.hx;
+    }
+
+    const double hwl = sl.hy;
+    const double pmx = sl.cx + sl.hx * sl.ux;
+    const double pmy = sl.cy + sl.hx * sl.uy;
+    double cum_e = 2.0 * sl.hx;
+    auto check_end_seg = [&](const OBB2D& sk) noexcept -> bool {
+        const double dot_u = sl.ux * sk.ux + sl.uy * sk.uy;
+        if (dot_u <= 0.0) return false;
+        const double sin_a = std::fabs(sl.ux * sk.uy - sl.uy * sk.ux);
+        const double dmax = (sk.cx - pmx) * sl.ux + (sk.cy - pmy) * sl.uy + sk.hx * dot_u + sk.hy * sin_a;
+        return dmax < (sin_a > 1e-12 ? -1e-4 : 1e-9);
+    };
+    for (Py_ssize_t k = v.seg_hi - 2; k >= v.seg_lo; --k) {
+        if (!pre.seg_valid[static_cast<size_t>(k)]) continue;
+        const auto& sk = pre.seg_obbs[static_cast<size_t>(k)];
+        if (!check_end_seg(sk)) return false;
+        if (cum_e > 4.0 * hwl) break;
+        cum_e += 2.0 * sk.hx;
+    }
+    if (cum_e <= 4.0 * hwl && v.n_extra == 1) {
+        if (!check_end_seg(v.extra_segs[0])) return false;
+    }
+    return true;
+}
+
+// Verify S <= G at both flat endcaps of a raw polyline pts[0..m-1] buffered with half-width hw.
+inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noexcept {
+    if (m < 2 || hw <= 0.0) return true;
+    bool has_s0 = false;
+    double p0x = 0.0, p0y = 0.0, u0x = 0.0, u0y = 0.0;
+    double prev_ux = 0.0, prev_uy = 0.0;
+    double cum_s = 0.0;
+    bool checking_s = true;
+    Py_ssize_t valid_cnt = 0;
+    Py_ssize_t last_j = -1;
+    double pmx = 0.0, pmy = 0.0, ulx = 0.0, uly = 0.0, last_len = 0.0;
+
+    for (Py_ssize_t j = 0; j < m - 1; ++j) {
+        const double ax = pts[2 * j], ay = pts[2 * j + 1];
+        const double bx = pts[2 * j + 2], by = pts[2 * j + 3];
+        const double dx = bx - ax, dy = by - ay;
+        const double len2 = dx * dx + dy * dy;
+        if (len2 <= 0.0) continue;
+        if (len2 <= 1e-18) return false;
+        const double len = std::sqrt(len2);
+        const double ux = dx / len, uy = dy / len;
+        if (has_s0) {
+            if (prev_ux * ux + prev_uy * uy < 0.9801) return false;
+            if (checking_s) {
+                const double dot_u = u0x * ux + u0y * uy;
+                if (dot_u <= 0.0) return false;
+                const double sin_a = std::fabs(u0x * uy - u0y * ux);
+                const double cx = 0.5 * (ax + bx), cy = 0.5 * (ay + by);
+                const double dmin = (cx - p0x) * u0x + (cy - p0y) * u0y - 0.5 * len * dot_u - hw * sin_a;
+                if (dmin <= (sin_a > 1e-12 ? 1e-4 : -1e-9)) return false;
+                if (cum_s > 4.0 * hw) {
+                    checking_s = false;
+                } else {
+                    cum_s += len;
+                }
+            }
+        } else {
+            has_s0 = true;
+            p0x = ax; p0y = ay;
+            u0x = ux; u0y = uy;
+            cum_s = len;
+        }
+        prev_ux = ux; prev_uy = uy;
+        last_j = j;
+        pmx = bx; pmy = by;
+        ulx = ux; uly = uy;
+        last_len = len;
+        ++valid_cnt;
+    }
+    if (valid_cnt < 2) return true;
+
+    double cum_e = last_len;
+    for (Py_ssize_t j = last_j - 1; j >= 0; --j) {
+        const double ax = pts[2 * j], ay = pts[2 * j + 1];
+        const double bx = pts[2 * j + 2], by = pts[2 * j + 3];
+        const double dx = bx - ax, dy = by - ay;
+        const double len2 = dx * dx + dy * dy;
+        if (len2 <= 0.0) continue;
+        const double len = std::sqrt(len2);
+        const double ux = dx / len, uy = dy / len;
+        const double dot_u = ulx * ux + uly * uy;
+        if (dot_u <= 0.0) return false;
+        const double sin_a = std::fabs(ulx * uy - uly * ux);
+        const double cx = 0.5 * (ax + bx), cy = 0.5 * (ay + by);
+        const double dmax = (cx - pmx) * ulx + (cy - pmy) * uly + 0.5 * len * dot_u + hw * sin_a;
+        if (dmax >= (sin_a > 1e-12 ? -1e-4 : 1e-9)) return false;
+        if (cum_e > 4.0 * hw) break;
+        cum_e += len;
     }
     return true;
 }

@@ -592,6 +592,61 @@ def build_trajectory_from_ego_arrays(
     return obj
 
 
+def build_ml_trajectory_fast(
+    cls: Type[Any],
+    predicted_poses: Any,
+    ego_history: Any,
+    future_horizon: float,
+    step_interval: float,
+) -> Optional[Any]:
+    """Fused C++20 MLPlanner post-transform + lazy InterpolatedTrajectory constructor."""
+    from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw
+
+    cpp = get_fast_sim_cpp_raw()
+    fn = getattr(cpp, "build_ml_trajectory_arrays_c", None) if cpp is not None else None
+    if fn is None:
+        return None
+    current_ego = ego_history[-1]
+    vp = current_ego.car_footprint.vehicle_parameters
+    exact = is_exact_math_mode()
+    c_res = fn(
+        predicted_poses,
+        ego_history,
+        float(future_horizon),
+        float(step_interval),
+        float(vp.rear_axle_to_center),
+        exact,
+    )
+    if c_res is None:
+        return None
+    times_us, times_list, linear, headings, headings_unwrapped, abs_poses = c_res
+
+    obj = cls.__new__(cls)
+    obj._trajectory_class = EgoState
+    obj._trajectory = None
+    obj._fast_ego_enabled = True
+    obj._fast_times_us = times_us
+    obj._fast_times_f64 = linear[:, 0]
+    obj._fast_times_list = times_list
+    obj._fast_linear = linear
+    obj._fast_heading_raw = headings
+    obj._fast_heading_unwrapped = headings_unwrapped
+    obj._fixed_state = [vp]
+    obj._start_time = current_ego._time_point
+    obj._end_time = TimePoint(times_list[-1])
+    obj._lazy_ego_args = (
+        current_ego,
+        times_us[1:],
+        abs_poses,
+        linear[1:, 3:5],
+        linear[1:, 5:7],
+    )
+    obj._function_interp_linear = None
+    obj._angular_interpolator = None
+    obj._fast_init_exact = exact
+    return obj
+
+
 def build_lazy_rollout_trajectory(
     cls: Type[Any],
     first_ego: Optional[EgoState],

@@ -139,6 +139,18 @@ class VectorSetMapFeatureBuilder(ScriptableFeatureBuilder):
     @torch.jit.unused
     def get_features_from_scenario(self, scenario: AbstractScenario) -> VectorSetMap:
         """Inherited, see superclass."""
+        if type(self) is VectorSetMapFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_vector_set_map
+
+            fast = fast_build_vector_set_map(
+                self,
+                scenario.initial_ego_state.rear_axle,
+                scenario.map_api,
+                scenario.get_route_roadblock_ids(),
+                list(scenario.get_traffic_light_status_at_iteration(0)),
+            )
+            if fast is not None:
+                return fast
         tensor_data, list_tensor_data, list_list_tensor_data = self.get_scriptable_input_from_scenario(scenario)
         tensor_data, list_tensor_data, list_list_tensor_data = self.scriptable_forward(
             tensor_data, list_tensor_data, list_list_tensor_data
@@ -151,6 +163,20 @@ class VectorSetMapFeatureBuilder(ScriptableFeatureBuilder):
         self, current_input: PlannerInput, initialization: PlannerInitialization
     ) -> VectorSetMap:
         """Inherited, see superclass."""
+        if type(self) is VectorSetMapFeatureBuilder:
+            if current_input.traffic_light_data is None:
+                raise ValueError("Cannot build VectorSetMap feature. PlannerInput.traffic_light_data is None")
+            from nuplan._fast.feature_builders import fast_build_vector_set_map
+
+            fast = fast_build_vector_set_map(
+                self,
+                current_input.history.current_state[0].rear_axle,
+                initialization.map_api,
+                initialization.route_roadblock_ids,
+                current_input.traffic_light_data,
+            )
+            if fast is not None:
+                return fast
         tensor_data, list_tensor_data, list_list_tensor_data = self.get_scriptable_input_from_simulation(
             current_input, initialization
         )

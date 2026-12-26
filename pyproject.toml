@@ -75,7 +75,7 @@ nuboard-export = [
 ]
 torch = [
     "casadi>=3.6",
-    "torch>=2.1",
+    "torch>=2.16.0",
     "torchvision>=0.16",
     "torchmetrics>=1.2",
     "timm>=1.0.20",
@@ -102,7 +102,7 @@ all = [
     "urllib3>=2.0",
     "casadi>=3.6",
     "playwright>=1.45",
-    "torch>=2.1",
+    "torch>=2.16.0",
     "torchvision>=0.16",
     "torchmetrics>=1.2",
     "timm>=1.0.20",

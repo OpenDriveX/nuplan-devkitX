@@ -148,7 +148,7 @@ class MetricAggregatorCallback(AbstractMainCallback):
                 for stat_name, cached_msdf in disk_load_cache[cache_key]:
                     metric_dataframes[stat_name] = MetricStatisticsDataFrame(
                         metric_statistic_name=stat_name,
-                        metric_statistics_dataframe=cached_msdf.dataframe.copy(deep=False),
+                        metric_statistics_dataframe=cached_msdf.metric_statistics_dataframe.copy(deep=False),
                     )
             elif fast_mode and not s3_save_path and len(challenge_metrics) >= 2:
                 from nuplan._fast.hardware import compute_conservative_workers
@@ -165,11 +165,20 @@ class MetricAggregatorCallback(AbstractMainCallback):
                         )
                 else:
                     loaded = [_load_metric_parquet_safe(p, projected_cols) for p in challenge_metrics]
+                need_copy = len(self._metric_aggregators) > 1
                 cached_items: List[Tuple[str, MetricStatisticsDataFrame]] = []
                 for file, metric_statistic_dataframe, err in loaded:
                     if metric_statistic_dataframe is not None:
                         stat_name = metric_statistic_dataframe.metric_statistic_name
-                        metric_dataframes[stat_name] = metric_statistic_dataframe
+                        if need_copy:
+                            metric_dataframes[stat_name] = MetricStatisticsDataFrame(
+                                metric_statistic_name=stat_name,
+                                metric_statistics_dataframe=metric_statistic_dataframe.metric_statistics_dataframe.copy(
+                                    deep=False
+                                ),
+                            )
+                        else:
+                            metric_dataframes[stat_name] = metric_statistic_dataframe
                         cached_items.append((stat_name, metric_statistic_dataframe))
                     elif err is not None:
                         logger.info(f"Cannot load the file: {file}, error: {err}")

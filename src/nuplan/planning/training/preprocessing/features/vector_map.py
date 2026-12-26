@@ -149,6 +149,15 @@ class VectorMap(AbstractModelFeature):
     @classmethod
     def collate(cls, batch: List[VectorMap]) -> VectorMap:
         """Implemented. See interface."""
+        if len(batch) == 1 and cls is VectorMap and type(batch[0]) is VectorMap:
+            s = batch[0]
+            obj = object.__new__(VectorMap)
+            obj.coords = list(s.coords)
+            obj.lane_groupings = list(s.lane_groupings)
+            obj.multi_scale_connections = list(s.multi_scale_connections)
+            obj.on_route_status = list(s.on_route_status)
+            obj.traffic_light_data = list(s.traffic_light_data)
+            return obj
         return VectorMap(
             coords=[data for sample in batch for data in sample.coords],
             lane_groupings=[data for sample in batch for data in sample.lane_groupings],
@@ -159,40 +168,72 @@ class VectorMap(AbstractModelFeature):
 
     def to_feature_tensor(self) -> VectorMap:
         """Implemented. See interface."""
+        coords_t = [(t if t.is_contiguous() else t.contiguous()) for coords in self.coords for t in (to_tensor(coords),)]
+        groupings_t = [
+            [(t if t.is_contiguous() else t.contiguous()) for lg in lane_groupings for t in (to_tensor(lg),)]
+            for lane_groupings in self.lane_groupings
+        ]
+        ms_t = [
+            {
+                scale: (t if t.is_contiguous() else t.contiguous())
+                for scale, connection in multi_scale_connections.items()
+                for t in (to_tensor(connection),)
+            }
+            for multi_scale_connections in self.multi_scale_connections
+        ]
+        on_route_t = [
+            (t if t.is_contiguous() else t.contiguous()) for status in self.on_route_status for t in (to_tensor(status),)
+        ]
+        tl_t = [
+            (t if t.is_contiguous() else t.contiguous()) for data in self.traffic_light_data for t in (to_tensor(data),)
+        ]
+        if type(self) is VectorMap:
+            obj = object.__new__(VectorMap)
+            obj.coords = coords_t
+            obj.lane_groupings = groupings_t
+            obj.multi_scale_connections = ms_t
+            obj.on_route_status = on_route_t
+            obj.traffic_light_data = tl_t
+            return obj
         return VectorMap(
-            coords=[to_tensor(coords).contiguous() for coords in self.coords],
-            lane_groupings=[
-                [to_tensor(lane_grouping).contiguous() for lane_grouping in lane_groupings]
-                for lane_groupings in self.lane_groupings
-            ],
-            multi_scale_connections=[
-                {scale: to_tensor(connection).contiguous() for scale, connection in multi_scale_connections.items()}
-                for multi_scale_connections in self.multi_scale_connections
-            ],
-            on_route_status=[to_tensor(status).contiguous() for status in self.on_route_status],
-            traffic_light_data=[to_tensor(data).contiguous() for data in self.traffic_light_data],
+            coords=coords_t,
+            lane_groupings=groupings_t,
+            multi_scale_connections=ms_t,
+            on_route_status=on_route_t,
+            traffic_light_data=tl_t,
         )
 
     def to_device(self, device: torch.device) -> VectorMap:
         """Implemented. See interface."""
         non_blocking = torch.device(device).type == "cuda"
+        coords_d = [coords.to(device=device, non_blocking=non_blocking) for coords in self.coords]
+        groupings_d = [
+            [lane_grouping.to(device=device, non_blocking=non_blocking) for lane_grouping in lane_groupings]
+            for lane_groupings in self.lane_groupings
+        ]
+        ms_d = [
+            {
+                scale: connection.to(device=device, non_blocking=non_blocking)
+                for scale, connection in multi_scale_connections.items()
+            }
+            for multi_scale_connections in self.multi_scale_connections
+        ]
+        on_route_d = [status.to(device=device, non_blocking=non_blocking) for status in self.on_route_status]
+        tl_d = [data.to(device=device, non_blocking=non_blocking) for data in self.traffic_light_data]
+        if type(self) is VectorMap:
+            obj = object.__new__(VectorMap)
+            obj.coords = coords_d
+            obj.lane_groupings = groupings_d
+            obj.multi_scale_connections = ms_d
+            obj.on_route_status = on_route_d
+            obj.traffic_light_data = tl_d
+            return obj
         return VectorMap(
-            coords=[coords.to(device=device, non_blocking=non_blocking) for coords in self.coords],
-            lane_groupings=[
-                [lane_grouping.to(device=device, non_blocking=non_blocking) for lane_grouping in lane_groupings]
-                for lane_groupings in self.lane_groupings
-            ],
-            multi_scale_connections=[
-                {
-                    scale: connection.to(device=device, non_blocking=non_blocking)
-                    for scale, connection in multi_scale_connections.items()
-                }
-                for multi_scale_connections in self.multi_scale_connections
-            ],
-            on_route_status=[status.to(device=device, non_blocking=non_blocking) for status in self.on_route_status],
-            traffic_light_data=[
-                data.to(device=device, non_blocking=non_blocking) for data in self.traffic_light_data
-            ],
+            coords=coords_d,
+            lane_groupings=groupings_d,
+            multi_scale_connections=ms_d,
+            on_route_status=on_route_d,
+            traffic_light_data=tl_d,
         )
 
     @classmethod

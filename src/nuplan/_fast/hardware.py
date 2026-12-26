@@ -1095,11 +1095,11 @@ def city_grouped_chunks(
     ``DEFAULT_MAX_CITY_CHUNK_SIZE = 12``) so workers that finish small cities immediately steal
     remaining sub-chunks from the dominant city.
     """
-    if not items:
-        return []
     if max_chunk_size is not None:
         if isinstance(max_chunk_size, bool) or not isinstance(max_chunk_size, int) or max_chunk_size < 1:
             raise ValueError(f"max_chunk_size must be a positive integer or None, got {max_chunk_size!r}")
+    if not items:
+        return []
 
     w = max(1, int(max_workers))
     cap = DEFAULT_MAX_CITY_CHUNK_SIZE if max_chunk_size is None else max_chunk_size

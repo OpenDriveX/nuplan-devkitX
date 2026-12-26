@@ -113,6 +113,12 @@ class RasterFeatureBuilder(AbstractFeatureBuilder):
         detections: DetectionsTracks,
         map_api: AbstractMap,
     ) -> Raster:
+        if type(self) is RasterFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_raster
+
+            fast = fast_build_raster(self, ego_state, detections, map_api)
+            if fast is not None:
+                return fast
         # Construct map, agents and ego layers
         roadmap_raster = get_roadmap_raster(
             ego_state.agent,

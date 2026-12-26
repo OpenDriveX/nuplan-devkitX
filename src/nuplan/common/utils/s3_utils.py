@@ -358,7 +358,7 @@ def split_s3_path(s3_path: Path) -> Tuple[str, Path]:
     if not is_s3_path(s3_path):
         raise ValueError(f"{str(s3_path)} is not an s3 path.")
 
-    chunks = [v.strip() for v in str(s3_path).split("/") if len(v.strip()) > 0]
+    chunks = [v.strip() for v in str(s3_path).replace("\\", "/").split("/") if len(v.strip()) > 0]
 
     bucket = chunks[1]
     path = Path("/".join(chunks[2:]))

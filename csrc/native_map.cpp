@@ -165,8 +165,7 @@ inline bool decode_wkb_polygon_part(
     const uint8_t* end,
     bool le,
     uint32_t stride,
-    int utm_zone,
-    bool utm_north,
+    const CityUtmProjector& proj,
     DecodedPolyPart& out) {
     if (end - p < 4) return false;
     const uint32_t n_rings = read_u32_order(p, le);
@@ -187,7 +186,7 @@ inline bool decode_wkb_polygon_part(
             const double lat = read_f64_order(p + 8, le);
             p += pt_bytes;
             double ex = 0.0, ny = 0.0;
-            NativeCityMap::wgs84_to_utm(lon, lat, utm_zone, utm_north, ex, ny);
+            proj.project(lon, lat, ex, ny);
             ring.xy[2 * k] = ex;
             ring.xy[2 * k + 1] = ny;
             rb.expand(ex, ny);
@@ -199,7 +198,7 @@ inline bool decode_wkb_polygon_part(
 }
 
 bool decode_gpkg_polygon(
-    const uint8_t* blob, size_t len, int utm_zone, bool utm_north, DecodedPolygon& out) {
+    const uint8_t* blob, size_t len, const CityUtmProjector& proj, DecodedPolygon& out) {
     out.parts.clear();
     out.bbox = NativeBBox{};
     const uint8_t* p = blob;
@@ -211,7 +210,7 @@ bool decode_gpkg_polygon(
     if (btype == 3U) {
         // Polygon
         out.parts.resize(1);
-        if (!decode_wkb_polygon_part(p, end, le, stride, utm_zone, utm_north, out.parts[0])) return false;
+        if (!decode_wkb_polygon_part(p, end, le, stride, proj, out.parts[0])) return false;
         out.bbox = out.parts[0].bbox;
         return true;
     }
@@ -226,7 +225,7 @@ bool decode_gpkg_polygon(
             bool ple = true;
             uint32_t pbtype = 0, pstride = 2;
             if (!parse_wkb_header(p, end, ple, pbtype, pstride) || pbtype != 3U) return false;
-            if (!decode_wkb_polygon_part(p, end, ple, pstride, utm_zone, utm_north, out.parts[pi])) return false;
+            if (!decode_wkb_polygon_part(p, end, ple, pstride, proj, out.parts[pi])) return false;
             out.bbox.expand(out.parts[pi].bbox);
         }
         return true;
@@ -235,7 +234,7 @@ bool decode_gpkg_polygon(
 }
 
 bool decode_gpkg_linestring(
-    const uint8_t* blob, size_t len, int utm_zone, bool utm_north, DecodedLine& out) {
+    const uint8_t* blob, size_t len, const CityUtmProjector& proj, DecodedLine& out) {
     out.xy.clear();
     out.bbox = NativeBBox{};
     const uint8_t* p = blob;
@@ -265,7 +264,7 @@ bool decode_gpkg_linestring(
         const double lat = read_f64_order(p + 8, le);
         p += pt_bytes;
         double ex = 0.0, ny = 0.0;
-        NativeCityMap::wgs84_to_utm(lon, lat, utm_zone, utm_north, ex, ny);
+        proj.project(lon, lat, ex, ny);
         out.xy[2 * k] = ex;
         out.xy[2 * k + 1] = ny;
         lb.expand(ex, ny);
@@ -593,6 +592,127 @@ void NativeCityMap::wgs84_to_utm(
     out_n = (north ? 0.0 : 10000000.0) + k0A * xi;
 }
 
+void CityUtmProjector::init_for_bounds(
+    double min_lon, double max_lon, double min_lat, double max_lat, int zone, bool north) noexcept {
+    utm_zone = zone;
+    utm_north = north;
+    valid = false;
+    if (!std::isfinite(min_lon) || !std::isfinite(max_lon) || !std::isfinite(min_lat) || !std::isfinite(max_lat)) {
+        return;
+    }
+    if (min_lon < -180.0 || max_lon > 180.0 || min_lat < -80.0 || max_lat > 84.0) return;
+    if (max_lon < min_lon || max_lat < min_lat) return;
+    const double dlon = max_lon - min_lon;
+    const double dlat = max_lat - min_lat;
+    if (dlon > 5.0 || dlat > 5.0) return;
+
+    const double pad_lon = std::max(0.002, dlon * 0.02);
+    const double pad_lat = std::max(0.002, dlat * 0.02);
+    lon_min = std::max(-180.0, min_lon - pad_lon);
+    lon_max = std::min(180.0, max_lon + pad_lon);
+    lat_min = std::max(-80.0, min_lat - pad_lat);
+    lat_max = std::min(84.0, max_lat + pad_lat);
+    lon_c = 0.5 * (lon_min + lon_max);
+    lat_c = 0.5 * (lat_min + lat_max);
+    const double hl = 0.5 * (lon_max - lon_min);
+    const double hb = 0.5 * (lat_max - lat_min);
+    if (hl <= 0.0 || hb <= 0.0) return;
+    inv_half_lon = 1.0 / hl;
+    inv_half_lat = 1.0 / hb;
+
+    // 1. Sample Karney UTM on kN x kN Chebyshev-Gauss nodes
+    double nodes[kN];
+    double Tval[kN][kN];  // Tval[p][k] = T_p(nodes[k])
+    for (int k = 0; k < kN; ++k) {
+        const double theta = kPi * (static_cast<double>(k) + 0.5) / static_cast<double>(kN);
+        nodes[k] = std::cos(theta);
+        for (int p = 0; p < kN; ++p) {
+            Tval[p][k] = std::cos(static_cast<double>(p) * theta);
+        }
+    }
+    double fe[kN][kN]{};
+    double fn[kN][kN]{};
+    for (int kx = 0; kx < kN; ++kx) {
+        const double lon = lon_c + hl * nodes[kx];
+        for (int ky = 0; ky < kN; ++ky) {
+            const double lat = lat_c + hb * nodes[ky];
+            NativeCityMap::wgs84_to_utm(lon, lat, zone, north, fe[kx][ky], fn[kx][ky]);
+        }
+    }
+
+    // 2. 2D Discrete Chebyshev Transform
+    double te[kN][kN]{};
+    double tn[kN][kN]{};
+    constexpr double kInvN = 2.0 / static_cast<double>(kN);
+    for (int p = 0; p < kN; ++p) {
+        const double sp = (p == 0) ? (0.5 * kInvN) : kInvN;
+        for (int q = 0; q < kN; ++q) {
+            const double sq = (q == 0) ? (0.5 * kInvN) : kInvN;
+            double se = 0.0, sn = 0.0;
+            for (int kx = 0; kx < kN; ++kx) {
+                const double tx = Tval[p][kx];
+                for (int ky = 0; ky < kN; ++ky) {
+                    const double w = tx * Tval[q][ky];
+                    se += w * fe[kx][ky];
+                    sn += w * fn[kx][ky];
+                }
+            }
+            te[p][q] = se * sp * sq;
+            tn[p][q] = sn * sp * sq;
+        }
+    }
+
+    // 3. Convert Chebyshev basis T_p(u) * T_q(v) to exact monomial basis u^i * v^j
+    static constexpr double kChebMono[kN][kN] = {
+        {1.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0, 0.0, 0.0, 0.0},
+        {-1.0, 0.0, 2.0, 0.0, 0.0, 0.0},
+        {0.0, -3.0, 0.0, 4.0, 0.0, 0.0},
+        {1.0, 0.0, -8.0, 0.0, 8.0, 0.0},
+        {0.0, 5.0, 0.0, -20.0, 0.0, 16.0},
+    };
+    for (int i = 0; i < kN; ++i) {
+        for (int j = 0; j < kN; ++j) {
+            ce[i][j] = 0.0;
+            cn[i][j] = 0.0;
+        }
+    }
+    for (int p = 0; p < kN; ++p) {
+        for (int q = 0; q < kN; ++q) {
+            const double e_pq = te[p][q];
+            const double n_pq = tn[p][q];
+            for (int i = 0; i <= p; ++i) {
+                const double ci = kChebMono[p][i];
+                if (ci == 0.0) continue;
+                for (int j = 0; j <= q; ++j) {
+                    const double cj = kChebMono[q][j];
+                    if (cj == 0.0) continue;
+                    const double m = ci * cj;
+                    ce[i][j] += e_pq * m;
+                    cn[i][j] += n_pq * m;
+                }
+            }
+        }
+    }
+
+    // 4. Self-verify on an 11x11 uniform grid including corners against exact Karney (< 1e-10 m)!
+    valid = true;
+    double max_err = 0.0;
+    for (int ix = 0; ix <= 10; ++ix) {
+        const double lon = lon_min + (lon_max - lon_min) * (static_cast<double>(ix) / 10.0);
+        for (int iy = 0; iy <= 10; ++iy) {
+            const double lat = lat_min + (lat_max - lat_min) * (static_cast<double>(iy) / 10.0);
+            double pe = 0.0, pn = 0.0, ke = 0.0, kn = 0.0;
+            project(lon, lat, pe, pn);
+            NativeCityMap::wgs84_to_utm(lon, lat, zone, north, ke, kn);
+            max_err = std::max(max_err, std::max(std::fabs(pe - ke), std::fabs(pn - kn)));
+        }
+    }
+    if (!(max_err < 1e-10)) {
+        valid = false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Load entire city map from GPKG via MmapSqliteDb (parallel WKB + UTM!)
 // ---------------------------------------------------------------------------
@@ -630,6 +750,48 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     }
     if (!parse_utm_epsg(proj_str, utm_zone, utm_north)) {
         return false;
+    }
+
+    // Initialize self-verified city-patch UTM projector from EPSG:4326 vector layer bounds in gpkg_contents
+    utm_proj.utm_zone = utm_zone;
+    utm_proj.utm_north = utm_north;
+    utm_proj.valid = false;
+    {
+        const auto* t_cnt = mdb.find_table("gpkg_contents");
+        if (t_cnt) {
+            const int c_srs = t_cnt->find_col("srs_id");
+            const int c_minx = t_cnt->find_col("min_x");
+            const int c_miny = t_cnt->find_col("min_y");
+            const int c_maxx = t_cnt->find_col("max_x");
+            const int c_maxy = t_cnt->find_col("max_y");
+            if (c_srs >= 0 && c_minx >= 0 && c_miny >= 0 && c_maxx >= 0 && c_maxy >= 0) {
+                const int mc = std::max({c_srs, c_minx, c_miny, c_maxx, c_maxy});
+                double gminx = 1e300, gminy = 1e300, gmaxx = -1e300, gmaxy = -1e300;
+                bool any_4326 = false;
+                (void)mdb.scan_table(
+                    t_cnt->rootpage,
+                    [&](int64_t, const SqliteCellVal* cols, int ncols) -> bool {
+                        if (ncols <= mc) return true;
+                        int64_t srs = 0;
+                        if (!cell_to_i64(cols[c_srs], srs) || srs != 4326) return true;
+                        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                        if (cell_to_f64_opt(cols[c_minx], x0) && cell_to_f64_opt(cols[c_miny], y0) &&
+                            cell_to_f64_opt(cols[c_maxx], x1) && cell_to_f64_opt(cols[c_maxy], y1) &&
+                            x0 >= -180.0 && x1 <= 180.0 && y0 >= -80.0 && y1 <= 84.0 && x0 <= x1 && y0 <= y1) {
+                            gminx = std::min(gminx, x0);
+                            gminy = std::min(gminy, y0);
+                            gmaxx = std::max(gmaxx, x1);
+                            gmaxy = std::max(gmaxy, y1);
+                            any_4326 = true;
+                        }
+                        return true;
+                    },
+                    mc);
+                if (any_4326) {
+                    utm_proj.init_for_bounds(gminx, gmaxx, gminy, gmaxy, utm_zone, utm_north);
+                }
+            }
+        }
     }
 
     // Verify all vector layers we depend on are EPSG:4326 (WGS84 lon/lat)
@@ -779,7 +941,10 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     // 3. Scan lanes_polygons
     struct RawLaneRow {
         int64_t fid{0};
+        int64_t gpkg_rowid{0};
         int64_t rb_fid{0};
+        int64_t left_bnd_fid{-1};
+        int64_t right_bnd_fid{-1};
         int32_t lane_idx{0};
         double speed_lim{0.0};
         bool has_speed_lim{false};
@@ -794,14 +959,17 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         const int c_lg = tbl->find_col("lane_group_fid");
         const int c_li = tbl->find_col("lane_index");
         const int c_sl = tbl->find_col("speed_limit_mps");
+        const int c_lb = tbl->find_col("left_boundary_fid");
+        const int c_rb = tbl->find_col("right_boundary_fid");
         if (c_fid < 0 || c_geom < 0 || c_lg < 0) return false;
-        const int max_c = std::max({c_fid, c_geom, c_lg, c_li, c_sl});
+        const int max_c = std::max({c_fid, c_geom, c_lg, c_li, c_sl, c_lb, c_rb});
         raw_lanes.reserve(3000);
         if (!mdb.scan_table(
                 tbl->rootpage,
                 [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
                     if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
                     RawLaneRow r{};
+                    r.gpkg_rowid = rid;
                     get_fid(tbl, c_fid, rid, cols, ncols, r.fid);
                     if (c_lg < ncols) (void)cell_to_i64(cols[c_lg], r.rb_fid);
                     if (c_li >= 0 && c_li < ncols) {
@@ -811,6 +979,8 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
                     if (c_sl >= 0 && c_sl < ncols) {
                         r.has_speed_lim = cell_to_f64_opt(cols[c_sl], r.speed_lim);
                     }
+                    if (c_lb >= 0 && c_lb < ncols) (void)cell_to_i64(cols[c_lb], r.left_bnd_fid);
+                    if (c_rb >= 0 && c_rb < ncols) (void)cell_to_i64(cols[c_rb], r.right_bnd_fid);
                     r.poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
                     all_poly_jobs.push_back(capture_blob(cols[c_geom].ptr, cols[c_geom].len));
                     raw_lanes.push_back(r);
@@ -827,9 +997,13 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     // 4. Scan lane_connectors + gen_lane_connectors_scaled_width_polygons
     struct RawLcRow {
         int64_t fid{0};
+        int64_t gpkg_rowid{0};
         int64_t rbc_fid{0};
         int64_t exit_lane_fid{-1};   // incoming lane
         int64_t entry_lane_fid{-1};  // outgoing lane
+        int64_t intersection_fid{-1};
+        int64_t left_bnd_fid{-1};
+        int64_t right_bnd_fid{-1};
         double speed_lim{0.0};
         bool has_speed_lim{false};
         bool has_tl{false};
@@ -847,17 +1021,20 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         const int c_entry = tbl->find_col("entry_lane_fid");
         const int c_tl = tbl->find_col("traffic_light_stop_line_fids");
         const int c_sl = tbl->find_col("speed_limit_mps");
+        const int c_inter = tbl->find_col("intersection_fid");
         if (c_fid < 0 || c_rbc < 0 || c_exit < 0 || c_entry < 0) return false;
-        const int max_c = std::max({c_fid, c_rbc, c_exit, c_entry, c_tl, c_sl});
+        const int max_c = std::max({c_fid, c_rbc, c_exit, c_entry, c_tl, c_sl, c_inter});
         raw_lcs.reserve(3500);
         if (!mdb.scan_table(
                 tbl->rootpage,
                 [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
                     RawLcRow r{};
+                    r.gpkg_rowid = rid;
                     get_fid(tbl, c_fid, rid, cols, ncols, r.fid);
                     if (c_rbc < ncols) (void)cell_to_i64(cols[c_rbc], r.rbc_fid);
                     if (c_exit < ncols) (void)cell_to_i64(cols[c_exit], r.exit_lane_fid);
                     if (c_entry < ncols) (void)cell_to_i64(cols[c_entry], r.entry_lane_fid);
+                    if (c_inter >= 0 && c_inter < ncols) (void)cell_to_i64(cols[c_inter], r.intersection_fid);
                     if (c_sl >= 0 && c_sl < ncols) {
                         r.has_speed_lim = cell_to_f64_opt(cols[c_sl], r.speed_lim);
                     }
@@ -885,18 +1062,22 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         if (!tbl) return false;
         const int c_geom = tbl->find_col("geom");
         const int c_lcf = tbl->find_col("lane_connector_fid");
+        const int c_lb = tbl->find_col("left_boundary_fid");
+        const int c_rb = tbl->find_col("right_boundary_fid");
         if (c_geom < 0 || c_lcf < 0) return false;
-        const int max_c = std::max(c_geom, c_lcf);
+        const int max_c = std::max({c_geom, c_lcf, c_lb, c_rb});
         if (!mdb.scan_table(
                 tbl->rootpage,
                 [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
-                    if (ncols <= max_c || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
+                    if (ncols <= std::max(c_geom, c_lcf) || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
                     int64_t lcf = -1;
                     if (!cell_to_i64(cols[c_lcf], lcf)) return true;
                     auto it = raw_lc_map.find(lcf);
                     if (it != raw_lc_map.end()) {
                         raw_lcs[it->second].poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
                         raw_lcs[it->second].poly_rowid = rid;
+                        if (c_lb >= 0 && c_lb < ncols) (void)cell_to_i64(cols[c_lb], raw_lcs[it->second].left_bnd_fid);
+                        if (c_rb >= 0 && c_rb < ncols) (void)cell_to_i64(cols[c_rb], raw_lcs[it->second].right_bnd_fid);
                         all_poly_jobs.push_back(capture_blob(cols[c_geom].ptr, cols[c_geom].len));
                     }
                     return true;
@@ -909,6 +1090,11 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     // 5. Scan roadblocks (lane_groups_polygons) & roadblock connectors (lane_group_connectors)
     struct RawRbRow {
         int64_t fid{0};
+        int64_t gpkg_rowid{0};
+        int64_t from_rb_fid{-1};
+        int64_t to_rb_fid{-1};
+        int64_t intersection_fid{-1};
+        int32_t extra_type{-1};
         uint32_t poly_job_idx{0};
     };
     auto scan_fid_poly_table = [&](const char* tname, std::vector<RawRbRow>& out_rows) -> bool {
@@ -916,14 +1102,26 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         if (!tbl) return false;
         const int c_fid = tbl->find_col("fid");
         const int c_geom = tbl->find_col("geom");
+        const int c_from = tbl->find_col("from_lane_group_fid");
+        const int c_to = tbl->find_col("to_lane_group_fid");
+        const int c_inter = tbl->find_col("intersection_fid");
+        const int c_stype = tbl->find_col("stop_polygon_type_fid");
         if (c_fid < 0 || c_geom < 0) return false;
-        const int max_c = std::max(c_fid, c_geom);
+        const int max_c = std::max({c_fid, c_geom, c_from, c_to, c_inter, c_stype});
         if (!mdb.scan_table(
                 tbl->rootpage,
                 [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
                     if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
                     RawRbRow r{};
+                    r.gpkg_rowid = rid;
                     get_fid(tbl, c_fid, rid, cols, ncols, r.fid);
+                    if (c_from >= 0 && c_from < ncols) (void)cell_to_i64(cols[c_from], r.from_rb_fid);
+                    if (c_to >= 0 && c_to < ncols) (void)cell_to_i64(cols[c_to], r.to_rb_fid);
+                    if (c_inter >= 0 && c_inter < ncols) (void)cell_to_i64(cols[c_inter], r.intersection_fid);
+                    if (c_stype >= 0 && c_stype < ncols) {
+                        int64_t stv = -1;
+                        if (cell_to_i64(cols[c_stype], stv)) r.extra_type = static_cast<int32_t>(stv);
+                    }
                     r.poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
                     all_poly_jobs.push_back(capture_blob(cols[c_geom].ptr, cols[c_geom].len));
                     out_rows.push_back(r);
@@ -945,31 +1143,43 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     if (!scan_fid_poly_table("intersections", raw_intersections)) return false;
 
     // Drivable area = union of road_segments, intersections, generic_drivable_areas, carpark_areas
-    // Reuse raw_intersections poly_job_idx directly!
+    // Match NuPlanMap._initialize_drivable_area concatenation order and real GPKG fids!
     raw_drivable.reserve(raw_intersections.size() + 1024);
-    for (const auto& r : raw_intersections) raw_drivable.push_back(r);
-    for (const char* sub : {"road_segments", "generic_drivable_areas", "carpark_areas"}) {
+    auto append_drivable_sub = [&](const char* sub) -> bool {
         const auto* tbl = mdb.find_table(sub);
-        if (!tbl) continue;
+        if (!tbl) return true;
+        const int c_fid = tbl->find_col("fid");
         const int c_geom = tbl->find_col("geom");
-        if (c_geom < 0) continue;
-        if (!mdb.scan_table(
-                tbl->rootpage,
-                [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
-                    if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
-                    RawRbRow r{};
-                    r.fid = rid;
-                    r.poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
-                    all_poly_jobs.push_back(capture_blob(cols[c_geom].ptr, cols[c_geom].len));
-                    raw_drivable.push_back(r);
-                    return true;
-                },
-                c_geom)) {
-            return false;
-        }
+        if (c_geom < 0) return true;
+        const int max_c = std::max(c_fid, c_geom);
+        return mdb.scan_table(
+            tbl->rootpage,
+            [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
+                if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
+                RawRbRow r{};
+                r.gpkg_rowid = rid;
+                get_fid(tbl, c_fid, rid, cols, ncols, r.fid);
+                r.poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
+                all_poly_jobs.push_back(capture_blob(cols[c_geom].ptr, cols[c_geom].len));
+                raw_drivable.push_back(r);
+                return true;
+            },
+            max_c);
+    };
+    if (!append_drivable_sub("road_segments")) return false;
+    // Reuse raw_intersections poly_job_idx directly (in GPKG rowid order for tie consistency)!
+    {
+        std::vector<size_t> inter_ord(raw_intersections.size());
+        for (size_t i = 0; i < raw_intersections.size(); ++i) inter_ord[i] = i;
+        std::sort(inter_ord.begin(), inter_ord.end(), [&](size_t a, size_t b) noexcept {
+            return raw_intersections[a].gpkg_rowid < raw_intersections[b].gpkg_rowid;
+        });
+        for (size_t i : inter_ord) raw_drivable.push_back(raw_intersections[i]);
     }
+    if (!append_drivable_sub("generic_drivable_areas")) return false;
+    if (!append_drivable_sub("carpark_areas")) return false;
 
-    // 6. Parallel WKB decode + Karney WGS84->UTM projection for ALL polygons & polylines!
+    // 6. Parallel WKB decode + verified CityUtmProjector (Karney fallback) for ALL polygons & polylines!
     std::vector<DecodedPolygon> dec_polys(all_poly_jobs.size());
     std::vector<DecodedLine> dec_lines(line_jobs.size());
     std::atomic<uint8_t> decode_err{0};
@@ -980,13 +1190,13 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         if (decode_err.load(std::memory_order_relaxed)) return;
         if (idx < n_pjobs) {
             const auto& sl = all_poly_jobs[idx];
-            if (!decode_gpkg_polygon(resolve_blob(sl), sl.len, utm_zone, utm_north, dec_polys[idx])) {
+            if (!decode_gpkg_polygon(resolve_blob(sl), sl.len, utm_proj, dec_polys[idx])) {
                 decode_err.store(1, std::memory_order_relaxed);
             }
         } else {
             const size_t li = idx - n_pjobs;
             const auto& sl = line_jobs[li].blob;
-            if (!decode_gpkg_linestring(resolve_blob(sl), sl.len, utm_zone, utm_north, dec_lines[li])) {
+            if (!decode_gpkg_linestring(resolve_blob(sl), sl.len, utm_proj, dec_lines[li])) {
                 decode_err.store(1, std::memory_order_relaxed);
             }
         }
@@ -1040,6 +1250,7 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     rbc_fid_to_idx.reserve(raw_rbcs.size() * 2 + 1);
     for (uint32_t i = 0; i < raw_rbs.size(); ++i) {
         roadblocks[i].fid = raw_rbs[i].fid;
+        roadblocks[i].gpkg_rowid = raw_rbs[i].gpkg_rowid;
         roadblocks[i].is_connector = false;
         roadblocks[i].poly = committed_refs[raw_rbs[i].poly_job_idx];
         rb_fid_to_idx[raw_rbs[i].fid] = i;
@@ -1047,9 +1258,45 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     for (uint32_t i = 0; i < raw_rbcs.size(); ++i) {
         const uint32_t ri = num_roadblocks + i;
         roadblocks[ri].fid = raw_rbcs[i].fid;
+        roadblocks[ri].gpkg_rowid = raw_rbcs[i].gpkg_rowid;
+        roadblocks[ri].from_rb_fid = raw_rbcs[i].from_rb_fid;
+        roadblocks[ri].to_rb_fid = raw_rbcs[i].to_rb_fid;
+        roadblocks[ri].intersection_fid = raw_rbcs[i].intersection_fid;
         roadblocks[ri].is_connector = true;
         roadblocks[ri].poly = committed_refs[raw_rbcs[i].poly_job_idx];
         rbc_fid_to_idx[raw_rbcs[i].fid] = ri;
+    }
+    // Build roadblock <-> roadblock_connector incoming/outgoing adjacency in GPKG rowid order
+    {
+        std::vector<std::vector<uint32_t>> tmp_rb_in(roadblocks.size());
+        std::vector<std::vector<uint32_t>> tmp_rb_out(roadblocks.size());
+        // Process roadblock connectors in gpkg_rowid order so RB.incoming_edges / RB.outgoing_edges match GeoDataFrame order
+        std::vector<uint32_t> rbc_order(raw_rbcs.size());
+        for (uint32_t i = 0; i < raw_rbcs.size(); ++i) rbc_order[i] = num_roadblocks + i;
+        std::sort(rbc_order.begin(), rbc_order.end(), [&](uint32_t a, uint32_t b) noexcept {
+            return roadblocks[a].gpkg_rowid < roadblocks[b].gpkg_rowid;
+        });
+        for (uint32_t ri : rbc_order) {
+            auto from_it = rb_fid_to_idx.find(roadblocks[ri].from_rb_fid);
+            if (from_it != rb_fid_to_idx.end()) {
+                tmp_rb_out[from_it->second].push_back(ri);
+                tmp_rb_in[ri].push_back(from_it->second);
+            }
+            auto to_it = rb_fid_to_idx.find(roadblocks[ri].to_rb_fid);
+            if (to_it != rb_fid_to_idx.end()) {
+                tmp_rb_in[to_it->second].push_back(ri);
+                tmp_rb_out[ri].push_back(to_it->second);
+            }
+        }
+        for (uint32_t ri = 0; ri < roadblocks.size(); ++ri) {
+            roadblocks[ri].in_rb_start = static_cast<uint32_t>(rb_in_edges.size());
+            roadblocks[ri].in_rb_count = static_cast<uint32_t>(tmp_rb_in[ri].size());
+            rb_in_edges.insert(rb_in_edges.end(), tmp_rb_in[ri].begin(), tmp_rb_in[ri].end());
+
+            roadblocks[ri].out_rb_start = static_cast<uint32_t>(rb_out_edges.size());
+            roadblocks[ri].out_rb_count = static_cast<uint32_t>(tmp_rb_out[ri].size());
+            rb_out_edges.insert(rb_out_edges.end(), tmp_rb_out[ri].begin(), tmp_rb_out[ri].end());
+        }
     }
 
     // Lanes
@@ -1059,7 +1306,10 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     for (uint32_t i = 0; i < raw_lanes.size(); ++i) {
         auto& ln = lanes[i];
         ln.fid = raw_lanes[i].fid;
+        ln.gpkg_rowid = raw_lanes[i].gpkg_rowid;
         ln.roadblock_fid = raw_lanes[i].rb_fid;
+        ln.left_boundary_fid = raw_lanes[i].left_bnd_fid;
+        ln.right_boundary_fid = raw_lanes[i].right_bnd_fid;
         auto rbit = rb_fid_to_idx.find(ln.roadblock_fid);
         ln.roadblock_idx = (rbit != rb_fid_to_idx.end()) ? static_cast<int32_t>(rbit->second) : -1;
         ln.lane_index = raw_lanes[i].lane_idx;
@@ -1077,6 +1327,8 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     sl_fid_to_idx.reserve(raw_stops.size() * 2 + 1);
     for (uint32_t i = 0; i < raw_stops.size(); ++i) {
         stop_lines[i].fid = raw_stops[i].fid;
+        stop_lines[i].gpkg_rowid = raw_stops[i].gpkg_rowid;
+        stop_lines[i].stop_line_type_fid = raw_stops[i].extra_type;
         stop_lines[i].poly = committed_refs[raw_stops[i].poly_job_idx];
         sl_fid_to_idx[raw_stops[i].fid] = i;
     }
@@ -1092,8 +1344,12 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         auto& lc = lane_connectors[i];
         const auto& r = raw_lcs[i];
         lc.fid = r.fid;
+        lc.gpkg_rowid = r.gpkg_rowid;
         lc.rbc_fid = r.rbc_fid;
         lc.poly_rowid = r.poly_rowid;
+        lc.left_boundary_fid = r.left_bnd_fid;
+        lc.right_boundary_fid = r.right_bnd_fid;
+        lc.intersection_fid = r.intersection_fid;
         auto rbc_it = rbc_fid_to_idx.find(lc.rbc_fid);
         lc.rbc_idx = (rbc_it != rbc_fid_to_idx.end()) ? static_cast<int32_t>(rbc_it->second) : -1;
         auto ex_it = lane_fid_to_idx.find(r.exit_lane_fid);
@@ -1184,15 +1440,23 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
 
     // Intersections & Drivable Area polygon tables
     intersection_polys.resize(raw_intersections.size());
+    intersection_fids.resize(raw_intersections.size());
+    intersection_rowids.resize(raw_intersections.size());
+    inter_fid_to_idx.reserve(raw_intersections.size() * 2 + 1);
     std::vector<NativeBBox> inter_bboxes(raw_intersections.size());
     for (size_t i = 0; i < raw_intersections.size(); ++i) {
         intersection_polys[i] = committed_refs[raw_intersections[i].poly_job_idx];
+        intersection_fids[i] = raw_intersections[i].fid;
+        intersection_rowids[i] = raw_intersections[i].gpkg_rowid;
+        inter_fid_to_idx[raw_intersections[i].fid] = static_cast<uint32_t>(i);
         inter_bboxes[i] = intersection_polys[i].bbox;
     }
     drivable_polys.resize(raw_drivable.size());
+    drivable_fids.resize(raw_drivable.size());
     std::vector<NativeBBox> driv_bboxes(raw_drivable.size());
     for (size_t i = 0; i < raw_drivable.size(); ++i) {
         drivable_polys[i] = committed_refs[raw_drivable[i].poly_job_idx];
+        drivable_fids[i] = raw_drivable[i].fid;
         driv_bboxes[i] = drivable_polys[i].bbox;
     }
 
@@ -1206,18 +1470,441 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
 }
 
 // ---------------------------------------------------------------------------
-// Exact Geometry Predicates
+// Thread-safe lazy loader for feature layers (boundaries, lc_geoms, crosswalks,
+// walkways, carpark_areas, and extra BVHs).
 // ---------------------------------------------------------------------------
-bool NativeCityMap::ring_contains_strict(const NativeRing& r, double x, double y, bool& on_boundary) const noexcept {
+std::shared_ptr<const NativeFeatureLayers> NativeCityMap::ensure_feature_layers(int num_threads) const {
+    std::call_once(feature_layers_once_, [&]() {
+        MmapSqliteDb mdb;
+        if (!mdb.open(gpkg_path.c_str())) {
+            return;
+        }
+        auto fl = std::make_shared<NativeFeatureLayers>();
+
+        // Zero-copy mmap / overflow-arena blob capture
+        std::vector<uint8_t> overflow_arena;
+        const uint8_t* const mmap_base = mdb.data();
+        const uintptr_t mmap_lo = reinterpret_cast<uintptr_t>(mmap_base);
+        const uintptr_t mmap_hi = mmap_lo + mdb.file_size();
+        struct RawSlice {
+            bool in_arena{false};
+            size_t off{0};
+            size_t len{0};
+        };
+        auto capture_blob = [&](const uint8_t* ptr, size_t len) -> RawSlice {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+            if (addr >= mmap_lo && addr + len <= mmap_hi) {
+                return RawSlice{false, static_cast<size_t>(addr - mmap_lo), len};
+            }
+            const size_t off = overflow_arena.size();
+            overflow_arena.insert(overflow_arena.end(), ptr, ptr + len);
+            return RawSlice{true, off, len};
+        };
+        auto resolve_blob = [&](const RawSlice& s) noexcept -> const uint8_t* {
+            return s.in_arena ? (overflow_arena.data() + s.off) : (mmap_base + s.off);
+        };
+        auto get_fid = [](const SqliteTableSchema* tbl, int c_fid, int64_t rowid,
+                          const SqliteCellVal* cols, int ncols, int64_t& out) {
+            if (c_fid == tbl->rowid_alias_col && (c_fid >= ncols || cols[c_fid].kind == SqliteCellVal::Kind::Null)) {
+                out = rowid;
+                return;
+            }
+            if (c_fid >= 0 && c_fid < ncols && cell_to_i64(cols[c_fid], out)) return;
+            out = rowid;
+        };
+
+        struct RawFeatLine {
+            int64_t fid{0};
+            uint8_t kind{0};  // 0 = boundary, 1 = lc_geom
+            RawSlice blob{};
+        };
+        struct RawFeatPoly {
+            int64_t fid{0};
+            int64_t gpkg_rowid{0};
+            uint8_t kind{0};  // 0 = crosswalk, 1 = walkway, 2 = carpark
+            RawSlice blob{};
+        };
+        std::vector<RawFeatLine> line_jobs;
+        std::vector<RawFeatPoly> poly_jobs;
+        line_jobs.reserve(16000);
+        poly_jobs.reserve(1024);
+
+        // 1. Scan boundaries
+        if (const auto* tbl = mdb.find_table("boundaries")) {
+            const int c_fid = tbl->find_col("fid");
+            const int c_geom = tbl->find_col("geom");
+            if (c_fid >= 0 && c_geom >= 0) {
+                const int mc = std::max(c_fid, c_geom);
+                (void)mdb.scan_table(
+                    tbl->rootpage,
+                    [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
+                        if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
+                        RawFeatLine j{};
+                        get_fid(tbl, c_fid, rid, cols, ncols, j.fid);
+                        j.kind = 0;
+                        j.blob = capture_blob(cols[c_geom].ptr, cols[c_geom].len);
+                        line_jobs.push_back(j);
+                        return true;
+                    },
+                    mc);
+            }
+        }
+
+        // 2. Scan lane_connectors.geom (LineStrings used by NuPlanMap.get_proximal_map_objects!)
+        if (const auto* tbl = mdb.find_table("lane_connectors")) {
+            const int c_fid = tbl->find_col("fid");
+            const int c_geom = tbl->find_col("geom");
+            if (c_fid >= 0 && c_geom >= 0) {
+                const int mc = std::max(c_fid, c_geom);
+                (void)mdb.scan_table(
+                    tbl->rootpage,
+                    [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
+                        if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
+                        RawFeatLine j{};
+                        get_fid(tbl, c_fid, rid, cols, ncols, j.fid);
+                        j.kind = 1;
+                        j.blob = capture_blob(cols[c_geom].ptr, cols[c_geom].len);
+                        line_jobs.push_back(j);
+                        return true;
+                    },
+                    mc);
+            }
+        }
+
+        // 3. Scan crosswalks, walkways, carpark_areas
+        const char* poly_tables[3] = {"crosswalks", "walkways", "carpark_areas"};
+        for (uint8_t k = 0; k < 3; ++k) {
+            if (const auto* tbl = mdb.find_table(poly_tables[k])) {
+                const int c_fid = tbl->find_col("fid");
+                const int c_geom = tbl->find_col("geom");
+                if (c_fid >= 0 && c_geom >= 0) {
+                    const int mc = std::max(c_fid, c_geom);
+                    (void)mdb.scan_table(
+                        tbl->rootpage,
+                        [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
+                            if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
+                            RawFeatPoly j{};
+                            j.gpkg_rowid = rid;
+                            get_fid(tbl, c_fid, rid, cols, ncols, j.fid);
+                            j.kind = k;
+                            j.blob = capture_blob(cols[c_geom].ptr, cols[c_geom].len);
+                            poly_jobs.push_back(j);
+                            return true;
+                        },
+                        mc);
+                }
+            }
+        }
+
+        // 4. Parallel WKB decode + verified CityUtmProjector + polyline arc-length/headings!
+        struct DecodedFeatLine {
+            DecodedLine dl;
+            std::vector<double> cum_s;
+            std::vector<double> headings;
+            double total_len{0.0};
+        };
+        std::vector<DecodedFeatLine> dec_lines(line_jobs.size());
+        std::vector<uint8_t> line_ok(line_jobs.size(), 0);
+        std::vector<DecodedPolygon> dec_polys(poly_jobs.size());
+        std::vector<uint8_t> poly_ok(poly_jobs.size(), 0);
+        const size_t n_lj = line_jobs.size();
+        const size_t total_j = n_lj + poly_jobs.size();
+        parallel_for_range(total_j, num_threads, [&](size_t idx) {
+            if (idx < n_lj) {
+                const auto& sl = line_jobs[idx].blob;
+                auto& fline = dec_lines[idx];
+                if (decode_gpkg_linestring(resolve_blob(sl), sl.len, utm_proj, fline.dl)) {
+                    const uint32_t np = static_cast<uint32_t>(fline.dl.xy.size() / 2);
+                    if (np >= 2) {
+                        fline.cum_s.resize(np);
+                        fline.headings.resize(np);
+                        double cum = 0.0;
+                        fline.cum_s[0] = 0.0;
+                        for (uint32_t k = 0; k + 1 < np; ++k) {
+                            const double dx = fline.dl.xy[2 * (k + 1)] - fline.dl.xy[2 * k];
+                            const double dy = fline.dl.xy[2 * (k + 1) + 1] - fline.dl.xy[2 * k + 1];
+                            cum += std::hypot(dx, dy);
+                            fline.cum_s[k + 1] = cum;
+                            fline.headings[k] = std::atan2(dy, dx);
+                        }
+                        fline.headings[np - 1] = fline.headings[np - 2];
+                        fline.total_len = cum;
+                    }
+                    line_ok[idx] = 1;
+                }
+            } else {
+                const size_t pi = idx - n_lj;
+                const auto& sl = poly_jobs[pi].blob;
+                if (decode_gpkg_polygon(resolve_blob(sl), sl.len, utm_proj, dec_polys[pi])) {
+                    poly_ok[pi] = 1;
+                }
+            }
+        });
+
+        // 5. Commit boundaries and lc_geoms (pre-reserved to avoid arena reallocations)
+        size_t total_line_pts = 0;
+        size_t n_bnds = 0;
+        for (size_t i = 0; i < n_lj; ++i) {
+            if (!line_ok[i]) continue;
+            const size_t np = dec_lines[i].dl.xy.size() / 2;
+            if (np < 2) continue;
+            total_line_pts += np;
+            if (line_jobs[i].kind == 0) ++n_bnds;
+        }
+        fl->line_xy.reserve(total_line_pts * 2U);
+        fl->line_cum_s.reserve(total_line_pts);
+        fl->line_headings.reserve(total_line_pts);
+        fl->lc_geoms.resize(lane_connectors.size());
+        fl->boundaries.reserve(n_bnds);
+        fl->boundary_fid_to_idx.reserve(n_bnds * 2 + 1);
+        auto append_line = [&](const DecodedFeatLine& fline, int64_t fid) -> NativeBaseline {
+            NativeBaseline bl{};
+            const uint32_t np = static_cast<uint32_t>(fline.dl.xy.size() / 2);
+            if (np < 2) return bl;
+            bl.fid = fid;
+            bl.pt_start = static_cast<uint32_t>(fl->line_xy.size() / 2);
+            bl.pt_count = np;
+            bl.bbox = fline.dl.bbox;
+            bl.total_length = fline.total_len;
+            fl->line_xy.insert(fl->line_xy.end(), fline.dl.xy.begin(), fline.dl.xy.end());
+            fl->line_cum_s.insert(fl->line_cum_s.end(), fline.cum_s.begin(), fline.cum_s.end());
+            fl->line_headings.insert(fl->line_headings.end(), fline.headings.begin(), fline.headings.end());
+            return bl;
+        };
+        for (size_t i = 0; i < n_lj; ++i) {
+            if (!line_ok[i]) continue;
+            const auto& job = line_jobs[i];
+            if (job.kind == 0) {
+                NativeBaseline bl = append_line(dec_lines[i], job.fid);
+                if (bl.pt_count >= 2) {
+                    const uint32_t bidx = static_cast<uint32_t>(fl->boundaries.size());
+                    fl->boundaries.push_back(bl);
+                    fl->boundary_fid_to_idx[job.fid] = bidx;
+                }
+            } else {
+                auto lcit = lc_fid_to_idx.find(job.fid);
+                if (lcit != lc_fid_to_idx.end()) {
+                    fl->lc_geoms[lcit->second] = append_line(dec_lines[i], job.fid);
+                }
+            }
+        }
+
+        // Resolve O(1) boundary indices for every lane & lane_connector
+        fl->lane_left_bnd_idx.assign(lanes.size(), -1);
+        fl->lane_right_bnd_idx.assign(lanes.size(), -1);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto itl = fl->boundary_fid_to_idx.find(lanes[i].left_boundary_fid);
+            if (itl != fl->boundary_fid_to_idx.end()) fl->lane_left_bnd_idx[i] = static_cast<int32_t>(itl->second);
+            auto itr = fl->boundary_fid_to_idx.find(lanes[i].right_boundary_fid);
+            if (itr != fl->boundary_fid_to_idx.end()) fl->lane_right_bnd_idx[i] = static_cast<int32_t>(itr->second);
+        }
+        fl->lc_left_bnd_idx.assign(lane_connectors.size(), -1);
+        fl->lc_right_bnd_idx.assign(lane_connectors.size(), -1);
+        for (size_t i = 0; i < lane_connectors.size(); ++i) {
+            auto itl = fl->boundary_fid_to_idx.find(lane_connectors[i].left_boundary_fid);
+            if (itl != fl->boundary_fid_to_idx.end()) fl->lc_left_bnd_idx[i] = static_cast<int32_t>(itl->second);
+            auto itr = fl->boundary_fid_to_idx.find(lane_connectors[i].right_boundary_fid);
+            if (itr != fl->boundary_fid_to_idx.end()) fl->lc_right_bnd_idx[i] = static_cast<int32_t>(itr->second);
+        }
+
+        // 6. Commit polygons for crosswalks, walkways, carpark_areas (pre-reserved)
+        size_t total_parts = 0, total_rings = 0, total_poly_xy = 0;
+        size_t cnt_kind[3] = {0, 0, 0};
+        for (size_t i = 0; i < poly_jobs.size(); ++i) {
+            if (!poly_ok[i]) continue;
+            ++cnt_kind[poly_jobs[i].kind];
+            total_parts += dec_polys[i].parts.size();
+            for (const auto& pt : dec_polys[i].parts) {
+                total_rings += pt.rings.size();
+                for (const auto& r : pt.rings) total_poly_xy += r.xy.size();
+            }
+        }
+        fl->parts.reserve(total_parts);
+        fl->rings.reserve(total_rings);
+        fl->poly_xy.reserve(total_poly_xy);
+        fl->crosswalks.reserve(cnt_kind[0]);
+        fl->cw_fid_to_idx.reserve(cnt_kind[0] * 2 + 1);
+        fl->walkways.reserve(cnt_kind[1]);
+        fl->wk_fid_to_idx.reserve(cnt_kind[1] * 2 + 1);
+        fl->carpark_areas.reserve(cnt_kind[2]);
+        fl->cp_fid_to_idx.reserve(cnt_kind[2] * 2 + 1);
+        auto commit_fl_poly = [&](const DecodedPolygon& dp) -> NativePolygonRef {
+            NativePolygonRef ref{};
+            ref.part_start = static_cast<uint32_t>(fl->parts.size());
+            ref.part_count = static_cast<uint32_t>(dp.parts.size());
+            ref.bbox = dp.bbox;
+            for (const auto& pt : dp.parts) {
+                NativePolyPart np{};
+                np.ring_start = static_cast<uint32_t>(fl->rings.size());
+                np.ring_count = static_cast<uint32_t>(pt.rings.size());
+                np.bbox = pt.bbox;
+                for (const auto& r : pt.rings) {
+                    NativeRing nr{};
+                    nr.pt_start = static_cast<uint32_t>(fl->poly_xy.size() / 2);
+                    nr.pt_count = static_cast<uint32_t>(r.xy.size() / 2);
+                    nr.bbox = r.bbox;
+                    fl->poly_xy.insert(fl->poly_xy.end(), r.xy.begin(), r.xy.end());
+                    fl->rings.push_back(nr);
+                }
+                fl->parts.push_back(np);
+            }
+            return ref;
+        };
+        for (size_t i = 0; i < poly_jobs.size(); ++i) {
+            if (!poly_ok[i]) continue;
+            NativeNamedPoly np{};
+            np.fid = poly_jobs[i].fid;
+            np.gpkg_rowid = poly_jobs[i].gpkg_rowid;
+            np.poly = commit_fl_poly(dec_polys[i]);
+            if (poly_jobs[i].kind == 0) {
+                fl->cw_fid_to_idx[np.fid] = static_cast<uint32_t>(fl->crosswalks.size());
+                fl->crosswalks.push_back(np);
+            } else if (poly_jobs[i].kind == 1) {
+                fl->wk_fid_to_idx[np.fid] = static_cast<uint32_t>(fl->walkways.size());
+                fl->walkways.push_back(np);
+            } else {
+                fl->cp_fid_to_idx[np.fid] = static_cast<uint32_t>(fl->carpark_areas.size());
+                fl->carpark_areas.push_back(np);
+            }
+        }
+
+        // 7. Build spatial BVHs for all 7 extra layers in parallel (all threads joined before return -> fork-safe!)
+        auto build_bvh_job = [&](size_t jid) {
+            if (jid == 0) {
+                std::vector<NativeBBox> bb(fl->lc_geoms.size());
+                for (size_t i = 0; i < fl->lc_geoms.size(); ++i) {
+                    bb[i] = (fl->lc_geoms[i].pt_count >= 2) ? fl->lc_geoms[i].bbox : lane_connectors[i].poly.bbox;
+                }
+                fl->lc_geom_bvh.build(bb);
+            } else if (jid == 1) {
+                std::vector<NativeBBox> bb(num_roadblocks);
+                for (uint32_t i = 0; i < num_roadblocks; ++i) bb[i] = roadblocks[i].poly.bbox;
+                fl->rb_bvh.build(bb);
+            } else if (jid == 2) {
+                const size_t n_rbc = roadblocks.size() - num_roadblocks;
+                std::vector<NativeBBox> bb(n_rbc);
+                for (size_t i = 0; i < n_rbc; ++i) bb[i] = roadblocks[num_roadblocks + i].poly.bbox;
+                fl->rbc_bvh.build(bb);
+            } else if (jid == 3) {
+                std::vector<NativeBBox> bb(stop_lines.size());
+                for (size_t i = 0; i < stop_lines.size(); ++i) bb[i] = stop_lines[i].poly.bbox;
+                fl->sl_bvh.build(bb);
+            } else if (jid == 4) {
+                std::vector<NativeBBox> bb(fl->crosswalks.size());
+                for (size_t i = 0; i < fl->crosswalks.size(); ++i) bb[i] = fl->crosswalks[i].poly.bbox;
+                fl->cw_bvh.build(bb);
+            } else if (jid == 5) {
+                std::vector<NativeBBox> bb(fl->walkways.size());
+                for (size_t i = 0; i < fl->walkways.size(); ++i) bb[i] = fl->walkways[i].poly.bbox;
+                fl->wk_bvh.build(bb);
+            } else if (jid == 6) {
+                std::vector<NativeBBox> bb(fl->carpark_areas.size());
+                for (size_t i = 0; i < fl->carpark_areas.size(); ++i) bb[i] = fl->carpark_areas[i].poly.bbox;
+                fl->cp_bvh.build(bb);
+            }
+        };
+        if (num_threads <= 1) {
+            for (size_t j = 0; j < 7; ++j) build_bvh_job(j);
+        } else {
+            const int nt = std::min(num_threads, 7);
+            std::atomic<size_t> next_j{0};
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(nt));
+            for (int t = 0; t < nt; ++t) {
+                ths.emplace_back([&]() {
+                    for (;;) {
+                        const size_t j = next_j.fetch_add(1, std::memory_order_relaxed);
+                        if (j >= 7) break;
+                        build_bvh_job(j);
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        feature_layers_ = std::move(fl);
+    });
+    return feature_layers_;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Geometry Predicates (arena-parameterized + NativeCityMap wrappers)
+// ---------------------------------------------------------------------------
+namespace {
+inline bool seg_intersects_box_2d(
+    double x0, double y0, double x1, double y1,
+    double minx, double miny, double maxx, double maxy) noexcept {
+    if (std::max(x0, x1) < minx || std::min(x0, x1) > maxx ||
+        std::max(y0, y1) < miny || std::min(y0, y1) > maxy) {
+        return false;
+    }
+    if ((x0 >= minx && x0 <= maxx && y0 >= miny && y0 <= maxy) ||
+        (x1 >= minx && x1 <= maxx && y1 >= miny && y1 <= maxy)) {
+        return true;
+    }
+    double t0 = 0.0, t1 = 1.0;
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    if (dx == 0.0) {
+        if (x0 < minx || x0 > maxx) return false;
+    } else {
+        const double inv = 1.0 / dx;
+        double ta = (minx - x0) * inv;
+        double tb = (maxx - x0) * inv;
+        if (ta > tb) std::swap(ta, tb);
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) return false;
+    }
+    if (dy == 0.0) {
+        if (y0 < miny || y0 > maxy) return false;
+    } else {
+        const double inv = 1.0 / dy;
+        double ta = (miny - y0) * inv;
+        double tb = (maxy - y0) * inv;
+        if (ta > tb) std::swap(ta, tb);
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) return false;
+    }
+    return t0 <= t1;
+}
+
+inline bool poly_covers_point_v(
+    const PolyArenaView& av, const NativePolygonRef& pref, double x, double y) noexcept {
+    if (pref.part_count == 0 || !pref.bbox.contains_pt(x, y)) return false;
+    for (uint32_t pi = 0; pi < pref.part_count; ++pi) {
+        const auto& part = av.parts[pref.part_start + pi];
+        if (part.ring_count == 0 || !part.bbox.contains_pt(x, y)) continue;
+        bool on_b = false;
+        const bool in_ext = NativeCityMap::ring_contains_strict_v(av, av.rings[part.ring_start], x, y, on_b);
+        if (on_b) return true;
+        if (!in_ext) continue;
+        bool strictly_in_hole = false;
+        for (uint32_t ri = 1; ri < part.ring_count; ++ri) {
+            bool hb = false;
+            if (NativeCityMap::ring_contains_strict_v(av, av.rings[part.ring_start + ri], x, y, hb)) {
+                strictly_in_hole = true;
+                break;
+            }
+            if (hb) return true;
+        }
+        if (!strictly_in_hole) return true;
+    }
+    return false;
+}
+}  // namespace
+
+bool NativeCityMap::ring_contains_strict_v(
+    const PolyArenaView& av, const NativeRing& r, double x, double y, bool& on_boundary) noexcept {
     on_boundary = false;
     if (!r.bbox.contains_pt(x, y) || r.pt_count < 4) return false;
-    const double* xy = poly_xy.data() + static_cast<size_t>(r.pt_start) * 2U;
+    const double* xy = av.poly_xy + static_cast<size_t>(r.pt_start) * 2U;
     const uint32_t n_seg = r.pt_count - 1U;
     bool inside = false;
     for (uint32_t i = 0; i < n_seg; ++i) {
         const double x1 = xy[2 * i], y1 = xy[2 * i + 1];
         const double x2 = xy[2 * i + 2], y2 = xy[2 * i + 3];
-        // Boundary check: collinear and within segment bounding box
         if ((x >= std::min(x1, x2) && x <= std::max(x1, x2)) &&
             (y >= std::min(y1, y2) && y <= std::max(y1, y2))) {
             const double cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
@@ -1226,7 +1913,6 @@ bool NativeCityMap::ring_contains_strict(const NativeRing& r, double x, double y
                 return false;
             }
         }
-        // Standard half-open horizontal ray casting (+X ray)
         if ((y1 > y) != (y2 > y)) {
             const double x_int = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
             if (x == x_int) {
@@ -1241,19 +1927,20 @@ bool NativeCityMap::ring_contains_strict(const NativeRing& r, double x, double y
     return inside;
 }
 
-bool NativeCityMap::poly_contains_point(const NativePolygonRef& pref, double x, double y) const noexcept {
+bool NativeCityMap::poly_contains_point_v(
+    const PolyArenaView& av, const NativePolygonRef& pref, double x, double y) noexcept {
     if (pref.part_count == 0 || !pref.bbox.contains_pt(x, y)) return false;
     for (uint32_t pi = 0; pi < pref.part_count; ++pi) {
-        const auto& part = parts[pref.part_start + pi];
+        const auto& part = av.parts[pref.part_start + pi];
         if (part.ring_count == 0 || !part.bbox.contains_pt(x, y)) continue;
         bool on_b = false;
-        if (!ring_contains_strict(rings[part.ring_start], x, y, on_b)) {
+        if (!ring_contains_strict_v(av, av.rings[part.ring_start], x, y, on_b)) {
             continue;
         }
         bool in_hole = false;
         for (uint32_t ri = 1; ri < part.ring_count; ++ri) {
             bool hole_b = false;
-            if (ring_contains_strict(rings[part.ring_start + ri], x, y, hole_b) || hole_b) {
+            if (ring_contains_strict_v(av, av.rings[part.ring_start + ri], x, y, hole_b) || hole_b) {
                 in_hole = true;
                 break;
             }
@@ -1263,26 +1950,26 @@ bool NativeCityMap::poly_contains_point(const NativePolygonRef& pref, double x, 
     return false;
 }
 
-double NativeCityMap::poly_distance_to_point(
-    const NativePolygonRef& pref, double x, double y, double ub) const noexcept {
+double NativeCityMap::poly_distance_to_point_v(
+    const PolyArenaView& av, const NativePolygonRef& pref, double x, double y, double ub) noexcept {
     if (pref.part_count == 0) return std::numeric_limits<double>::infinity();
     const double ub_sq = (ub < 1e150) ? (ub * ub) : std::numeric_limits<double>::infinity();
     if (pref.bbox.dist_sq_to_pt(x, y) >= ub_sq) return ub;
 
     double best_sq = ub_sq;
     for (uint32_t pi = 0; pi < pref.part_count; ++pi) {
-        const auto& part = parts[pref.part_start + pi];
+        const auto& part = av.parts[pref.part_start + pi];
         if (part.ring_count == 0) continue;
         if (part.bbox.dist_sq_to_pt(x, y) >= best_sq) continue;
         if (part.bbox.contains_pt(x, y)) {
             bool on_b = false;
-            const bool in_ext = ring_contains_strict(rings[part.ring_start], x, y, on_b);
+            const bool in_ext = ring_contains_strict_v(av, av.rings[part.ring_start], x, y, on_b);
             if (on_b) return 0.0;
             if (in_ext) {
                 bool in_hole = false;
                 for (uint32_t ri = 1; ri < part.ring_count; ++ri) {
                     bool hb = false;
-                    if (ring_contains_strict(rings[part.ring_start + ri], x, y, hb)) {
+                    if (ring_contains_strict_v(av, av.rings[part.ring_start + ri], x, y, hb)) {
                         in_hole = true;
                         break;
                     }
@@ -1292,9 +1979,9 @@ double NativeCityMap::poly_distance_to_point(
             }
         }
         for (uint32_t ri = 0; ri < part.ring_count; ++ri) {
-            const auto& ring = rings[part.ring_start + ri];
+            const auto& ring = av.rings[part.ring_start + ri];
             if (ring.bbox.dist_sq_to_pt(x, y) >= best_sq) continue;
-            const double* xy = poly_xy.data() + static_cast<size_t>(ring.pt_start) * 2U;
+            const double* xy = av.poly_xy + static_cast<size_t>(ring.pt_start) * 2U;
             const uint32_t n_seg = ring.pt_count - 1U;
             for (uint32_t i = 0; i < n_seg; ++i) {
                 const double d2 = pt_seg_dist_sq(x, y, xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3]);
@@ -1306,6 +1993,86 @@ double NativeCityMap::poly_distance_to_point(
         }
     }
     return std::sqrt(best_sq);
+}
+
+bool NativeCityMap::poly_intersects_box_v(
+    const PolyArenaView& av, const NativePolygonRef& pref,
+    double minx, double miny, double maxx, double maxy) noexcept {
+    if (pref.part_count == 0) return false;
+    const NativeBBox qb{minx, miny, maxx, maxy};
+    if (!pref.bbox.overlaps(qb)) return false;
+    // Fast check: any of the 4 box corners covered by polygon
+    if (poly_covers_point_v(av, pref, minx, miny) || poly_covers_point_v(av, pref, maxx, miny) ||
+        poly_covers_point_v(av, pref, maxx, maxy) || poly_covers_point_v(av, pref, minx, maxy)) {
+        return true;
+    }
+    // Check if any ring segment intersects (or has a vertex inside) the closed box
+    for (uint32_t pi = 0; pi < pref.part_count; ++pi) {
+        const auto& part = av.parts[pref.part_start + pi];
+        if (!part.bbox.overlaps(qb)) continue;
+        for (uint32_t ri = 0; ri < part.ring_count; ++ri) {
+            const auto& ring = av.rings[part.ring_start + ri];
+            if (!ring.bbox.overlaps(qb) || ring.pt_count < 2) continue;
+            const double* xy = av.poly_xy + static_cast<size_t>(ring.pt_start) * 2U;
+            const uint32_t n_seg = ring.pt_count - 1U;
+            for (uint32_t i = 0; i < n_seg; ++i) {
+                if (seg_intersects_box_2d(
+                        xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3], minx, miny, maxx, maxy)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool NativeCityMap::line_intersects_box(
+    const double* xy, uint32_t pt_count, const NativeBBox& bbox,
+    double minx, double miny, double maxx, double maxy) noexcept {
+    if (pt_count < 2) return false;
+    if (!bbox.overlaps(NativeBBox{minx, miny, maxx, maxy})) return false;
+    for (uint32_t i = 0; i + 1 < pt_count; ++i) {
+        if (seg_intersects_box_2d(
+                xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3], minx, miny, maxx, maxy)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+double NativeCityMap::line_distance_to_point(
+    const double* xy, uint32_t pt_count, const NativeBBox& bbox,
+    double x, double y, double ub) noexcept {
+    if (pt_count < 2) return std::numeric_limits<double>::infinity();
+    const double ub_sq = (ub < 1e150) ? (ub * ub) : std::numeric_limits<double>::infinity();
+    if (bbox.dist_sq_to_pt(x, y) >= ub_sq) return ub;
+    double best_sq = ub_sq;
+    for (uint32_t i = 0; i + 1 < pt_count; ++i) {
+        const double d2 = pt_seg_dist_sq(x, y, xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3]);
+        if (d2 < best_sq) {
+            best_sq = d2;
+            if (best_sq == 0.0) return 0.0;
+        }
+    }
+    return std::sqrt(best_sq);
+}
+
+bool NativeCityMap::ring_contains_strict(const NativeRing& r, double x, double y, bool& on_boundary) const noexcept {
+    return ring_contains_strict_v(arena_view(), r, x, y, on_boundary);
+}
+
+bool NativeCityMap::poly_contains_point(const NativePolygonRef& pref, double x, double y) const noexcept {
+    return poly_contains_point_v(arena_view(), pref, x, y);
+}
+
+double NativeCityMap::poly_distance_to_point(
+    const NativePolygonRef& pref, double x, double y, double ub) const noexcept {
+    return poly_distance_to_point_v(arena_view(), pref, x, y, ub);
+}
+
+bool NativeCityMap::poly_intersects_box(
+    const NativePolygonRef& pref, double minx, double miny, double maxx, double maxy) const noexcept {
+    return poly_intersects_box_v(arena_view(), pref, minx, miny, maxx, maxy);
 }
 
 bool NativeCityMap::poly_intersects_linestring(const NativePolygonRef& pref, const NativeBaseline& bl) const noexcept {
@@ -1642,7 +2409,9 @@ void NativeCityMap::get_all_lcs_at(double x, double y, std::vector<uint32_t>& ou
 }
 
 double NativeCityMap::distance_to_nearest_drivable(double x, double y) const noexcept {
-    if (drivable_bvh.nodes.empty()) return std::numeric_limits<double>::infinity();
+    if (drivable_bvh.nodes.empty() || !std::isfinite(x) || !std::isfinite(y)) {
+        return std::numeric_limits<double>::infinity();
+    }
     double best_d = std::numeric_limits<double>::infinity();
     double best_sq = std::numeric_limits<double>::infinity();
     // Branch-and-bound traversal ordered by closer child bbox first
@@ -1685,14 +2454,14 @@ double NativeCityMap::distance_to_nearest_drivable(double x, double y) const noe
 }
 
 // ---------------------------------------------------------------------------
-// Baseline Path Queries
+// Generic Polyline Queries (shared by baselines AND boundaries)
 // ---------------------------------------------------------------------------
-double NativeCityMap::baseline_project_point(int32_t bl_idx, double x, double y, bool /*math_exact*/) const noexcept {
-    if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= baselines.size()) return 0.0;
-    const auto& bl = baselines[static_cast<size_t>(bl_idx)];
+double NativeCityMap::polyline_project_point_v(
+    const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+    double x, double y) noexcept {
     if (bl.pt_count < 2) return 0.0;
-    const double* xy = line_xy.data() + static_cast<size_t>(bl.pt_start) * 2U;
-    const double* cs = line_cum_s.data() + bl.pt_start;
+    const double* xy = line_xy_base + static_cast<size_t>(bl.pt_start) * 2U;
+    const double* cs = line_cum_s_base + bl.pt_start;
     const uint32_t n_seg = bl.pt_count - 1U;
     double best_d2 = std::numeric_limits<double>::infinity();
     uint32_t best_i = 0;
@@ -1720,11 +2489,17 @@ double NativeCityMap::baseline_project_point(int32_t bl_idx, double x, double y,
     return cs[best_i] + best_t * (cs[best_i + 1] - cs[best_i]);
 }
 
-void NativeCityMap::baseline_interpolate(int32_t bl_idx, double s, double& out_x, double& out_y) const noexcept {
-    const auto& bl = baselines[static_cast<size_t>(bl_idx)];
-    const double* xy = line_xy.data() + static_cast<size_t>(bl.pt_start) * 2U;
-    const double* cs = line_cum_s.data() + bl.pt_start;
-    if (s <= 0.0) {
+void NativeCityMap::polyline_interpolate_v(
+    const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+    double s, double& out_x, double& out_y) noexcept {
+    if (bl.pt_count == 0) {
+        out_x = 0.0;
+        out_y = 0.0;
+        return;
+    }
+    const double* xy = line_xy_base + static_cast<size_t>(bl.pt_start) * 2U;
+    const double* cs = line_cum_s_base + bl.pt_start;
+    if (s <= 0.0 || bl.pt_count == 1) {
         out_x = xy[0];
         out_y = xy[1];
         return;
@@ -1743,25 +2518,26 @@ void NativeCityMap::baseline_interpolate(int32_t bl_idx, double s, double& out_x
     out_y = xy[2 * idx + 1] + t * (xy[2 * idx + 3] - xy[2 * idx + 1]);
 }
 
-void NativeCityMap::baseline_nearest_pose(
-    int32_t bl_idx, double x, double y, double& out_x, double& out_y, double& out_h, double& out_s) const noexcept {
-    const double s = baseline_project_point(bl_idx, x, y);
+void NativeCityMap::polyline_nearest_pose_v(
+    const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+    double x, double y, double& out_x, double& out_y, double& out_h, double& out_s) noexcept {
+    const double s = polyline_project_point_v(bl, line_xy_base, line_cum_s_base, x, y);
     out_s = s;
-    baseline_interpolate(bl_idx, s, out_x, out_y);
-    // Exact NuPlanPolylineMapObject.get_nearest_pose_from_position heading (distance_for_heading_estimation = 0.5)
+    polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s, out_x, out_y);
     constexpr double kDh = 0.5;
     double x2 = 0.0, y2 = 0.0;
-    baseline_interpolate(bl_idx, s + kDh, x2, y2);
+    polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s + kDh, x2, y2);
     if (x2 == out_x && y2 == out_y) {
-        baseline_interpolate(bl_idx, s - kDh, x2, y2);
+        polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s - kDh, x2, y2);
         out_h = std::atan2(out_y - y2, out_x - x2);
     } else {
         out_h = std::atan2(y2 - out_y, x2 - out_x);
     }
 }
 
-double NativeCityMap::baseline_curvature_at(int32_t bl_idx, double s, double dist_curv) const noexcept {
-    const auto& bl = baselines[static_cast<size_t>(bl_idx)];
+double NativeCityMap::polyline_curvature_at_v(
+    const NativeBaseline& bl, const double* line_xy_base, const double* line_cum_s_base,
+    double s, double dist_curv) noexcept {
     const double L = bl.total_length;
     double s1 = 0.0, s2 = 0.0, s3 = 0.0;
     if (L < 2.0 * dist_curv) {
@@ -1782,9 +2558,9 @@ double NativeCityMap::baseline_curvature_at(int32_t bl_idx, double s, double dis
         s3 = s + dist_curv;
     }
     double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0, x3 = 0.0, y3 = 0.0;
-    baseline_interpolate(bl_idx, s1, x1, y1);
-    baseline_interpolate(bl_idx, s2, x2, y2);
-    baseline_interpolate(bl_idx, s3, x3, y3);
+    polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s1, x1, y1);
+    polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s2, x2, y2);
+    polyline_interpolate_v(bl, line_xy_base, line_cum_s_base, s3, x3, y3);
     const double a = std::hypot(x1 - x2, y1 - y2);
     const double b = std::hypot(x2 - x3, y2 - y3);
     const double c = std::hypot(x3 - x1, y3 - y1);
@@ -1796,6 +2572,42 @@ double NativeCityMap::baseline_curvature_at(int32_t bl_idx, double s, double dis
     const double cross = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
     const double pos = (cross > 0.0) ? 1.0 : ((cross < 0.0) ? -1.0 : 0.0);
     return pos * curv;
+}
+
+// ---------------------------------------------------------------------------
+// Baseline Path Queries
+// ---------------------------------------------------------------------------
+double NativeCityMap::baseline_project_point(int32_t bl_idx, double x, double y, bool /*math_exact*/) const noexcept {
+    if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= baselines.size()) return 0.0;
+    return polyline_project_point_v(baselines[static_cast<size_t>(bl_idx)], line_xy.data(), line_cum_s.data(), x, y);
+}
+
+void NativeCityMap::baseline_interpolate(int32_t bl_idx, double s, double& out_x, double& out_y) const noexcept {
+    if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= baselines.size()) {
+        out_x = 0.0;
+        out_y = 0.0;
+        return;
+    }
+    polyline_interpolate_v(baselines[static_cast<size_t>(bl_idx)], line_xy.data(), line_cum_s.data(), s, out_x, out_y);
+}
+
+void NativeCityMap::baseline_nearest_pose(
+    int32_t bl_idx, double x, double y, double& out_x, double& out_y, double& out_h, double& out_s) const noexcept {
+    if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= baselines.size()) {
+        out_x = 0.0;
+        out_y = 0.0;
+        out_h = 0.0;
+        out_s = 0.0;
+        return;
+    }
+    polyline_nearest_pose_v(
+        baselines[static_cast<size_t>(bl_idx)], line_xy.data(), line_cum_s.data(), x, y, out_x, out_y, out_h, out_s);
+}
+
+double NativeCityMap::baseline_curvature_at(int32_t bl_idx, double s, double dist_curv) const noexcept {
+    if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= baselines.size()) return 0.0;
+    return polyline_curvature_at_v(
+        baselines[static_cast<size_t>(bl_idx)], line_xy.data(), line_cum_s.data(), s, dist_curv);
 }
 
 // ---------------------------------------------------------------------------

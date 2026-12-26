@@ -1510,3 +1510,120 @@ print(json.dumps({"before": before, "has_botocore": has_botocore, "ce_real": ce_
     assert res["before"] is False
     assert res["ce_real"] is True
     assert res["bce_real"] is True
+
+
+def test_r2_direct_fork_cow_batches_work_stealing_and_error_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _execute_fork_cow_batches preserves deterministic order, work stealing, and clean error propagation."""
+    import os
+    import socket
+
+    import nuplan._fast.external_eval as ext_mod
+
+    if os.name != "posix" or not hasattr(os, "fork") or not hasattr(socket, "socketpair"):
+        pytest.skip("POSIX os.fork/socketpair required")
+
+    def _fake_worker(batch, shared_mcfg, math_exact, exit_on_failure, map_meta, extra_metrics):
+        val = batch[0][0]
+        if val < 0:
+            raise RuntimeError(f"Simulation failed for synthetic batch {val}")
+        return ([val * 10, os.getpid()], [], [], [])
+
+    monkeypatch.setattr(ext_mod, "_run_native_external_worker_batch", _fake_worker)
+
+    # 6 batches across 2 workers -> exercises dynamic work stealing + exact index ordering
+    batches = [[(i, (), None, None, None, 0.05)] for i in range(6)]
+    results = ext_mod._execute_fork_cow_batches(
+        batches,
+        {},
+        False,
+        True,
+        {},
+        None,
+        pool_workers=2,
+        single_thread_blas=True,
+    )
+    assert [r[0][0] for r in results] == [0, 10, 20, 30, 40, 50]
+    assert all(r[0][1] != os.getpid() for r in results)
+
+    # Error propagation with exit_on_failure=True preserves RuntimeError("Simulation failed ...")
+    bad_batches = [[(0, (), None, None, None, 0.05)], [(-7, (), None, None, None, 0.05)]]
+    with pytest.raises(RuntimeError, match="Simulation failed for synthetic batch -7"):
+        ext_mod._execute_fork_cow_batches(
+            bad_batches,
+            {},
+            False,
+            True,
+            {},
+            None,
+            pool_workers=2,
+            single_thread_blas=True,
+        )
+
+
+def test_r3_fork_cow_preserves_parent_atexit_tmpdir_and_handles_sigkill_and_large_payload(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forked CoW children must NEVER run parent atexit handlers / destroy TemporaryDirectory,
+    and must cleanly handle >512 KiB payloads and child SIGKILL."""
+    import atexit
+    import os
+    import signal
+    import socket
+    import tempfile
+
+    import nuplan._fast.external_eval as ext_mod
+    from nuplan.common.actor_state.tracked_objects import TrackedObjects
+
+    if os.name != "posix" or not hasattr(os, "fork") or not hasattr(socket, "socketpair"):
+        pytest.skip("POSIX os.fork/socketpair required")
+
+    marker = tmp_path / "parent_atexit_marker.txt"
+    marker.write_text("must_survive", encoding="utf-8")
+    atexit_called_in_child = tmp_path / "child_ran_atexit.flag"
+
+    def _parent_hook() -> None:
+        if os.getpid() != parent_pid:
+            atexit_called_in_child.write_text("BUG", encoding="utf-8")
+        if marker.exists():
+            marker.unlink()
+
+    parent_pid = os.getpid()
+    atexit.register(_parent_hook)
+    td = tempfile.TemporaryDirectory(dir=str(tmp_path))
+    td_path = pathlib.Path(td.name)
+    (td_path / "keep.txt").write_text("alive", encoding="utf-8")
+    try:
+        big_payload = b"Z" * (600 * 1024)
+        monkeypatch.setattr(
+            ext_mod,
+            "_run_native_external_worker_batch",
+            lambda batch, *a: ([(batch[0][0], big_payload)], [], [], []),
+        )
+        batches = [[(i, (), None, None, None, 0.05)] for i in range(4)]
+        out = ext_mod._execute_fork_cow_batches(batches, {}, False, False, {}, None, pool_workers=4, single_thread_blas=True)
+        assert len(out) == 4 and all(len(r[0][0][1]) == len(big_payload) for r in out)
+        assert marker.exists(), "Forked child illegally executed parent atexit handler!"
+        assert not atexit_called_in_child.exists()
+        assert td_path.exists() and (td_path / "keep.txt").exists(), "Forked child destroyed parent TemporaryDirectory!"
+
+        # Child SIGKILL must raise cleanly without hanging
+        def _sigkill_worker(batch, *a):
+            if batch[0][0] == 1:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return ([batch[0][0]], [], [], [])
+
+        monkeypatch.setattr(ext_mod, "_run_native_external_worker_batch", _sigkill_worker)
+        with pytest.raises(RuntimeError, match="exited unexpectedly|killed by signal"):
+            ext_mod._execute_fork_cow_batches(batches, {}, False, False, {}, None, pool_workers=2, single_thread_blas=True)
+    finally:
+        atexit.unregister(_parent_hook)
+        td.cleanup()
+
+    # _NativeDetectionsTracks setter must detach _group so mutated detections aren't bypassed
+    sentinel_grp = object()
+    ndt = ext_mod._NativeDetectionsTracks(sentinel_grp, 0, False, 0)
+    assert ndt._group is sentinel_grp
+    empty_to = TrackedObjects([])
+    ndt.tracked_objects = empty_to
+    assert ndt._group is None
+    assert ndt.tracked_objects is empty_to

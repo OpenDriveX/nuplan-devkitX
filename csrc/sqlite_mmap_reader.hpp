@@ -537,13 +537,14 @@ public:
         const std::pair<int64_t, Tag>* sorted_items,
         size_t n_items,
         Fn&& fn,
-        int max_col_needed = -1) const {
+        int max_col_needed = -1,
+        uint64_t col_mask = ~0ULL) const {
         if (n_items == 0) return true;
         if (rootpage == 0 || rootpage > page_count_) return false;
         std::vector<uint8_t> overflow_buf;
         FastCellBuf vals;
         return lookup_table_rowids_page(
-            rootpage, 0, sorted_items, 0, n_items, fn, max_col_needed, overflow_buf, vals);
+            rootpage, 0, sorted_items, 0, n_items, fn, max_col_needed, col_mask, overflow_buf, vals);
     }
 
     // Sorted multi-key batch lookup on a single-column ascending BLOB index B-tree.
@@ -645,8 +646,8 @@ private:
     }
 
     struct PreadPageCache {
-        // 512 x 4KB = 2 MB per thread balances index B-tree hit rate against first-DB page faults.
-        static constexpr uint32_t kSlots = 512U;
+        // 1024 x 4KB = 4 MB per active DB-loader thread reduces direct-mapped B-tree conflicts.
+        static constexpr uint32_t kSlots = 1024U;
         uint64_t gen[kSlots]{};
         uint32_t pgno[kSlots]{};
         uint32_t cap_page_size{0};
@@ -758,7 +759,8 @@ private:
         const uint8_t* rec,
         uint32_t rec_len,
         FastCellBuf& vals,
-        int max_col_needed) {
+        int max_col_needed,
+        uint64_t col_mask = ~0ULL) {
         vals.clear();
         const uint8_t* p = rec;
         const uint8_t* end = rec + rec_len;
@@ -772,7 +774,29 @@ private:
             if (max_col_needed >= 0 && col_idx > max_col_needed) break;
             uint64_t st = 0;
             if (!read_varint_adv(p, hdr_end, st)) return false;
+            const bool want = (col_idx >= 64) || (((col_mask >> col_idx) & 1ULL) != 0ULL);
             SqliteCellVal cv{};
+            if (!want) {
+                uint64_t skip = 0;
+                if (st == 0 || st == 8 || st == 9) {
+                    skip = 0;
+                } else if (st <= 4) {
+                    skip = st;
+                } else if (st == 5) {
+                    skip = 6;
+                } else if (st == 6 || st == 7) {
+                    skip = 8;
+                } else if (st >= 12) {
+                    skip = (st - 12ULL) >> 1;
+                } else {
+                    return false;
+                }
+                if (body + skip > end) return false;
+                body += skip;
+                vals.push_back(cv);
+                ++col_idx;
+                continue;
+            }
             if (st == 0) {
                 cv.kind = SqliteCellVal::Kind::Null;
             } else if (st == 8) {
@@ -979,10 +1003,16 @@ private:
             return true;
         }
         if (ptype == 0x0D) {
-            std::vector<uint8_t> leaf_copy;
+            uint8_t leaf_stack[4096];
+            std::vector<uint8_t> leaf_heap;
             if (data_ == nullptr) {
-                leaf_copy.assign(pg, pg + page_size_);
-                pg = leaf_copy.data();
+                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
+                    std::memcpy(leaf_stack, pg, page_size_);
+                    pg = leaf_stack;
+                } else {
+                    leaf_heap.assign(pg, pg + page_size_);
+                    pg = leaf_heap.data();
+                }
             }
             return scan_table_leaf_buf(pg, pgno, fn, max_col_needed, overflow_buf, vals, stopped);
         }
@@ -998,6 +1028,7 @@ private:
         size_t hi_item,
         Fn& fn,
         int max_col_needed,
+        uint64_t col_mask,
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals) const {
         const uint32_t leaf_hdr = (pgno == 1) ? 100U : 0U;
@@ -1099,7 +1130,7 @@ private:
                 } else if (!extract_payload(hit_p, pend, hit_psz, /*is_index=*/false, overflow_buf, rec, rec_len)) {
                     return false;
                 }
-                if (!decode_record(rec, rec_len, vals, max_col_needed)) return false;
+                if (!decode_record(rec, rec_len, vals, max_col_needed, col_mask)) return false;
                 do {
                     fn(want, sorted_items[idx].second, vals.data(), static_cast<int>(vals.size()));
                     ++idx;
@@ -1121,6 +1152,7 @@ private:
         size_t hi_item,
         Fn& fn,
         int max_col_needed,
+        uint64_t col_mask,
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals) const {
         if (lo_item >= hi_item) return true;
@@ -1133,13 +1165,19 @@ private:
         const uint16_t n_cells = read_be16(pg + hdr + 3);
 
         if (ptype == 0x0D) {
-            std::vector<uint8_t> leaf_copy;
+            uint8_t leaf_stack[4096];
+            std::vector<uint8_t> leaf_heap;
             if (data_ == nullptr) {
-                leaf_copy.assign(pg, pg + page_size_);
-                pg = leaf_copy.data();
+                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
+                    std::memcpy(leaf_stack, pg, page_size_);
+                    pg = leaf_stack;
+                } else {
+                    leaf_heap.assign(pg, pg + page_size_);
+                    pg = leaf_heap.data();
+                }
             }
             return lookup_table_rowids_leaf_buf(
-                pg, pgno, sorted_items, lo_item, hi_item, fn, max_col_needed, overflow_buf, vals);
+                pg, pgno, sorted_items, lo_item, hi_item, fn, max_col_needed, col_mask, overflow_buf, vals);
         }
         if (ptype != 0x05) return false;
         if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
@@ -1193,9 +1231,9 @@ private:
         }
 
 #if !defined(_WIN32)
-        // Coalesce strictly contiguous ascending leaf-page runs (nxt == p_last + 1, up to 32 pages = 128 KB)
+        // Coalesce strictly contiguous ascending leaf-page runs (nxt == p_last + 1, up to 64 pages = 256 KB)
         // into one ::pread()! Never bridge gaps (>1 page) because 10Hz subsampled queries skip alternate
-        // 20Hz frames and gap-bridging would double memory bandwidth across 48 threads.
+        // 20Hz frames and gap-bridging would double memory bandwidth across threads.
         if (data_ == nullptr && fd_ >= 0 && jobs.size() >= 2 && depth < 8) {
             thread_local std::vector<uint8_t> tl_rowid_run_bufs[8];
             std::vector<uint8_t>& run_buf = tl_rowid_run_bufs[depth];
@@ -1207,7 +1245,7 @@ private:
                 size_t run = 1;
                 while (ji + run < nj) {
                     const uint32_t nxt = jobs[ji + run].child_pg;
-                    if (nxt == p_last + 1U && run < 32U) {
+                    if (nxt == p_last + 1U && run < 64U) {
                         p_last = nxt;
                         ++run;
                     } else {
@@ -1238,13 +1276,13 @@ private:
                             if (cbuf[chdr] == 0x0D) {
                                 if (!lookup_table_rowids_leaf_buf(
                                         cbuf, jb.child_pg, sorted_items, jb.sub_lo, jb.sub_hi,
-                                        fn, max_col_needed, overflow_buf, vals)) {
+                                        fn, max_col_needed, col_mask, overflow_buf, vals)) {
                                     return false;
                                 }
                             } else {
                                 if (!lookup_table_rowids_page(
                                         jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
-                                        fn, max_col_needed, overflow_buf, vals)) {
+                                        fn, max_col_needed, col_mask, overflow_buf, vals)) {
                                     return false;
                                 }
                             }
@@ -1256,7 +1294,7 @@ private:
                 const auto& jb = jobs[ji];
                 if (!lookup_table_rowids_page(
                         jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
-                        fn, max_col_needed, overflow_buf, vals)) {
+                        fn, max_col_needed, col_mask, overflow_buf, vals)) {
                     return false;
                 }
                 ++ji;
@@ -1267,7 +1305,7 @@ private:
         for (const auto& jb : jobs) {
             if (!lookup_table_rowids_page(
                     jb.child_pg, depth + 1, sorted_items, jb.sub_lo, jb.sub_hi,
-                    fn, max_col_needed, overflow_buf, vals)) {
+                    fn, max_col_needed, col_mask, overflow_buf, vals)) {
                 return false;
             }
         }
@@ -1309,7 +1347,8 @@ private:
         const uint8_t* pend = pg + usable_size_;
         const uint32_t max_local = ((usable_size_ - 12U) * 64U) / 255U - 23U;
 
-        auto decode_leaf = [&](uint32_t ci) -> bool {
+        auto decode_leaf_fast = [&](uint32_t ci, const uint8_t*& kptr, uint32_t& klen, int64_t& out_rid, bool& is_fast) -> bool {
+            is_fast = false;
             const uint32_t coff = read_be16(ptrs + ci * 2U);
             if (coff + 2U > usable_size_) return false;
             const uint8_t* p = pg + coff;
@@ -1321,24 +1360,79 @@ private:
                 if (p + psz > pend) return false;
                 rec = p;
                 rec_len = static_cast<uint32_t>(psz);
+                // Fast path for standard 2-col SQLite BLOB index record: hdr_sz==3, st0==28(8B) or 44(16B), st1==int(1..6,8,9)
+                if (rec_len >= 11U && rec[0] == 3U && (rec[1] == 28U || rec[1] == 44U)) [[likely]] {
+                    const uint32_t blen = (rec[1] == 28U) ? 8U : 16U;
+                    const uint8_t st1 = rec[2];
+                    const uint8_t* rptr = rec + 3U + blen;
+                    uint32_t rbytes = 0;
+                    if (st1 == 8U || st1 == 9U) {
+                        rbytes = 0U;
+                    } else if (st1 >= 1U && st1 <= 4U) {
+                        rbytes = st1;
+                    } else if (st1 == 5U) {
+                        rbytes = 6U;
+                    } else if (st1 == 6U) {
+                        rbytes = 8U;
+                    } else {
+                        rbytes = 99U;
+                    }
+                    if (rbytes <= 8U && 3U + blen + rbytes <= rec_len) [[likely]] {
+                        kptr = rec + 3U;
+                        klen = blen;
+                        if (st1 == 8U) out_rid = 0;
+                        else if (st1 == 9U) out_rid = 1;
+                        else if (st1 == 1U) out_rid = static_cast<int8_t>(rptr[0]);
+                        else if (st1 == 2U) out_rid = static_cast<int16_t>(read_be16(rptr));
+                        else if (st1 == 3U) {
+                            out_rid = (static_cast<int32_t>(static_cast<int8_t>(rptr[0])) << 16) |
+                                      (static_cast<int32_t>(rptr[1]) << 8) | rptr[2];
+                        } else if (st1 == 4U) out_rid = static_cast<int32_t>(read_be32(rptr));
+                        else if (st1 == 5U) {
+                            out_rid = (static_cast<int64_t>(static_cast<int8_t>(rptr[0])) << 40) |
+                                      (static_cast<int64_t>(rptr[1]) << 32) |
+                                      static_cast<int64_t>(read_be32(rptr + 2));
+                        } else {
+                            out_rid = static_cast<int64_t>(read_be64(rptr));
+                        }
+                        is_fast = true;
+                        return true;
+                    }
+                }
             } else if (!extract_payload(p, pend, psz, /*is_index=*/true, overflow_buf, rec, rec_len)) {
                 return false;
             }
             return decode_record(rec, rec_len, vals, -1) && vals.size() >= 2;
         };
 
+        auto cmp_blob_to_tok = [](const uint8_t* kp, uint32_t kl, const uint8_t* tb, uint32_t tlen) noexcept -> int {
+            const uint32_t ml = std::min(kl, tlen);
+            if (ml > 0) {
+                const int c = std::memcmp(kp, tb, ml);
+                if (c != 0) return c;
+            }
+            return (kl < tlen) ? -1 : ((kl > tlen) ? 1 : 0);
+        };
+
         uint32_t cell_lo = 0;
         size_t idx = lo_item;
         while (idx < hi_item && cell_lo < n_cells) {
             const Token16& want = sorted_keys[idx].first;
+            uint8_t tb[16];
+            const uint32_t tlen = want.to_bytes(tb);
             size_t eq_end = idx + 1;
             while (eq_end < hi_item && sorted_keys[eq_end].first == want) ++eq_end;
 
             uint32_t lo = cell_lo, hi = n_cells;
             while (lo < hi) {
                 const uint32_t mid = lo + ((hi - lo) >> 1);
-                if (!decode_leaf(mid)) return false;
-                if (compare_key_to_token16(vals[0], want) < 0) {
+                const uint8_t* kp = nullptr;
+                uint32_t kl = 0;
+                int64_t rid = 0;
+                bool is_fast = false;
+                if (!decode_leaf_fast(mid, kp, kl, rid, is_fast)) return false;
+                const int cmp = is_fast ? cmp_blob_to_tok(kp, kl, tb, tlen) : compare_key_to_token16(vals[0], want);
+                if (cmp < 0) {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -1346,14 +1440,21 @@ private:
             }
             uint32_t scan = lo;
             while (scan < n_cells) {
-                if (!decode_leaf(scan)) return false;
-                const int cmp = compare_key_to_token16(vals[0], want);
+                const uint8_t* kp = nullptr;
+                uint32_t kl = 0;
+                int64_t rid = 0;
+                bool is_fast = false;
+                if (!decode_leaf_fast(scan, kp, kl, rid, is_fast)) return false;
+                const int cmp = is_fast ? cmp_blob_to_tok(kp, kl, tb, tlen) : compare_key_to_token16(vals[0], want);
                 if (cmp > 0) break;
                 if (cmp == 0) {
-                    const auto& rid_val = vals.back();
-                    if (rid_val.kind != SqliteCellVal::Kind::Int) return false;
+                    if (!is_fast) {
+                        const auto& rid_val = vals.back();
+                        if (rid_val.kind != SqliteCellVal::Kind::Int) return false;
+                        rid = rid_val.i;
+                    }
                     for (size_t j = idx; j < eq_end; ++j) {
-                        fn(rid_val.i, sorted_keys[j].second);
+                        fn(rid, sorted_keys[j].second);
                     }
                 }
                 ++scan;
@@ -1384,10 +1485,16 @@ private:
         const uint16_t n_cells = read_be16(pg + hdr + 3);
 
         if (ptype == 0x0A) {
-            std::vector<uint8_t> leaf_copy;
+            uint8_t leaf_stack[4096];
+            std::vector<uint8_t> leaf_heap;
             if (data_ == nullptr) {
-                leaf_copy.assign(pg, pg + page_size_);
-                pg = leaf_copy.data();
+                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
+                    std::memcpy(leaf_stack, pg, page_size_);
+                    pg = leaf_stack;
+                } else {
+                    leaf_heap.assign(pg, pg + page_size_);
+                    pg = leaf_heap.data();
+                }
             }
             return lookup_index_blobs_leaf_buf(pg, pgno, sorted_keys, lo_item, hi_item, fn, overflow_buf, vals);
         }
@@ -1723,10 +1830,16 @@ private:
             return true;
         }
         if (ptype == 0x0D) {
-            std::vector<uint8_t> leaf_copy;
+            uint8_t leaf_stack[4096];
+            std::vector<uint8_t> leaf_heap;
             if (data_ == nullptr) {
-                leaf_copy.assign(pg, pg + page_size_);
-                pg = leaf_copy.data();
+                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
+                    std::memcpy(leaf_stack, pg, page_size_);
+                    pg = leaf_stack;
+                } else {
+                    leaf_heap.assign(pg, pg + page_size_);
+                    pg = leaf_heap.data();
+                }
             }
             return scan_table_filter_blob_leaf_buf(
                 pg, pgno, filter_col, max_col_needed, match_fn, row_fn, overflow_buf, vals, stopped);

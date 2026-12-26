@@ -974,10 +974,24 @@ bool load_native_db_group_mmap(
                 return a.first < b.first;
             });
             if (prof2) t_box_idx_done = now_ms();
+            uint64_t box_col_mask = 0ULL;
+            auto mark_col = [&](int c) noexcept {
+                if (c >= 0 && c < 64) box_col_mask |= (1ULL << c);
+            };
+            mark_col(c_btok);
+            mark_col(c_tr);
+            mark_col(c_x);
+            mark_col(c_y);
+            mark_col(c_yaw);
+            mark_col(c_w);
+            mark_col(c_l);
+            mark_col(c_h);
+            mark_col(c_vx);
+            mark_col(c_vy);
             if (!mdb.lookup_table_rowids_batch(
                     t_box->rootpage, box_jobs.data(), box_jobs.size(),
                     [&](int64_t, uint32_t uid, const SqliteCellVal* cols, int ncols) { parse_box_row(uid, cols, ncols); },
-                    mc)) {
+                    mc, box_col_mask)) {
                 return false;
             }
         } else {

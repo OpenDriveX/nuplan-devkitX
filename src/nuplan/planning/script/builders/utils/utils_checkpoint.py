@@ -15,7 +15,22 @@ def find_last_checkpoint_in_dir(group_dir: pathlib.Path, experiment_uid: pathlib
     if not last_checkpoint_dir.exists():
         return None
 
-    checkpoints = list(last_checkpoint_dir.iterdir())
+    def _ckpt_sort_key(p: pathlib.Path) -> tuple[bool, bool, int, str]:
+        stem = p.stem
+        has_dash = "-" in stem
+        step_num = -1
+        if has_dash:
+            for part in stem.split("-")[1:]:
+                if part.startswith("step="):
+                    tok = part[len("step=") :]
+                    if tok.isdigit():
+                        step_num = int(tok)
+                        break
+        # Prefer .safetensors over legacy formats, plain epoch=K over epoch=K-step=N,
+        # and among multiple -step=N checkpoints for the same epoch pick the highest step.
+        return (p.suffix != ".safetensors", has_dash, -step_num, p.name)
+
+    checkpoints = sorted(last_checkpoint_dir.iterdir(), key=_ckpt_sort_key)
     epoch_candidates: dict[int, pathlib.Path] = {}
     for path in checkpoints:
         if not path.is_file() or path.name.endswith(".state.pt"):

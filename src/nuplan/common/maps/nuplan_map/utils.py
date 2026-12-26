@@ -350,6 +350,12 @@ def extract_polygon_from_map_object(map_object: MapObject) -> List[Point2D]:
     :param map_object: input MapObject.
     :return: polygon as list of Point2D.
     """
+    if is_fast_enabled():
+        ext_fn = getattr(map_object, "_native_exterior_xy", None)
+        if ext_fn is not None:
+            xy = ext_fn()
+            if xy is not None:
+                return [Point2D(x, y) for x, y in zip(xy[:, 0].tolist(), xy[:, 1].tolist())]
     x_coords, y_coords = map_object.polygon.exterior.coords.xy
     return [Point2D(x, y) for x, y in zip(x_coords, y_coords)]
 
@@ -524,6 +530,10 @@ def get_distance_between_map_object_and_point(point: Point2D, map_object: MapObj
     :param map_object: MapObject (containing underlying polygon) to check distance between.
     :return: Computed distance.
     """
+    if is_fast_enabled():
+        dist_fn = getattr(map_object, "_native_distance_to_point", None)
+        if dist_fn is not None:
+            return float(dist_fn(float(point.x), float(point.y)))
     return float(geom.Point(point.x, point.y).distance(map_object.polygon))
 
 

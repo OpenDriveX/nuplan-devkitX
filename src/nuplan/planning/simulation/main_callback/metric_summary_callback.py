@@ -1,43 +1,31 @@
+from __future__ import annotations
+
 import logging
 import math
+import os
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Union
 
-import matplotlib
-import matplotlib.colors as mcolors
-import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
-from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.ticker import PercentFormatter
-from tqdm import tqdm
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.fast_pdf import DEFAULT_SET123_HEX_PALETTE, render_metric_summary_fast_pdf
 from nuplan.common.utils.io_utils import safe_path_to_string
 from nuplan.common.utils.s3_utils import is_s3_path
-from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
-from nuplan.planning.nuboard.tabs.config.histogram_tab_config import (
-    HistogramConstantConfig,
-    HistogramTabFigureStyleConfig,
-    HistogramTabMatPlotLibPlotStyleConfig,
-)
-from nuplan.planning.nuboard.utils.nuboard_histogram_utils import (
-    aggregate_metric_aggregator_dataframe_histogram_data,
-    aggregate_metric_statistics_dataframe_histogram_data,
-    compute_histogram_edges,
-    get_histogram_plot_x_range,
-)
-from nuplan.planning.nuboard.utils.utils import (
-    is_missing_scalar,
-    metric_aggregator_reader,
-    metric_statistics_reader,
-)
 from nuplan.planning.simulation.main_callback.abstract_main_callback import AbstractMainCallback
 
-METRIC_DATAFRAME_TYPE = Dict[str, Union[MetricStatisticsDataFrame, pd.DataFrame]]
+if TYPE_CHECKING:
+    import pandas as pd
+
+    from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
+    from nuplan.planning.nuboard.tabs.config.histogram_tab_config import HistogramConstantConfig
+
+    METRIC_DATAFRAME_TYPE = Dict[str, Union[MetricStatisticsDataFrame, pd.DataFrame]]
+else:
+    METRIC_DATAFRAME_TYPE = Dict[str, Any]
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +53,10 @@ class MetricSummaryCallback(AbstractMainCallback):
         self._num_bins = num_bins
 
         self._color_index = 0
-        color_palette = (
-            matplotlib.colormaps['Set1'].colors
-            + matplotlib.colormaps['Set2'].colors
-            + matplotlib.colormaps['Set3'].colors
-        )
-        self._color_choices = [mcolors.rgb2hex(color) for color in color_palette]
+        self._color_choices = list(DEFAULT_SET123_HEX_PALETTE)
 
-        self._metric_aggregator_dataframes: Dict[str, pd.DataFrame] = {}
-        self._metric_statistics_dataframes: Dict[str, MetricStatisticsDataFrame] = {}
+        self._metric_aggregator_dataframes: Dict[str, Any] = {}
+        self._metric_statistics_dataframes: Dict[str, Any] = {}
 
     @staticmethod
     def _read_metric_parquet_files(
@@ -85,9 +68,9 @@ class MetricSummaryCallback(AbstractMainCallback):
         :param metric_reader: Metric reader to read metric parquet files.
         :return A dictionary of {file_index: {file_name: MetricStatisticsDataFrame or pandas dataframe}}.
         """
-        metric_dataframes: Dict[str, Union[MetricStatisticsDataFrame, pd.DataFrame]] = defaultdict()
+        metric_dataframes: Dict[str, Any] = defaultdict()
         metric_file = metric_save_path.rglob("*.parquet")
-        for file_index, file in enumerate(metric_file):
+        for _file_index, file in enumerate(metric_file):
             try:
                 if file.is_dir():
                     continue
@@ -98,13 +81,17 @@ class MetricSummaryCallback(AbstractMainCallback):
                 pass
         return metric_dataframes
 
-    def _aggregate_metric_statistic_histogram_data(self) -> HistogramConstantConfig.HistogramDataType:
+    def _aggregate_metric_statistic_histogram_data(self) -> Any:
         """
         Aggregate metric statistic histogram data.
         :return A dictionary of metric names and their aggregated data.
         """
-        data: HistogramConstantConfig.HistogramDataType = defaultdict(list)
-        for dataframe_filename, dataframe in self._metric_statistics_dataframes.items():
+        from nuplan.planning.nuboard.utils.nuboard_histogram_utils import (
+            aggregate_metric_statistics_dataframe_histogram_data,
+        )
+
+        data: Dict[str, List[Any]] = defaultdict(list)
+        for _dataframe_filename, dataframe in self._metric_statistics_dataframes.items():
             histogram_data_list = aggregate_metric_statistics_dataframe_histogram_data(
                 metric_statistics_dataframe=dataframe,
                 metric_statistics_dataframe_index=0,
@@ -116,12 +103,17 @@ class MetricSummaryCallback(AbstractMainCallback):
 
         return data
 
-    def _aggregate_scenario_type_score_histogram_data(self) -> HistogramConstantConfig.HistogramDataType:
+    def _aggregate_scenario_type_score_histogram_data(self) -> Any:
         """
         Aggregate scenario type score histogram data.
         :return A dictionary of scenario type metric name and their scenario type scores.
         """
-        data: HistogramConstantConfig.HistogramDataType = defaultdict(list)
+        from nuplan.planning.nuboard.tabs.config.histogram_tab_config import HistogramConstantConfig
+        from nuplan.planning.nuboard.utils.nuboard_histogram_utils import (
+            aggregate_metric_aggregator_dataframe_histogram_data,
+        )
+
+        data: Dict[str, List[Any]] = defaultdict(list)
         for index, (dataframe_filename, dataframe) in enumerate(self._metric_aggregator_dataframes.items()):
             histogram_data_list = aggregate_metric_aggregator_dataframe_histogram_data(
                 metric_aggregator_dataframe=dataframe,
@@ -142,7 +134,7 @@ class MetricSummaryCallback(AbstractMainCallback):
         :return A dictionary of planner and colors.
         """
         planner_color_maps = {}
-        for dataframe_filename, dataframe in self._metric_statistics_dataframes.items():
+        for _dataframe_filename, dataframe in self._metric_statistics_dataframes.items():
             planner_names = dataframe.planner_names
             for planner_name in planner_names:
                 if planner_name not in planner_color_maps:
@@ -156,6 +148,9 @@ class MetricSummaryCallback(AbstractMainCallback):
         Save a list of matplotlib plots to a pdf file.
         :param matplotlib_plots: A list of matplotlib plots.
         """
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+
         file_name = safe_path_to_string(self._summary_output_path / self._pdf_file_name)
         pp = PdfPages(file_name)
         # Save to pdf
@@ -186,6 +181,10 @@ class MetricSummaryCallback(AbstractMainCallback):
         :param color: Color for the bins.
         :param ax_title: Axis title.
         """
+        from matplotlib.ticker import PercentFormatter
+
+        from nuplan.planning.nuboard.tabs.config.histogram_tab_config import HistogramTabMatPlotLibPlotStyleConfig
+
         if is_exact_math_mode():
             finite_values = np.asarray(x_values, dtype=np.float64)
             finite_values = finite_values[~np.isnan(finite_values)]
@@ -231,6 +230,12 @@ class MetricSummaryCallback(AbstractMainCallback):
         :param color: Color for the bins.
         :param ax_title: Axis title.
         """
+        from nuplan.planning.nuboard.tabs.config.histogram_tab_config import (
+            HistogramTabFigureStyleConfig,
+            HistogramTabMatPlotLibPlotStyleConfig,
+        )
+        from nuplan.planning.nuboard.utils.utils import is_missing_scalar
+
         value_categories = {key: 0.0 for key in x_range}
         if is_exact_math_mode() or is_fast_enabled():
             for value in x_values:
@@ -260,8 +265,8 @@ class MetricSummaryCallback(AbstractMainCallback):
     def _draw_histogram_plots(
         self,
         planner_color_maps: Dict[str, Any],
-        histogram_data_dict: HistogramConstantConfig.HistogramDataType,
-        histogram_edges: HistogramConstantConfig.HistogramEdgesDataType,
+        histogram_data_dict: Any,
+        histogram_edges: Any,
         n_cols: int = 2,
     ) -> None:
         """
@@ -270,6 +275,15 @@ class MetricSummaryCallback(AbstractMainCallback):
         :param histogram_edges: A dictionary of histogram edges (bins) data.
         :param n_cols: Number of columns in subplot.
         """
+        import matplotlib.pyplot as plt
+        from tqdm import tqdm
+
+        from nuplan.planning.nuboard.tabs.config.histogram_tab_config import (
+            HistogramTabFigureStyleConfig,
+            HistogramTabMatPlotLibPlotStyleConfig,
+        )
+        from nuplan.planning.nuboard.utils.nuboard_histogram_utils import get_histogram_plot_x_range
+
         matplotlib_plots = []
         for histogram_title, histogram_data_list in tqdm(histogram_data_dict.items(), desc='Rendering histograms'):
             for histogram_data in histogram_data_list:
@@ -344,6 +358,39 @@ class MetricSummaryCallback(AbstractMainCallback):
         # Stop if no metric save path
         if not self._metric_save_path.exists() and not self._metric_aggregator_save_path.exists():
             return
+
+        # Fast zero-pandas, zero-Matplotlib pure-vector PDF 1.4 path
+        inst_dict = self.__dict__
+        if (
+            is_fast_enabled()
+            and os.environ.get("NUPLAN_FAST_PDF", "1") != "0"
+            and type(self) is MetricSummaryCallback
+            and not is_s3_path(self._summary_output_path)
+            and "_draw_histogram_plots" not in inst_dict
+            and "_save_to_pdf" not in inst_dict
+            and "_read_metric_parquet_files" not in inst_dict
+        ):
+            pdf_out = self._summary_output_path / self._pdf_file_name
+            try:
+                fast_ok = render_metric_summary_fast_pdf(
+                    metric_save_path=self._metric_save_path,
+                    metric_aggregator_save_path=self._metric_aggregator_save_path,
+                    pdf_output_path=pdf_out,
+                    num_bins=self._num_bins,
+                    color_choices=self._color_choices,
+                )
+            except Exception as exc:
+                logger.warning("Fast metric summary PDF failed (%s); falling back to Matplotlib.", exc)
+                fast_ok = False
+            if fast_ok:
+                end_time = time.perf_counter()
+                elapsed_time_s = end_time - start_time
+                time_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_time_s))
+                logger.info('Metric summary: {} [HH:MM:SS]'.format(time_str))
+                return
+
+        from nuplan.planning.nuboard.utils.nuboard_histogram_utils import compute_histogram_edges
+        from nuplan.planning.nuboard.utils.utils import metric_aggregator_reader, metric_statistics_reader
 
         self._metric_aggregator_dataframes = self._read_metric_parquet_files(
             metric_save_path=self._metric_aggregator_save_path, metric_reader=metric_aggregator_reader

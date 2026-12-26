@@ -1,3 +1,4 @@
+import os
 from typing import Optional, Union
 
 import torch
@@ -7,16 +8,26 @@ from nuplan.planning.training.modeling.torch_module_wrapper import TorchModuleWr
 from nuplan.planning.training.modeling.types import FeaturesType, TargetsType
 
 
+def _torch_cuda_is_available() -> bool:
+    """Check CUDA availability without triggering a ~2.4s cuInit(0) driver probe when CUDA is masked off."""
+    fn = torch.cuda.is_available
+    if getattr(fn, "__module__", None) == "torch.cuda":
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd is not None and cvd.strip().lower() in ("", "-1", "none", "void", "nodevfiles"):
+            return False
+    return bool(fn())
+
+
 def _resolve_torch_device(device: Optional[Union[str, torch.device]]) -> torch.device:
     """Resolve explicit torch device override or select 'cuda' if available else 'cpu'."""
     if isinstance(device, torch.device):
         return device
     if device is None:
-        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        return torch.device('cuda' if _torch_cuda_is_available() else 'cpu')
     if isinstance(device, str):
         cleaned = device.strip()
         if not cleaned or cleaned.lower() == 'auto':
-            return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            return torch.device('cuda' if _torch_cuda_is_available() else 'cpu')
         return torch.device(cleaned)
     raise ValueError(f"Invalid device={device!r}; expected 'auto', torch.device, device string, or None.")
 
@@ -80,7 +91,8 @@ class ModelLoader:
             for builder in self.feature_builders
         }
         features = {name: feature.to_feature_tensor() for name, feature in features.items()}
-        features = {name: feature.to_device(self.device) for name, feature in features.items()}
+        if self.device.type != "cpu":
+            features = {name: feature.to_device(self.device) for name, feature in features.items()}
         features = {name: feature.collate([feature]) for name, feature in features.items()}
         return features
 

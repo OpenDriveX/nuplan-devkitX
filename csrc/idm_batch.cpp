@@ -1477,16 +1477,18 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 }
                 const double q_hw_in = (q_hw > 2e-4) ? (q_hw - 1e-4) : 0.0;
 
-                // Lazy shrunk flat-cap segment OBBs (only built if GEOS fallback path is entered)
+                // Lazy shrunk flat-cap segment OBBs (only built if GEOS fallback path is entered AND flat endcaps are safe)
                 thread_local std::vector<OBB2D> tl_flat_seg_in;
                 bool built_flat_in = false;
+                bool q_flat_endcap_safe = false;
                 auto ensure_flat_in = [&]() noexcept {
                     if (built_flat_in) return;
                     built_flat_in = true;
                     ensure_q_abs();
                     tl_flat_seg_in.clear();
                     const double* q_pts = tl_q_abs.data();
-                    if (q_hw_in > 0.0 && qm >= 2) {
+                    q_flat_endcap_safe = polyline_endcap_safe(q_pts, qm, q_hw);
+                    if (q_flat_endcap_safe && q_hw_in > 0.0 && qm >= 2) {
                         tl_flat_seg_in.reserve(static_cast<size_t>(qm - 1));
                         for (Py_ssize_t j = 0; j < qm - 1; ++j) {
                             const double ax = q_pts[2 * j], ay = q_pts[2 * j + 1];
@@ -1501,6 +1503,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                 };
                 auto obb_definite_in_flat = [&](const OBB2D& inner_obb) noexcept -> bool {
                     ensure_flat_in();
+                    if (!q_flat_endcap_safe) return false;
                     for (const auto& seg_in : tl_flat_seg_in) {
                         if (seg_in.maxx < inner_obb.minx || seg_in.minx > inner_obb.maxx ||
                             seg_in.maxy < inner_obb.miny || seg_in.miny > inner_obb.maxy) [[likely]] {
@@ -1566,13 +1569,17 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     }
                 }
 
+                const bool self_corr_endcap_safe = (self_corr_p == nullptr) || corridor_endcap_safe(*self_corr_p);
+                const bool q_view_endcap_safe = use_view && slice_view_endcap_safe(q_view);
+
                 // Helper: prove strict interior overlap between self_fp and cand_fp (implies GEOSDistance == 0.0).
-                // Note: ExactCorridor::seg_obbs are stored relative to (corr->ox, corr->oy)!
-                auto prove_strict_overlap_zero = [&](Py_ssize_t idx, const OBB2D& cand_box_in, const ExactCorridor* cand_cptr) noexcept -> bool {
+                // Note: ExactCorridor::seg_obbs are stored relative to (corr->ox, corr->oy), and are only
+                // guaranteed subsets of the flat-capped GEOS buffer when corridor_endcap_safe() holds!
+                auto prove_strict_overlap_zero = [&](Py_ssize_t idx, const OBB2D& cand_box_in, const ExactCorridor* cand_cptr, bool cand_corr_endcap_safe) noexcept -> bool {
                     if (self_has_in && obb_intersects_obb_slack(self_box_in, cand_box_in, -1e-6)) {
                         return true;
                     }
-                    if (self_corr_p != nullptr && !self_corr_p->seg_obbs.empty()) {
+                    if (self_corr_p != nullptr && self_corr_endcap_safe && !self_corr_p->seg_obbs.empty()) {
                         const double sox = self_corr_p->ox, soy = self_corr_p->oy;
                         for (const auto& so : self_corr_p->seg_obbs) {
                             if (so.hx > 2e-4 && so.hy > 2e-4) {
@@ -1581,7 +1588,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                             }
                         }
                     }
-                    if (self_has_in && cand_cptr != nullptr && !cand_cptr->seg_obbs.empty()) {
+                    if (self_has_in && cand_cptr != nullptr && cand_corr_endcap_safe && !cand_cptr->seg_obbs.empty()) {
                         const double cox = cand_cptr->ox, coy = cand_cptr->oy;
                         for (const auto& so : cand_cptr->seg_obbs) {
                             if (so.hx > 2e-4 && so.hy > 2e-4) {
@@ -1590,7 +1597,8 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                             }
                         }
                     }
-                    if (self_corr_p != nullptr && cand_cptr != nullptr &&
+                    if (self_corr_p != nullptr && self_corr_endcap_safe &&
+                        cand_cptr != nullptr && cand_corr_endcap_safe &&
                         !self_corr_p->seg_obbs.empty() && !cand_cptr->seg_obbs.empty()) {
                         const double sox = self_corr_p->ox, soy = self_corr_p->oy;
                         const double cox = cand_cptr->ox, coy = cand_cptr->oy;
@@ -1660,15 +1668,15 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     // Curved corridors (cos < 0.9999) fall through to exact GEOS so quad_segs=16 round-join
                     // chord discretization matches upstream Shapely/GEOS identically.
                     const bool self_corr_straight =
-                        (k_arr[self_idx] == 0) || (self_corr_p != nullptr && corridor_is_straight(*self_corr_p));
-                    if (local_gentle && self_local_gentle && (kind == 0 || kind == 1) && self_corr_straight) [[likely]] {
+                        (k_arr[self_idx] == 0) || (self_corr_p != nullptr && self_corr_endcap_safe && corridor_is_straight(*self_corr_p));
+                    if (local_gentle && self_local_gentle && q_view_endcap_safe && (kind == 0 || kind == 1) && self_corr_straight) [[likely]] {
                         const ExactCorridor* cand_cptr_a = nullptr;
                         if (kind == 1) {
                             cand_cptr_a = resolve_slot_corridor(
                                 idx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
                                 polylines_list, corr_cache, cand_corr_tmp, lazy_spec_list);
                         }
-                        if (kind == 0 || (cand_cptr_a != nullptr && corridor_is_straight(*cand_cptr_a))) [[likely]] {
+                        if (kind == 0 || (cand_cptr_a != nullptr && corridor_is_straight(*cand_cptr_a) && corridor_endcap_safe(*cand_cptr_a))) [[likely]] {
                             const OBB2D cand_box_full = make_obb(
                                 cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
                             const bool q_hits =
@@ -1779,8 +1787,8 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                 if (local_gentle || geomset_dist_slice_view(*cand_gs_p, q_view, 1e-4) >= 1e-4) {
                                     continue;
                                 }
-                            } else if (local_gentle && self_local_gentle &&
-                                       (k_arr[self_idx] == 0 || self_corr_p != nullptr)) {
+                            } else if (local_gentle && self_local_gentle && q_view_endcap_safe &&
+                                       (k_arr[self_idx] == 0 || (self_corr_p != nullptr && self_corr_endcap_safe))) {
                                 if (has_hit && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
                                     confirmed.push_back(ConfirmedHit{idx, gid, nullptr, nullptr});
                                     confirmed_zero.push_back(0);
@@ -1819,6 +1827,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                     const double pad_extra = q_hw * (miter_mult - 1.0) + 1e-4;
                     int fast_inter = -1;  // -1=unknown, 0=definite-OUT, 1=definite-IN
                     const ExactCorridor* cand_cptr = nullptr;
+                    bool cand_corr_endcap_safe = true;
                     OBB2D box_in{};
                     bool has_in = false;
                     if (kind == 0 || kind == 1) {
@@ -1834,7 +1843,8 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                             cand_cptr = resolve_slot_corridor(
                                 idx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
                                 polylines_list, corr_cache, cand_corr_tmp, lazy_spec_list);
-                            if (fast_inter < 0 && cand_cptr != nullptr) {
+                            cand_corr_endcap_safe = (cand_cptr != nullptr) && corridor_endcap_safe(*cand_cptr);
+                            if (fast_inter < 0 && cand_cptr != nullptr && cand_corr_endcap_safe) {
                                 const double cox = cand_cptr->ox, coy = cand_cptr->oy;
                                 for (const auto& so : cand_cptr->seg_obbs) {
                                     if (so.hx > 2e-4 && so.hy > 2e-4) {
@@ -1877,7 +1887,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
 
                     // ZERO-GEOS fast path when strictly overlapping (d == 0.0)!
                     if (fast_inter == 1 && has_in && (!has_hit || best_d == 0.0) &&
-                        prove_strict_overlap_zero(idx, box_in, cand_cptr)) {
+                        prove_strict_overlap_zero(idx, box_in, cand_cptr, cand_corr_endcap_safe)) {
                         if (!has_hit) {
                             bool tie_possible = false;
                             for (size_t cj = ci + 1; cj < n_ac && algo_cands[cj].d_lb <= 0.0; ++cj) {

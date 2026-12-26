@@ -5,9 +5,9 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
-import torchvision
 from numpy import ndarray
 from torch import Tensor
+from torch.utils.data.dataloader import default_collate
 
 from nuplan.planning.script.builders.utils.utils_type import validate_type
 from nuplan.planning.training.preprocessing.features.abstract_model_feature import AbstractModelFeature, FeatureDataType
@@ -44,14 +44,61 @@ class Raster(AbstractModelFeature):
 
     def to_feature_tensor(self) -> AbstractModelFeature:
         """Implemented. See interface."""
-        to_tensor_torchvision = torchvision.transforms.ToTensor()
-        return Raster(data=to_tensor_torchvision(np.asarray(self.data)))
+        # Exact match to torchvision.transforms.ToTensor() for numpy arrays without importing torchvision (~1.6s).
+        # When backed by planar (4, H, W) memory with (H, W, 4) view strides, transpose((2, 0, 1)) is already
+        # C-contiguous and writeable -> 100% zero-copy torch.from_numpy!
+        raw = self.data
+        arr = raw if isinstance(raw, np.ndarray) else np.asarray(raw)
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        if arr.ndim == 3:
+            arr_t = arr.transpose((2, 0, 1))
+            if not (arr_t.flags.c_contiguous and arr_t.flags.writeable):
+                arr_t = np.ascontiguousarray(arr_t)
+            t = torch.from_numpy(arr_t)
+        else:
+            if not (arr.flags.c_contiguous and arr.flags.writeable):
+                arr = np.ascontiguousarray(arr)
+            t = torch.from_numpy(arr)
+        if t.dtype == torch.uint8:
+            t = t.to(dtype=torch.get_default_dtype()).div(255)
+        if type(self) is Raster and t.ndim in (3, 4):
+            obj = object.__new__(Raster)
+            obj.data = t
+            obj.num_map_channels = self.num_map_channels
+            obj.ego_agent_sep_channel_num = self.ego_agent_sep_channel_num
+            return obj
+        return Raster(data=t)
+
+    @classmethod
+    def collate(cls, batch: List[Raster]) -> Raster:
+        """Zero-copy single-element collate matching default_collate semantics."""
+        if len(batch) == 1:
+            b0 = batch[0]
+            d = b0.data
+            if isinstance(d, torch.Tensor):
+                if cls is Raster and type(b0) is Raster and d.ndim == 3:
+                    obj = object.__new__(Raster)
+                    obj.data = d.unsqueeze(0)
+                    obj.num_map_channels = b0.num_map_channels
+                    obj.ego_agent_sep_channel_num = b0.ego_agent_sep_channel_num
+                    return obj
+                return cls(data=d.unsqueeze(0))
+        serialized = [sample.serialize() for sample in batch]
+        return cls.deserialize(default_collate(serialized))
 
     def to_device(self, device: torch.device) -> Raster:
         """Implemented. See interface."""
         validate_type(self.data, torch.Tensor)
         non_blocking = torch.device(device).type == "cuda"
-        return Raster(data=self.data.to(device=device, non_blocking=non_blocking))
+        t = self.data.to(device=device, non_blocking=non_blocking)
+        if type(self) is Raster and t.ndim in (3, 4):
+            obj = object.__new__(Raster)
+            obj.data = t
+            obj.num_map_channels = self.num_map_channels
+            obj.ego_agent_sep_channel_num = self.ego_agent_sep_channel_num
+            return obj
+        return Raster(data=t)
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> Raster:

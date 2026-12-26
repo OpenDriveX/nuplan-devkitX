@@ -310,5 +310,7 @@ def safe_path_to_string(path: Union[Path, str]) -> str:
     :return: path with the correct format as a string.
     """
     if is_s3_path(path):
-        return f's3://{str(path).lstrip("s3:/")}'
+        normalized = str(path).replace("\\", "/")
+        remainder = normalized[3:].lstrip("/")
+        return f"s3://{remainder}"
     return str(path)

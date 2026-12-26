@@ -156,6 +156,12 @@ class GenericAgentsFeatureBuilder(ScriptableFeatureBuilder):
     @torch.jit.unused
     def get_features_from_scenario(self, scenario: AbstractScenario) -> GenericAgents:
         """Inherited, see superclass."""
+        if type(self) is GenericAgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_scenario
+
+            fast = fast_build_agents_from_scenario(self, scenario, generic_mode=True)
+            if fast is not None:
+                return cast(GenericAgents, fast)
         # Retrieve present/past ego states and agent boxes
         with torch.no_grad():
             tensors, list_tensors, list_list_tensors = self.get_scriptable_input_from_scenario(scenario)
@@ -168,6 +174,12 @@ class GenericAgentsFeatureBuilder(ScriptableFeatureBuilder):
         self, current_input: PlannerInput, initialization: PlannerInitialization
     ) -> GenericAgents:
         """Inherited, see superclass."""
+        if type(self) is GenericAgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_simulation
+
+            fast = fast_build_agents_from_simulation(self, current_input, generic_mode=True)
+            if fast is not None:
+                return cast(GenericAgents, fast)
         with torch.no_grad():
             tensors, list_tensors, list_list_tensors = self.get_scriptable_input_from_simulation(current_input)
             tensors, list_tensors, list_list_tensors = self.scriptable_forward(tensors, list_tensors, list_list_tensors)
