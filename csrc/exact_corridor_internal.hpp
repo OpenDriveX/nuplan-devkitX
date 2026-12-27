@@ -2747,7 +2747,10 @@ inline double geomset_dist_shape_shifted(
     double best = best_ub;
     for (const auto& pt : gs.points) {
         const double d = pt_dist(pt.first - ox, pt.second - oy);
-        if (d < best) { best = d; if (best == 0.0) return 0.0; }
+        if (d < best) {
+            best = d;
+            if (best == 0.0) return 0.0;
+        }
     }
     auto check_edges = [&](const RingXY& ring, bool closed) noexcept {
         const size_t n = ring.xy.size() / 2;
@@ -2769,7 +2772,10 @@ inline double geomset_dist_shape_shifted(
                 if (aabb_dist(eb, shape_aabb) > best + pad) [[likely]] return true;
             }
             const double d = seg_dist(x0, y0, x1, y1);
-            if (d < best) { best = d; if (best == 0.0) return false; }
+            if (d < best) {
+                best = d;
+                if (best == 0.0) return false;
+            }
             return true;
         };
         if (!ring.blocks.empty()) {
@@ -3088,8 +3094,10 @@ inline bool try_fast_geos_corridor_dist_core(
     size_t s_seg = sn - 2;
     double sax = 0.0, say = 0.0, sbx = 0.0, sby = 0.0, sL = 0.0;
     while (true) {
-        sax = spts[2 * s_seg];     say = spts[2 * s_seg + 1];
-        sbx = spts[2 * s_seg + 2]; sby = spts[2 * s_seg + 3];
+        sax = spts[2 * s_seg];
+        say = spts[2 * s_seg + 1];
+        sbx = spts[2 * s_seg + 2];
+        sby = spts[2 * s_seg + 3];
         const double dx = sbx - sax, dy = sby - say;
         sL = std::sqrt(dx * dx + dy * dy);
         if (sL > 1e-9) break;
@@ -3107,8 +3115,10 @@ inline bool try_fast_geos_corridor_dist_core(
     size_t c_seg = 0;
     double cax = 0.0, cay = 0.0, cbx = 0.0, cby = 0.0, cL = 0.0;
     while (true) {
-        cax = cpts[2 * c_seg];     cay = cpts[2 * c_seg + 1];
-        cbx = cpts[2 * c_seg + 2]; cby = cpts[2 * c_seg + 3];
+        cax = cpts[2 * c_seg];
+        cay = cpts[2 * c_seg + 1];
+        cbx = cpts[2 * c_seg + 2];
+        cby = cpts[2 * c_seg + 3];
         const double dx = cbx - cax, dy = cby - cay;
         cL = std::sqrt(dx * dx + dy * dy);
         if (cL > 1e-9) break;
@@ -3135,13 +3145,25 @@ inline bool try_fast_geos_corridor_dist_core(
         const double ax = cand_edges[e][0], ay = cand_edges[e][1];
         const double bx = cand_edges[e][2], by = cand_edges[e][3];
         double d = geos_pt_seg_dist_exact(e0ax, e0ay, ax, ay, bx, by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
+        if (d < best_d) {
+            best_d = d;
+            best_on_cand_int = (r > 0.0 && r < 1.0);
+        }
         d = geos_pt_seg_dist_exact(e0bx, e0by, ax, ay, bx, by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
+        if (d < best_d) {
+            best_d = d;
+            best_on_cand_int = (r > 0.0 && r < 1.0);
+        }
         d = geos_pt_seg_dist_exact(ax, ay, e0ax, e0ay, e0bx, e0by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = false; }
+        if (d < best_d) {
+            best_d = d;
+            best_on_cand_int = false;
+        }
         d = geos_pt_seg_dist_exact(bx, by, e0ax, e0ay, e0bx, e0by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = false; }
+        if (d < best_d) {
+            best_d = d;
+            best_on_cand_int = false;
+        }
     }
     if (!(best_d > 1e-3) || !std::isfinite(best_d) || best_on_cand_int) return false;
 
@@ -3189,7 +3211,11 @@ inline bool try_fast_geos_corridor_dist_core(
             const double pdx = spts[2 * k] - spts[2 * (k - 1)];
             const double pdy = spts[2 * k + 1] - spts[2 * (k - 1) + 1];
             const double pL = std::sqrt(pdx * pdx + pdy * pdy);
-            if (pL > 1e-9) { prev_ux = pdx / pL; prev_uy = pdy / pL; break; }
+            if (pL > 1e-9) {
+                prev_ux = pdx / pL;
+                prev_uy = pdy / pL;
+                break;
+            }
         }
         if (!check_join_miter(sax, say, prev_ux, prev_uy, s_ux_u, s_uy_u, s_ux_u, s_uy_u, shw, cand_env_obb)) {
             return false;
@@ -3217,7 +3243,11 @@ inline bool try_fast_geos_corridor_dist_core(
             const double ndx = cpts[2 * (k + 1)] - cpts[2 * k];
             const double ndy = cpts[2 * (k + 1) + 1] - cpts[2 * k + 1];
             const double nL = std::sqrt(ndx * ndx + ndy * ndy);
-            if (nL > 1e-9) { next_ux = ndx / nL; next_uy = ndy / nL; break; }
+            if (nL > 1e-9) {
+                next_ux = ndx / nL;
+                next_uy = ndy / nL;
+                break;
+            }
         }
         if (!check_join_miter(cbx, cby, c_ux_u, c_uy_u, next_ux, next_uy, c_ux_u, c_uy_u, chw, e0_obb)) {
             return false;
@@ -3518,10 +3548,22 @@ inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noe
             }
         } else {
             has_s0 = true;
-            p0x = ax; p0y = ay; u0x = ux; u0y = uy; cum_s = len; prev_tan_in = 0.0;
+            p0x = ax;
+            p0y = ay;
+            u0x = ux;
+            u0y = uy;
+            cum_s = len;
+            prev_tan_in = 0.0;
         }
-        prev_ux = ux; prev_uy = uy; prev_len = len;
-        last_j = j; pmx = bx; pmy = by; ulx = ux; uly = uy; last_len = len;
+        prev_ux = ux;
+        prev_uy = uy;
+        prev_len = len;
+        last_j = j;
+        pmx = bx;
+        pmy = by;
+        ulx = ux;
+        uly = uy;
+        last_len = len;
         ++valid_cnt;
     }
     if (valid_cnt < 2) return true;

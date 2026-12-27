@@ -56,7 +56,7 @@ class AbstractAugmentor(ABC):
         """Augmentation probability of the augmentor."""
         return ParameterToScale(
             param=self._augment_prob,
-            param_name="augment_prob",
+            param_name="_augment_prob",
             scaling_direction=ScalingDirection.MAX,
         )
 

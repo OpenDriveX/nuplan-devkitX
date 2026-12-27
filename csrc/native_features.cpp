@@ -3535,10 +3535,8 @@ nb::object transform_predictions_to_arrays_py(
     if (!std::isfinite(t_last)) return nb::none();
 
     std::vector<double> ts_fut(n_pred);
-    auto out_t_us = std::make_unique<int64_t[]>(n_pred);
     for (size_t i = 0; i < n_pred; ++i) {
         ts_fut[i] = (static_cast<double>(i) * step_interval + step_interval) + t_last;
-        out_t_us[i] = static_cast<int64_t>(ts_fut[i] * 1e6);
     }
 
     auto out_abs = std::make_unique<double[]>(n_pred * 3U);
@@ -3553,6 +3551,10 @@ nb::object transform_predictions_to_arrays_py(
             out_abs.get(), out_vel.get(), out_acc.get());
     }
     if (!ok) return nb::none();
+    auto out_t_us = std::make_unique<int64_t[]>(n_pred);
+    for (size_t i = 0; i < n_pred; ++i) {
+        out_t_us[i] = static_cast<int64_t>(ts_fut[i] * 1e6);
+    }
     return nb::make_tuple(
         make_numpy_1d(std::move(out_t_us), n_pred),
         make_numpy_2d(std::move(out_abs), n_pred, 3U),

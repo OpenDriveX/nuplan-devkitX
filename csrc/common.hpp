@@ -1424,7 +1424,7 @@ inline bool de_boor_interp_pose_raw(
 
 
 struct KinematicBicycleAlgoOut {
-    double cx, cy, ra_rt_x, ra_rt_y, next_h;
+    double cx, cy, next_x, next_y, ra_rt_x, ra_rt_y, next_h;
     double next_vx, upd_ax, next_ang_v, ang_a, nsa, upd_sr;
 };
 
@@ -1479,7 +1479,7 @@ struct KinematicBicycleAlgoOut {
     const double ch = std::cos(next_h), sh = std::sin(next_h);
     const double cx = next_x + r * ch, cy = next_y + r * sh;
     out = KinematicBicycleAlgoOut{
-        cx, cy, cx + (-r) * ch, cy + (-r) * sh, next_h,
+        cx, cy, next_x, next_y, cx + (-r) * ch, cy + (-r) * sh, next_h,
         next_vx, upd_ax, next_ang_v, ang_a, nsa, upd_sr};
     return true;
 }

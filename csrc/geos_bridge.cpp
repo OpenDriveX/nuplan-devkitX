@@ -1831,7 +1831,10 @@ static PyObject* py_int_list_from_vec(const std::vector<Py_ssize_t>& items) {
     if (!res) return nullptr;
     for (size_t j = 0; j < items.size(); ++j) {
         PyObject* py_i = PyLong_FromSsize_t(items[j]);
-        if (!py_i) { Py_DECREF(res); return nullptr; }
+        if (!py_i) {
+            Py_DECREF(res);
+            return nullptr;
+        }
         PyList_SET_ITEM(res, static_cast<Py_ssize_t>(j), py_i);
     }
     return res;
@@ -2095,7 +2098,10 @@ PyObject* py_geos_layer_containing_indices_xy_batch_c(PyObject* /*self*/, PyObje
     for (Py_ssize_t k = 0; k < m; ++k) {
         collect_containing_sorted(ctx, idx, xs[k], ys[k], cands, hits);
         PyObject* sub = py_int_list_from_vec(hits);
-        if (!sub) { Py_DECREF(out_list); return nullptr; }
+        if (!sub) {
+            Py_DECREF(out_list);
+            return nullptr;
+        }
         PyList_SET_ITEM(out_list, k, sub);
     }
     return out_list;

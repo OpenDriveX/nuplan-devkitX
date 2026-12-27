@@ -78,9 +78,12 @@ inline void fill_box_corners_native(
 
 inline bool q_view_definite_in_flat(const CorridorSliceView& q_view, const OBB2D& inner_abs) noexcept {
     OBB2D inner = inner_abs;
-    inner.cx -= q_view.ox; inner.cy -= q_view.oy;
-    inner.minx -= q_view.ox; inner.maxx -= q_view.ox;
-    inner.miny -= q_view.oy; inner.maxy -= q_view.oy;
+    inner.cx -= q_view.ox;
+    inner.cy -= q_view.oy;
+    inner.minx -= q_view.ox;
+    inner.maxx -= q_view.ox;
+    inner.miny -= q_view.oy;
+    inner.maxy -= q_view.oy;
     if (inner.maxx < q_view.loc_minx || inner.minx > q_view.loc_maxx ||
         inner.maxy < q_view.loc_miny || inner.miny > q_view.loc_maxy) {
         return false;

@@ -598,7 +598,10 @@ static inline Py_ssize_t resolve_zero_tie_items_strtree(
         double eb[4];
         get_env(items[i].orig_pos, eb);
         void* eg = make_aabb_geos(ctx, eb);
-        if (!eg) { ok = false; break; }
+        if (!eg) {
+            ok = false;
+            break;
+        }
         env_geoms.push_back(eg);
         g_geos.strtree_insert(ctx, tree, eg, &items[i]);
     }
@@ -2949,7 +2952,10 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                     const Py_ssize_t win_op = resolve_zero_tie_items_strtree(
                                         geos_ctx, p_items, qb, [&](Py_ssize_t op, double eb[4]) noexcept {
                                             const auto& e = tl_obs[p_conf_meta[static_cast<size_t>(op)].second];
-                                            eb[0] = e.obb.minx; eb[1] = e.obb.miny; eb[2] = e.obb.maxx; eb[3] = e.obb.maxy;
+                                            eb[0] = e.obb.minx;
+                                            eb[1] = e.obb.miny;
+                                            eb[2] = e.obb.maxx;
+                                            eb[3] = e.obb.maxy;
                                         });
                                     if (win_op >= 0) {
                                         best_is_poly = false;

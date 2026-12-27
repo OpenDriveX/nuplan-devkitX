@@ -565,19 +565,34 @@ PyObject* py_path_interp_pose_c(PyObject* /*self*/, PyObject* args) {
     double tv_in, double mg_in, double ht_in, double amax_in, double dmax_in, double dt_in,
     double& out_p, double& out_v) noexcept {
     const double ad = amax_in * dmax_in;
-    if (ad < 0.0) [[unlikely]] { PyErr_SetString(PyExc_ValueError, "math domain error"); return false; }
+    if (ad < 0.0) [[unlikely]] {
+        PyErr_SetString(PyExc_ValueError, "math domain error");
+        return false;
+    }
     const double two_sqrt = 2.0 * std::sqrt(ad);
-    if (two_sqrt == 0.0) [[unlikely]] { PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero"); return false; }
+    if (two_sqrt == 0.0) [[unlikely]] {
+        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
+        return false;
+    }
     const double s_star = mg_in + v_in * ht_in + (v_in * (v_in - lead_v)) / two_sqrt;
     const double s_alpha_raw = lead_d - 0.0 - lead_lr;
     const double s_alpha = (mg_in > s_alpha_raw) ? mg_in : s_alpha_raw;
-    if (tv_in == 0.0 || s_alpha == 0.0) [[unlikely]] { PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero"); return false; }
+    if (tv_in == 0.0 || s_alpha == 0.0) [[unlikely]] {
+        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
+        return false;
+    }
     const double r_v = v_in / tv_in;
     const double p4 = pow_exact(r_v, 4.0);
-    if (std::isfinite(r_v) && std::isinf(p4)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')"); return false; }
+    if (std::isfinite(r_v) && std::isinf(p4)) [[unlikely]] {
+        PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
+        return false;
+    }
     const double r_s = s_star / s_alpha;
     const double p2 = pow_exact(r_s, 2.0);
-    if (std::isfinite(r_s) && std::isinf(p2)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')"); return false; }
+    if (std::isfinite(r_s) && std::isinf(p2)) [[unlikely]] {
+        PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
+        return false;
+    }
     const double v_dot = amax_in * (1.0 - p4 - p2);
     out_p = p_in + (0.0 + dt_in * v_in);
     const double v_lo = (v_dot > -dmax_in) ? v_dot : -dmax_in;
@@ -608,14 +623,19 @@ PyObject* py_path_trim_xy_c(PyObject* /*self*/, PyObject* args) {
     interp(prog, xy, n, end, ex, ey);
     const Py_ssize_t mid_count = (trim_end + 1 > trim_front) ? (trim_end + 1 - trim_front) : 0;
     const Py_ssize_t k = mid_count + 2;
-    PyObject* out = alloc_copy_k2_xy(alloc_fn, k, xy + 2 * trim_front, 0);
+    PyObject* out = call_alloc_k2(alloc_fn, k);
     if (!out) return nullptr;
     ScopedBuffer out_buf;
-    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) { Py_DECREF(out); return nullptr; }
+    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
+        Py_DECREF(out);
+        return nullptr;
+    }
     auto* dst = static_cast<double*>(out_buf.view.buf);
-    dst[0] = sx; dst[1] = sy;
+    dst[0] = sx;
+    dst[1] = sy;
     if (mid_count > 0) std::memcpy(dst + 2, xy + 2 * trim_front, static_cast<size_t>(mid_count) * 2 * sizeof(double));
-    dst[2 * (k - 1)] = ex; dst[2 * (k - 1) + 1] = ey;
+    dst[2 * (k - 1)] = ex;
+    dst[2 * (k - 1) + 1] = ey;
     return out;
 }
 
@@ -638,9 +658,13 @@ PyObject* py_path_trim_up_to_xy_c(PyObject* /*self*/, PyObject* args) {
     PyObject* out = call_alloc_k2(alloc_fn, tail_count + 1);
     if (!out) return nullptr;
     ScopedBuffer out_buf;
-    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) { Py_DECREF(out); return nullptr; }
+    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
+        Py_DECREF(out);
+        return nullptr;
+    }
     auto* dst = static_cast<double*>(out_buf.view.buf);
-    dst[0] = sx; dst[1] = sy;
+    dst[0] = sx;
+    dst[1] = sy;
     std::memcpy(dst + 2, xy + 2 * trim_idx, static_cast<size_t>(tail_count) * 2 * sizeof(double));
     return out;
 }
@@ -2630,7 +2654,7 @@ PyObject* py_kinematic_bicycle_propagate_algo_c(PyObject* /*self*/, PyObject* ar
         reinterpret_cast<PyTypeObject*>(cls_tp),
         st.cx, st.cy, st.next_h,
         st.ra_rt_x, st.ra_rt_y,
-        true, true, st.ra_rt_x, st.ra_rt_y,
+        true, true, st.next_x, st.next_y,
         w_obj, l_obj, h_obj, vp, r_obj,
         st.next_vx, 0.0, st.upd_ax, g_ego_ctor.i_zero,
         st.next_ang_v, st.ang_a, st.upd_sr, st.nsa,

@@ -1064,7 +1064,6 @@ bool load_native_db_group_mmap(
             boxes_by_ulp[uid].push_back(b);
         };
         if (box_idx_root != 0) {
-            std::vector<uint32_t> counts_by_ulp(n_ulp, 0U);
             uint64_t box_col_mask = 0ULL;
             auto mark_col = [&](int c) noexcept {
                 if (c >= 0 && c < 64) box_col_mask |= (1ULL << c);
@@ -1079,11 +1078,10 @@ bool load_native_db_group_mmap(
             mark_col(c_h);
             mark_col(c_vx);
             mark_col(c_vy);
-            // Pre-reserve after index lookup isn't available before rowids_batch, so pass counts_by_ulp for stats.
             if (!lookup_by_token_index_batch(
                     mdb, box_idx_root, t_box->rootpage, needed_lp_toks, mc, box_col_mask,
                     [&](int64_t, uint32_t uid, const SqliteCellVal* cols, int ncols) { parse_box_row(uid, cols, ncols); },
-                    &counts_by_ulp, prof2 ? &t_box_idx_done : nullptr, now_ms)) {
+                    nullptr, prof2 ? &t_box_idx_done : nullptr, now_ms)) {
                 return false;
             }
         } else {

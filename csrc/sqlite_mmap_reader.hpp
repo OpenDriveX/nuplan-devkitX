@@ -995,7 +995,10 @@ private:
                             const ssize_t r = ::pread(fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
                             if (r > 0) got += static_cast<size_t>(r);
                             else if (r < 0 && errno == EINTR) continue;
-                            else { read_ok = false; break; }
+                            else {
+                                read_ok = false;
+                                break;
+                            }
                         }
                         if (!read_ok) return false;
                         for (size_t k = 0; k < run; ++k) {
@@ -1291,7 +1294,10 @@ private:
                                 fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
                             if (r > 0) got += static_cast<size_t>(r);
                             else if (r < 0 && errno == EINTR) continue;
-                            else { read_ok = false; break; }
+                            else {
+                                read_ok = false;
+                                break;
+                            }
                         }
                         if (!read_ok) return false;
                         for (size_t k = 0; k < run; ++k) {
