@@ -349,24 +349,23 @@ void solve_vel_accel_exact_dd(
                 fv_sol[i] = vi;
             }
             if (ok_f64) [[likely]] {
-                // Step 1: exact O(M) 106-bit DD residual r0 = b_dd - A*v0, then 1-step mixed-precision
-                // iterative refinement reusing float64 LDLT factors -> ~28-30 digits of precision.
                 const DD dd_dt2 = dd_two_prod(dt, dt);
                 const DD dd_w = DD(jerk_penalty) / dd_dt2;
-                DD q_im2(0.0), q_im1(0.0);
-                for (Py_ssize_t i = 0; i < m; ++i) {
-                    DD q_i(0.0);
-                    if (i + 2 < m) {
-                        const DD d2 = (DD(fv_sol[i]) - DD(2.0 * fv_sol[i + 1])) + DD(fv_sol[i + 2]);
-                        q_i = dd_w * d2;
+                auto compute_res = [&](auto get_v) noexcept {
+                    DD q_im2(0.0), q_im1(0.0);
+                    for (Py_ssize_t i = 0; i < m; ++i) {
+                        DD q_i(0.0);
+                        if (i + 2 < m) {
+                            const DD vi0 = get_v(i), vi1 = get_v(i + 1), vi2 = get_v(i + 2);
+                            q_i = dd_w * ((vi0 - (vi1 + vi1)) + vi2);
+                        }
+                        const DD av_i = dd_dt2 * get_v(i) + ((q_i - (q_im1 + q_im1)) + q_im2);
+                        fr[i] = (b_dd[i] - av_i).hi;
+                        q_im2 = q_im1;
+                        q_im1 = q_i;
                     }
-                    const DD pen = (q_i - (q_im1 + q_im1)) + q_im2;
-                    const DD av_i = dd_dt2 * DD(fv_sol[i]) + pen;
-                    const DD r_i = b_dd[i] - av_i;
-                    fr[i] = r_i.hi;
-                    q_im2 = q_im1;
-                    q_im1 = q_i;
-                }
+                };
+                compute_res([&](Py_ssize_t i) noexcept { return DD(fv_sol[i]); });
                 for (Py_ssize_t i = 0; i < m; ++i) {
                     double yi = fr[i];
                     if (i >= 1) yi -= fl1[i - 1] * fr[i - 1];
@@ -384,24 +383,9 @@ void solve_vel_accel_exact_dd(
                     fcorr[i] = ci;
                     fv_dd[i] = dd_two_sum(fv_sol[i], ci);
                 }
-                // Step 2: certify refined 106-bit solution v1 = v0 + corr via scaled DD residual norm.
                 double r1_norm = std::numeric_limits<double>::infinity();
                 if (ok_f64) {
-                    q_im2 = DD(0.0);
-                    q_im1 = DD(0.0);
-                    for (Py_ssize_t i = 0; i < m; ++i) {
-                        DD q_i(0.0);
-                        if (i + 2 < m) {
-                            const DD d2 = (fv_dd[i] - (fv_dd[i + 1] + fv_dd[i + 1])) + fv_dd[i + 2];
-                            q_i = dd_w * d2;
-                        }
-                        const DD pen = (q_i - (q_im1 + q_im1)) + q_im2;
-                        const DD av_i = dd_dt2 * fv_dd[i] + pen;
-                        const DD r_i = b_dd[i] - av_i;
-                        fr[i] = r_i.hi;
-                        q_im2 = q_im1;
-                        q_im1 = q_i;
-                    }
+                    compute_res([&](Py_ssize_t i) noexcept { return fv_dd[i]; });
                     r1_norm = scaled_l2_norm(fr.data(), m);
                 }
                 const double err_v = 1.5 * r1_norm / dt2_f;

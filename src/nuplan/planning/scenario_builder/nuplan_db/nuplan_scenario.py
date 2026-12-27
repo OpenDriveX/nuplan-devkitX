@@ -668,16 +668,16 @@ class NuPlanScenario(AbstractScenario):
             ),
         )
 
-    def get_past_tracked_objects(
+    def _get_tracked_objects_in_window(
         self,
         iteration: int,
         time_horizon: float,
+        future: bool,
         num_samples: Optional[int] = None,
         future_trajectory_sampling: Optional[TrajectorySampling] = None,
     ) -> Generator[DetectionsTracks, None, None]:
-        """Inherited, see superclass."""
         if is_fast_enabled() and future_trajectory_sampling is None:
-            lidar_pcs = list(self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, False))
+            lidar_pcs = list(self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, future))
             if not lidar_pcs:
                 return
             tokens = [lp.token for lp in lidar_pcs]
@@ -712,8 +712,18 @@ class NuPlanScenario(AbstractScenario):
                     TrackedObjects(parse_tracked_object_tuples_batch(raw_rows, return_tuple=False))
                 )
             return
-        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, False):
+        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, future):
             yield DetectionsTracks(extract_tracked_objects(lidar_pc.token, self._log_file, future_trajectory_sampling))
+
+    def get_past_tracked_objects(
+        self,
+        iteration: int,
+        time_horizon: float,
+        num_samples: Optional[int] = None,
+        future_trajectory_sampling: Optional[TrajectorySampling] = None,
+    ) -> Generator[DetectionsTracks, None, None]:
+        """Inherited, see superclass."""
+        return self._get_tracked_objects_in_window(iteration, time_horizon, False, num_samples, future_trajectory_sampling)
 
     def get_future_tracked_objects(
         self,
@@ -723,45 +733,7 @@ class NuPlanScenario(AbstractScenario):
         future_trajectory_sampling: Optional[TrajectorySampling] = None,
     ) -> Generator[DetectionsTracks, None, None]:
         """Inherited, see superclass."""
-        if is_fast_enabled() and future_trajectory_sampling is None:
-            lidar_pcs = list(self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, True))
-            if not lidar_pcs:
-                return
-            tokens = [lp.token for lp in lidar_pcs]
-            raw_store = fetch_raw_tracked_objects_store_from_db(self._log_file, tokens)
-            if raw_store is not None:
-                for tok in tokens:
-                    objs = materialize_tracked_objects_from_store(
-                        raw_store, tok, allowed_cats=None, return_tuple=False
-                    )
-                    if objs is None:
-                        objs = list(get_tracked_objects_for_lidarpc_token_fast(self._log_file, tok))
-                    yield DetectionsTracks(TrackedObjects(objs))
-                return
-            res_1tbl = get_tracked_objects_1tbl_for_lidarpc_tokens_from_db(self._log_file, tokens)
-            if res_1tbl is not None:
-                rows_by_tok, t2c, lp2ts = res_1tbl
-                for tok in tokens:
-                    raw_rows = rows_by_tok.get(tok, ())
-                    ts = lp2ts.get(bytes.fromhex(tok))
-                    yield DetectionsTracks(
-                        TrackedObjects(
-                            parse_tracked_object_tuples_batch(
-                                raw_rows, return_tuple=False, track_to_cat=t2c, frame_ts=ts
-                            )
-                        )
-                    )
-                return
-            rows_by_tok = get_tracked_objects_raw_for_lidarpc_tokens_from_db(self._log_file, tokens)
-            for tok in tokens:
-                raw_rows = rows_by_tok.get(tok, ())
-                yield DetectionsTracks(
-                    TrackedObjects(parse_tracked_object_tuples_batch(raw_rows, return_tuple=False))
-                )
-            return
-        # TODO: This can be made even more efficient with a batch query
-        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, True):
-            yield DetectionsTracks(extract_tracked_objects(lidar_pc.token, self._log_file, future_trajectory_sampling))
+        return self._get_tracked_objects_in_window(iteration, time_horizon, True, num_samples, future_trajectory_sampling)
 
     def get_past_sensors(
         self,
@@ -792,37 +764,25 @@ class NuPlanScenario(AbstractScenario):
             get_traffic_light_status_for_lidarpc_token_from_db(self._log_file, token),
         )
 
-    def get_past_traffic_light_status_history(
-        self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
+    def _get_traffic_light_status_history(
+        self, iteration: int, time_horizon: float, future: bool, num_samples: Optional[int] = None
     ) -> Generator[TrafficLightStatuses, None, None]:
-        """
-        Gets past traffic light status.
-
-        :param iteration: iteration within scenario 0 <= scenario_iteration < get_number_of_iterations.
-        :param time_horizon [s]: the desired horizon to the past.
-        :param num_samples: number of entries in the future, if None it will be deduced from the DB.
-        :return: Generator object for traffic light history to the past.
-        """
-        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, False):
+        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, future):
             yield TrafficLightStatuses(
                 list(get_traffic_light_status_for_lidarpc_token_from_db(self._log_file, lidar_pc.token))
             )
+
+    def get_past_traffic_light_status_history(
+        self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
+    ) -> Generator[TrafficLightStatuses, None, None]:
+        """Gets past traffic light status."""
+        return self._get_traffic_light_status_history(iteration, time_horizon, False, num_samples)
 
     def get_future_traffic_light_status_history(
         self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
     ) -> Generator[TrafficLightStatuses, None, None]:
-        """
-        Gets future traffic light status.
-
-        :param iteration: iteration within scenario 0 <= scenario_iteration < get_number_of_iterations.
-        :param time_horizon [s]: the desired horizon to the future.
-        :param num_samples: number of entries in the future, if None it will be deduced from the DB.
-        :return: Generator object for traffic light history to the future.
-        """
-        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, True):
-            yield TrafficLightStatuses(
-                list(get_traffic_light_status_for_lidarpc_token_from_db(self._log_file, lidar_pc.token))
-            )
+        """Gets future traffic light status."""
+        return self._get_traffic_light_status_history(iteration, time_horizon, True, num_samples)
 
     def get_scenario_tokens(self) -> List[str]:
         """Return the list of lidarpc tokens from the DB that are contained in the scenario."""

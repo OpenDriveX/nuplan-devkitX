@@ -1,19 +1,14 @@
 import concurrent.futures
-import json
 import logging
-import lzma
 import math
-import pathlib
-import pickle
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
-import msgpack
 import numpy as np
 from bokeh.document.document import Document
 from bokeh.events import PointEvent
@@ -60,54 +55,6 @@ def extract_source_from_states(states: List[EgoState]) -> ColumnDataSource:
         y_coords.append(state.center.y)
     source = ColumnDataSource(dict(xs=x_coords, ys=y_coords))
     return source
-
-
-def _extract_serialization_type(first_file: pathlib.Path) -> str:
-    """
-    Deduce the serialization type
-    :param first_file: serialized file
-    :return: one from ["msgpack", "pickle", "json"].
-    """
-    msg_pack = first_file.suffixes == [".msgpack", ".xz"]
-    msg_pickle = first_file.suffixes == [".pkl", ".xz"]
-    msg_json = first_file.suffix == ".json"
-    number_of_available_types = int(msg_pack) + int(msg_json) + int(msg_pickle)
-
-    # We can handle only conclusive serialization type
-    if number_of_available_types != 1:
-        raise RuntimeError(f"Inconclusive file type: {first_file}!")
-
-    if msg_pickle:
-        return "pickle"
-    elif msg_json:
-        return "json"
-    elif msg_pack:
-        return "msgpack"
-    else:
-        raise RuntimeError("Unknown condition!")
-
-
-def _load_data(file_name: pathlib.Path, serialization_type: str) -> Any:
-    """
-    Load data from file_name
-    :param file_name: the name of a file which we want to deserialize
-    :param serialization_type: type of serialization of the file
-    :return: deserialized type
-    """
-    if serialization_type == "json":
-        with open(str(file_name), "r") as f:
-            return json.load(f)
-    elif serialization_type == "msgpack":
-        with lzma.open(str(file_name), "rb") as f:
-            return msgpack.unpackb(f.read())
-    elif serialization_type == "pickle":
-        with lzma.open(
-            str(file_name),
-            "rb",
-        ) as f:
-            return pickle.load(f)
-    else:
-        raise ValueError(f"Unknown serialization type: {serialization_type}!")
 
 
 class SimulationTile:

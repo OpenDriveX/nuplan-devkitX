@@ -913,6 +913,118 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool load_page_safe(
+        uint32_t pgno,
+        int depth,
+        uint8_t* page_stack,
+        size_t stack_sz,
+        std::vector<uint8_t>& page_heap,
+        const uint8_t*& pg,
+        uint32_t& hdr,
+        uint8_t& ptype,
+        uint16_t& n_cells) const noexcept {
+        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
+        pg = page_ptr(pgno);
+        if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload or recursion can evict the
+        // same direct-mapped cache slot; copy into a private buffer so `pg` and `ptrs` stay immutable.
+        if (data_ == nullptr) {
+            if (page_size_ <= stack_sz) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
+        hdr = (pgno == 1) ? 100U : 0U;
+        if (hdr + 8 > usable_size_) return false;
+        ptype = pg[hdr];
+        n_cells = read_be16(pg + hdr + 3);
+        return true;
+    }
+
+    template <typename LeafFn, typename RecurseFn>
+    [[nodiscard]] bool visit_interior_table_children(
+        const uint8_t* pg,
+        uint32_t hdr,
+        uint16_t n_cells,
+        int depth,
+        uint32_t max_span,
+        bool& stopped,
+        LeafFn&& leaf_fn,
+        RecurseFn&& recurse_fn) const {
+        if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
+        const uint8_t* ptrs = pg + hdr + 12;
+        std::vector<uint32_t> children;
+        children.reserve(static_cast<size_t>(n_cells) + 1U);
+        for (uint16_t i = 0; i < n_cells; ++i) {
+            const uint32_t coff = read_be16(ptrs + i * 2);
+            if (coff + 4U > usable_size_) return false;
+            children.push_back(read_be32(pg + coff));
+        }
+        children.push_back(read_be32(pg + hdr + 8));
+#if !defined(_WIN32)
+        if (data_ == nullptr && fd_ >= 0 && children.size() >= 2 && depth < 8) {
+            thread_local std::vector<uint8_t> tl_run_bufs[8];
+            std::vector<uint8_t>& run_buf = tl_run_bufs[depth];
+            size_t ci = 0;
+            const size_t nc = children.size();
+            while (ci < nc) {
+                const uint32_t p0 = children[ci];
+                uint32_t p_last = p0;
+                size_t run = 1;
+                while (ci + run < nc) {
+                    const uint32_t nxt = children[ci + run];
+                    if (nxt > p_last && (nxt - p_last) <= 3U && (nxt - p0 + 1U) <= max_span) {
+                        p_last = nxt;
+                        ++run;
+                    } else {
+                        break;
+                    }
+                }
+                const uint32_t span = p_last - p0 + 1U;
+                if (run >= 2 && p0 >= 1 && p_last <= page_count_) {
+                    const size_t total_b = static_cast<size_t>(span) * static_cast<size_t>(page_size_);
+                    const size_t off = static_cast<size_t>(p0 - 1) * static_cast<size_t>(page_size_);
+                    if (off + total_b <= file_size_) {
+                        if (run_buf.size() < total_b) run_buf.resize(total_b);
+                        size_t got = 0;
+                        bool read_ok = true;
+                        while (got < total_b) {
+                            const ssize_t r = ::pread(fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
+                            if (r > 0) got += static_cast<size_t>(r);
+                            else if (r < 0 && errno == EINTR) continue;
+                            else { read_ok = false; break; }
+                        }
+                        if (!read_ok) return false;
+                        for (size_t k = 0; k < run; ++k) {
+                            const uint32_t cpg = children[ci + k];
+                            const uint8_t* cbuf = run_buf.data() + static_cast<size_t>(cpg - p0) * static_cast<size_t>(page_size_);
+                            const uint32_t chdr = (cpg == 1) ? 100U : 0U;
+                            if (chdr + 8 > usable_size_) return false;
+                            const bool ok = (cbuf[chdr] == 0x0D) ? leaf_fn(cbuf, cpg) : recurse_fn(cpg);
+                            if (!ok) return false;
+                            if (stopped) return true;
+                        }
+                        ci += run;
+                        continue;
+                    }
+                }
+                if (!recurse_fn(children[ci])) return false;
+                if (stopped) return true;
+                ++ci;
+            }
+            return true;
+        }
+#endif
+        for (uint32_t child : children) {
+            if (!recurse_fn(child)) return false;
+            if (stopped) return true;
+        }
+        return true;
+    }
+
     template <typename Fn>
     [[nodiscard]] bool scan_table_page(
         uint32_t pgno,
@@ -922,125 +1034,24 @@ private:
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals,
         bool& stopped) const {
-        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
-        const uint8_t* pg = page_ptr(pgno);
-        if (!pg) return false;
-        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
-        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
-        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
         uint8_t page_stack[4096];
         std::vector<uint8_t> page_heap;
-        if (data_ == nullptr) {
-            if (page_size_ <= sizeof(page_stack)) [[likely]] {
-                std::memcpy(page_stack, pg, page_size_);
-                pg = page_stack;
-            } else {
-                page_heap.assign(pg, pg + page_size_);
-                pg = page_heap.data();
-            }
-        }
-        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-        if (hdr + 8 > usable_size_) return false;
-        const uint8_t ptype = pg[hdr];
-        const uint16_t n_cells = read_be16(pg + hdr + 3);
-
+        const uint8_t* pg = nullptr;
+        uint32_t hdr = 0;
+        uint8_t ptype = 0;
+        uint16_t n_cells = 0;
+        if (!load_page_safe(pgno, depth, page_stack, sizeof(page_stack), page_heap, pg, hdr, ptype, n_cells)) return false;
         if (ptype == 0x05) {
-            if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
-            const uint8_t* ptrs = pg + hdr + 12;
-            std::vector<uint32_t> children;
-            children.reserve(static_cast<size_t>(n_cells) + 1U);
-            for (uint16_t i = 0; i < n_cells; ++i) {
-                const uint32_t coff = read_be16(ptrs + i * 2);
-                if (coff + 4U > usable_size_) return false;
-                children.push_back(read_be32(pg + coff));
-            }
-            children.push_back(read_be32(pg + hdr + 8));
-#if !defined(_WIN32)
-            if (data_ == nullptr && fd_ >= 0 && children.size() >= 2 && depth < 8) {
-                thread_local std::vector<uint8_t> tl_scan_run_bufs[8];
-                std::vector<uint8_t>& run_buf = tl_scan_run_bufs[depth];
-                size_t ci = 0;
-                const size_t nc = children.size();
-                while (ci < nc) {
-                    const uint32_t p0 = children[ci];
-                    uint32_t p_last = p0;
-                    size_t run = 1;
-                    while (ci + run < nc) {
-                        const uint32_t nxt = children[ci + run];
-                        if (nxt > p_last && (nxt - p_last) <= 3U && (nxt - p0 + 1U) <= 64U) {
-                            p_last = nxt;
-                            ++run;
-                        } else {
-                            break;
-                        }
-                    }
-                    const uint32_t span = p_last - p0 + 1U;
-                    if (run >= 2 && p0 >= 1 && p_last <= page_count_) {
-                        const size_t total_b = static_cast<size_t>(span) * static_cast<size_t>(page_size_);
-                        const size_t off = static_cast<size_t>(p0 - 1) * static_cast<size_t>(page_size_);
-                        if (off + total_b <= file_size_) {
-                            if (run_buf.size() < total_b) run_buf.resize(total_b);
-                            size_t got = 0;
-                            bool read_ok = true;
-                            while (got < total_b) {
-                                const ssize_t r = ::pread(
-                                    fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
-                                if (r > 0) got += static_cast<size_t>(r);
-                                else if (r < 0 && errno == EINTR) continue;
-                                else { read_ok = false; break; }
-                            }
-                            if (!read_ok) return false;
-                            for (size_t k = 0; k < run; ++k) {
-                                const uint32_t cpg = children[ci + k];
-                                const uint8_t* cbuf =
-                                    run_buf.data() + static_cast<size_t>(cpg - p0) * static_cast<size_t>(page_size_);
-                                const uint32_t chdr = (cpg == 1) ? 100U : 0U;
-                                if (chdr + 8 > usable_size_) return false;
-                                if (cbuf[chdr] == 0x0D) {
-                                    if (!scan_table_leaf_buf(cbuf, cpg, fn, max_col_needed, overflow_buf, vals, stopped)) {
-                                        return false;
-                                    }
-                                    if (stopped) return true;
-                                } else {
-                                    if (!scan_table_page(cpg, depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
-                                        return false;
-                                    }
-                                    if (stopped) return true;
-                                }
-                            }
-                            ci += run;
-                            continue;
-                        }
-                    }
-                    if (!scan_table_page(children[ci], depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
-                        return false;
-                    }
-                    if (stopped) return true;
-                    ++ci;
-                }
-                return true;
-            }
-#endif
-            for (uint32_t child : children) {
-                if (!scan_table_page(child, depth + 1, fn, max_col_needed, overflow_buf, vals, stopped)) {
-                    return false;
-                }
-                if (stopped) return true;
-            }
-            return true;
+            return visit_interior_table_children(
+                pg, hdr, n_cells, depth, 64U, stopped,
+                [&](const uint8_t* cbuf, uint32_t cpg) {
+                    return scan_table_leaf_buf(cbuf, cpg, fn, max_col_needed, overflow_buf, vals, stopped);
+                },
+                [&](uint32_t cpg) {
+                    return scan_table_page(cpg, depth + 1, fn, max_col_needed, overflow_buf, vals, stopped);
+                });
         }
         if (ptype == 0x0D) {
-            uint8_t leaf_stack[4096];
-            std::vector<uint8_t> leaf_heap;
-            if (data_ == nullptr) {
-                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
-                    std::memcpy(leaf_stack, pg, page_size_);
-                    pg = leaf_stack;
-                } else {
-                    leaf_heap.assign(pg, pg + page_size_);
-                    pg = leaf_heap.data();
-                }
-            }
             return scan_table_leaf_buf(pg, pgno, fn, max_col_needed, overflow_buf, vals, stopped);
         }
         return false;
@@ -1183,40 +1194,15 @@ private:
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals) const {
         if (lo_item >= hi_item) return true;
-        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
-        const uint8_t* pg = page_ptr(pgno);
-        if (!pg) return false;
-        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
-        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
-        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
         uint8_t page_stack[4096];
         std::vector<uint8_t> page_heap;
-        if (data_ == nullptr) {
-            if (page_size_ <= sizeof(page_stack)) [[likely]] {
-                std::memcpy(page_stack, pg, page_size_);
-                pg = page_stack;
-            } else {
-                page_heap.assign(pg, pg + page_size_);
-                pg = page_heap.data();
-            }
-        }
-        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-        if (hdr + 8 > usable_size_) return false;
-        const uint8_t ptype = pg[hdr];
-        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        const uint8_t* pg = nullptr;
+        uint32_t hdr = 0;
+        uint8_t ptype = 0;
+        uint16_t n_cells = 0;
+        if (!load_page_safe(pgno, depth, page_stack, sizeof(page_stack), page_heap, pg, hdr, ptype, n_cells)) return false;
 
         if (ptype == 0x0D) {
-            uint8_t leaf_stack[4096];
-            std::vector<uint8_t> leaf_heap;
-            if (data_ == nullptr) {
-                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
-                    std::memcpy(leaf_stack, pg, page_size_);
-                    pg = leaf_stack;
-                } else {
-                    leaf_heap.assign(pg, pg + page_size_);
-                    pg = leaf_heap.data();
-                }
-            }
             return lookup_table_rowids_leaf_buf(
                 pg, pgno, sorted_items, lo_item, hi_item, fn, max_col_needed, col_mask, overflow_buf, vals);
         }
@@ -1517,40 +1503,15 @@ private:
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals) const {
         if (lo_item >= hi_item) return true;
-        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
-        const uint8_t* pg = page_ptr(pgno);
-        if (!pg) return false;
-        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
-        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
-        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
         uint8_t page_stack[4096];
         std::vector<uint8_t> page_heap;
-        if (data_ == nullptr) {
-            if (page_size_ <= sizeof(page_stack)) [[likely]] {
-                std::memcpy(page_stack, pg, page_size_);
-                pg = page_stack;
-            } else {
-                page_heap.assign(pg, pg + page_size_);
-                pg = page_heap.data();
-            }
-        }
-        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-        if (hdr + 8 > usable_size_) return false;
-        const uint8_t ptype = pg[hdr];
-        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        const uint8_t* pg = nullptr;
+        uint32_t hdr = 0;
+        uint8_t ptype = 0;
+        uint16_t n_cells = 0;
+        if (!load_page_safe(pgno, depth, page_stack, sizeof(page_stack), page_heap, pg, hdr, ptype, n_cells)) return false;
 
         if (ptype == 0x0A) {
-            uint8_t leaf_stack[4096];
-            std::vector<uint8_t> leaf_heap;
-            if (data_ == nullptr) {
-                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
-                    std::memcpy(leaf_stack, pg, page_size_);
-                    pg = leaf_stack;
-                } else {
-                    leaf_heap.assign(pg, pg + page_size_);
-                    pg = leaf_heap.data();
-                }
-            }
             return lookup_index_blobs_leaf_buf(pg, pgno, sorted_keys, lo_item, hi_item, fn, overflow_buf, vals);
         }
         if (ptype != 0x02) return false;
@@ -1782,134 +1743,27 @@ private:
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals,
         bool& stopped) const {
-        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
-        const uint8_t* pg = page_ptr(pgno);
-        if (!pg) return false;
-        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
-        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
-        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
         uint8_t page_stack[4096];
         std::vector<uint8_t> page_heap;
-        if (data_ == nullptr) {
-            if (page_size_ <= sizeof(page_stack)) [[likely]] {
-                std::memcpy(page_stack, pg, page_size_);
-                pg = page_stack;
-            } else {
-                page_heap.assign(pg, pg + page_size_);
-                pg = page_heap.data();
-            }
-        }
-        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-        if (hdr + 8 > usable_size_) return false;
-        const uint8_t ptype = pg[hdr];
-        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        const uint8_t* pg = nullptr;
+        uint32_t hdr = 0;
+        uint8_t ptype = 0;
+        uint16_t n_cells = 0;
+        if (!load_page_safe(pgno, depth, page_stack, sizeof(page_stack), page_heap, pg, hdr, ptype, n_cells)) return false;
 
         if (ptype == 0x05) {
-            if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
-            const uint8_t* ptrs = pg + hdr + 12;
-            std::vector<uint32_t> children;
-            children.reserve(static_cast<size_t>(n_cells) + 1U);
-            for (uint16_t i = 0; i < n_cells; ++i) {
-                const uint32_t coff = read_be16(ptrs + i * 2);
-                if (coff + 4U > usable_size_) return false;
-                children.push_back(read_be32(pg + coff));
-            }
-            children.push_back(read_be32(pg + hdr + 8));
-#if !defined(_WIN32)
-            // In pread mode, batch ascending runs with gaps <= 2 pages (up to 32 pages = 128 KB) using a depth-indexed reusable buffer!
-            if (data_ == nullptr && fd_ >= 0 && children.size() >= 2 && depth < 8) {
-                thread_local std::vector<uint8_t> tl_run_bufs[8];
-                std::vector<uint8_t>& run_buf = tl_run_bufs[depth];
-                size_t ci = 0;
-                const size_t nc = children.size();
-                while (ci < nc) {
-                    const uint32_t p0 = children[ci];
-                    uint32_t p_last = p0;
-                    size_t run = 1;
-                    while (ci + run < nc) {
-                        const uint32_t nxt = children[ci + run];
-                        if (nxt > p_last && (nxt - p_last) <= 3U && (nxt - p0 + 1U) <= 32U) {
-                            p_last = nxt;
-                            ++run;
-                        } else {
-                            break;
-                        }
-                    }
-                    const uint32_t span = p_last - p0 + 1U;
-                    if (run >= 2 && p0 >= 1 && p_last <= page_count_) {
-                        const size_t total_b = static_cast<size_t>(span) * static_cast<size_t>(page_size_);
-                        const size_t off = static_cast<size_t>(p0 - 1) * static_cast<size_t>(page_size_);
-                        if (off + total_b <= file_size_) {
-                            if (run_buf.size() < total_b) run_buf.resize(total_b);
-                            size_t got = 0;
-                            bool read_ok = true;
-                            while (got < total_b) {
-                                const ssize_t r = ::pread(
-                                    fd_, run_buf.data() + got, total_b - got, static_cast<off_t>(off + got));
-                                if (r > 0) got += static_cast<size_t>(r);
-                                else if (r < 0 && errno == EINTR) continue;
-                                else { read_ok = false; break; }
-                            }
-                            if (!read_ok) return false;
-                            for (size_t k = 0; k < run; ++k) {
-                                const uint32_t cpg = children[ci + k];
-                                const uint8_t* cbuf =
-                                    run_buf.data() + static_cast<size_t>(cpg - p0) * static_cast<size_t>(page_size_);
-                                const uint32_t chdr = (cpg == 1) ? 100U : 0U;
-                                if (chdr + 8 > usable_size_) return false;
-                                if (cbuf[chdr] == 0x0D) {
-                                    if (!scan_table_filter_blob_leaf_buf(
-                                            cbuf, cpg, filter_col, max_col_needed,
-                                            match_fn, row_fn, overflow_buf, vals, stopped)) {
-                                        return false;
-                                    }
-                                    if (stopped) return true;
-                                } else {
-                                    if (!scan_table_filter_blob_page(
-                                            cpg, depth + 1, filter_col, max_col_needed,
-                                            match_fn, row_fn, overflow_buf, vals, stopped)) {
-                                        return false;
-                                    }
-                                    if (stopped) return true;
-                                }
-                            }
-                            ci += run;
-                            continue;
-                        }
-                    }
-                    if (!scan_table_filter_blob_page(
-                            children[ci], depth + 1, filter_col, max_col_needed,
-                            match_fn, row_fn, overflow_buf, vals, stopped)) {
-                        return false;
-                    }
-                    if (stopped) return true;
-                    ++ci;
-                }
-                return true;
-            }
-#endif
-            for (uint32_t child : children) {
-                if (!scan_table_filter_blob_page(
-                        child, depth + 1, filter_col, max_col_needed,
-                        match_fn, row_fn, overflow_buf, vals, stopped)) {
-                    return false;
-                }
-                if (stopped) return true;
-            }
-            return true;
+            return visit_interior_table_children(
+                pg, hdr, n_cells, depth, 32U, stopped,
+                [&](const uint8_t* cbuf, uint32_t cpg) {
+                    return scan_table_filter_blob_leaf_buf(
+                        cbuf, cpg, filter_col, max_col_needed, match_fn, row_fn, overflow_buf, vals, stopped);
+                },
+                [&](uint32_t cpg) {
+                    return scan_table_filter_blob_page(
+                        cpg, depth + 1, filter_col, max_col_needed, match_fn, row_fn, overflow_buf, vals, stopped);
+                });
         }
         if (ptype == 0x0D) {
-            uint8_t leaf_stack[4096];
-            std::vector<uint8_t> leaf_heap;
-            if (data_ == nullptr) {
-                if (page_size_ <= sizeof(leaf_stack)) [[likely]] {
-                    std::memcpy(leaf_stack, pg, page_size_);
-                    pg = leaf_stack;
-                } else {
-                    leaf_heap.assign(pg, pg + page_size_);
-                    pg = leaf_heap.data();
-                }
-            }
             return scan_table_filter_blob_leaf_buf(
                 pg, pgno, filter_col, max_col_needed, match_fn, row_fn, overflow_buf, vals, stopped);
         }
@@ -1942,27 +1796,13 @@ private:
         std::vector<uint8_t>& overflow_buf,
         FastCellBuf& vals,
         bool& stop) const {
-        if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
-        const uint8_t* pg = page_ptr(pgno);
-        if (!pg) return false;
-        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
-        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
-        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
         uint8_t page_stack[4096];
         std::vector<uint8_t> page_heap;
-        if (data_ == nullptr) {
-            if (page_size_ <= sizeof(page_stack)) [[likely]] {
-                std::memcpy(page_stack, pg, page_size_);
-                pg = page_stack;
-            } else {
-                page_heap.assign(pg, pg + page_size_);
-                pg = page_heap.data();
-            }
-        }
-        const uint32_t hdr = (pgno == 1) ? 100U : 0U;
-        if (hdr + 8 > usable_size_) return false;
-        const uint8_t ptype = pg[hdr];
-        const uint16_t n_cells = read_be16(pg + hdr + 3);
+        const uint8_t* pg = nullptr;
+        uint32_t hdr = 0;
+        uint8_t ptype = 0;
+        uint16_t n_cells = 0;
+        if (!load_page_safe(pgno, depth, page_stack, sizeof(page_stack), page_heap, pg, hdr, ptype, n_cells)) return false;
         const uint8_t* pend = pg + usable_size_;
 
         auto decode_idx_cell = [&](const uint8_t* cell_p, bool is_interior, uint32_t& left_child) -> bool {

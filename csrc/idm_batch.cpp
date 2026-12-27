@@ -56,7 +56,7 @@ PyObject* py_idm_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) {
     const auto* hu = static_cast<const double*>(hu_buf.view.buf);
     const Py_ssize_t pn = prog_buf.view.shape[0];
 
-    ScopedBuffer aabbs_buf, kinds_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
+    SlotStateArrays ss;
     const double* aabbs = nullptr;
     const uint8_t* kinds = nullptr;
     const double* cx_arr = nullptr;
@@ -75,27 +75,19 @@ PyObject* py_idm_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) {
             PyErr_SetString(PyExc_TypeError, "occ_state must be a 14-tuple");
             return nullptr;
         }
-        if (!aabbs_buf.acquire(PyTuple_GET_ITEM(occ_state, 0)) ||
-            !kinds_buf.acquire(PyTuple_GET_ITEM(occ_state, 1)) ||
-            !cx_buf.acquire(PyTuple_GET_ITEM(occ_state, 2)) ||
-            !cy_buf.acquire(PyTuple_GET_ITEM(occ_state, 3)) ||
-            !hx_buf.acquire(PyTuple_GET_ITEM(occ_state, 4)) ||
-            !hy_buf.acquire(PyTuple_GET_ITEM(occ_state, 5)) ||
-            !ux_buf.acquire(PyTuple_GET_ITEM(occ_state, 6)) ||
-            !uy_buf.acquire(PyTuple_GET_ITEM(occ_state, 7)) ||
-            !ehw_buf.acquire(PyTuple_GET_ITEM(occ_state, 9))) {
+        if (!ss.acquire(occ_state)) {
             return nullptr;
         }
-        aabbs = static_cast<const double*>(aabbs_buf.view.buf);
-        kinds = static_cast<const uint8_t*>(kinds_buf.view.buf);
-        cx_arr = static_cast<const double*>(cx_buf.view.buf);
-        cy_arr = static_cast<const double*>(cy_buf.view.buf);
-        hx_arr = static_cast<const double*>(hx_buf.view.buf);
-        hy_arr = static_cast<const double*>(hy_buf.view.buf);
-        ux_arr = static_cast<const double*>(ux_buf.view.buf);
-        uy_arr = static_cast<const double*>(uy_buf.view.buf);
+        aabbs = ss.aabbs;
+        kinds = ss.kinds;
+        cx_arr = ss.cx;
+        cy_arr = ss.cy;
+        hx_arr = ss.hx;
+        hy_arr = ss.hy;
+        ux_arr = ss.ux;
+        uy_arr = ss.uy;
+        ehw_arr = ss.ehw;
         polylines_list = PyTuple_GET_ITEM(occ_state, 8);
-        ehw_arr = static_cast<const double*>(ehw_buf.view.buf);
         ids_list = PyTuple_GET_ITEM(occ_state, 10);
         geoms_list = PyTuple_GET_ITEM(occ_state, 11);
     }
@@ -153,11 +145,7 @@ PyObject* py_idm_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) {
             tl_pre_segs.build_window(prog, xy, pn, p_min_est, p_max_est, q_hw);
             active_pre = &tl_pre_segs;
         }
-        ExactCorridorCache* corr_cache = nullptr;
-        if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-            PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-            corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-        }
+        ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
         PyObject* lazy_spec_list = PyTuple_GET_ITEM(occ_state, 12);
         const bool check_ego =
             (ego_token_obj != nullptr && ego_token_obj != Py_None && PyUnicode_Check(ego_token_obj));
@@ -488,67 +476,23 @@ static inline void idm_solve_euler_raw(
     out_v = std::max(v0 + dt * a_clamped, 0.0);
 }
 
-// De Boor bit-exact slice_path_up_to into absolute coords (matching fast_path_trim_up_to_xy).
+// De Boor bit-exact slice_path_up_to/range into out_pts (delegating to common.hpp helpers).
 static inline void slice_path_up_to_deboor_abs_tl(
-    const double* prog,
-    const double* xy,
-    Py_ssize_t pn,
-    double progress,
-    std::vector<double>& out_pts,
-    Py_ssize_t& out_m) noexcept {
-    const Py_ssize_t trim_idx = std::upper_bound(prog, prog + pn, progress) - prog;
-    if (trim_idx < pn) {
-        double sx = 0.0, sy = 0.0;
-        de_boor_interp_xy(prog, xy, pn, progress, sx, sy);
-        const Py_ssize_t tail_count = pn - trim_idx;
-        out_m = tail_count + 1;
-        out_pts.resize(static_cast<size_t>(2 * out_m));
-        out_pts[0] = sx;
-        out_pts[1] = sy;
-        std::memcpy(out_pts.data() + 2, xy + 2 * trim_idx, static_cast<size_t>(tail_count) * 2 * sizeof(double));
-    } else {
-        out_m = 2;
-        out_pts.resize(4);
-        std::memcpy(out_pts.data(), xy + 2 * (pn - 2), 4 * sizeof(double));
+    const double* prog, const double* xy, Py_ssize_t pn, double progress,
+    std::vector<double>& out_pts, Py_ssize_t& out_m) noexcept {
+    const double* ptr = slice_path_up_to_tl(prog, xy, pn, progress, out_pts, out_m);
+    if (ptr != out_pts.data()) {
+        out_pts.assign(ptr, ptr + 2 * out_m);
     }
 }
 
-// De Boor bit-exact slice_path_range into absolute coords (matching fast_path_trim_xy).
 static inline void slice_path_range_deboor_abs_tl(
-    const double* prog,
-    const double* xy,
-    Py_ssize_t pn,
-    double start_p,
-    double end_p,
-    std::vector<double>& out_pts,
-    Py_ssize_t& out_m) noexcept {
-    const Py_ssize_t trim_front = std::upper_bound(prog, prog + pn, start_p) - prog;
-    if (trim_front >= pn) {
-        out_m = 2;
-        out_pts.resize(4);
-        std::memcpy(out_pts.data(), xy + 2 * (pn - 2), 4 * sizeof(double));
-        return;
+    const double* prog, const double* xy, Py_ssize_t pn, double start_p, double end_p,
+    std::vector<double>& out_pts, Py_ssize_t& out_m) noexcept {
+    const double* ptr = slice_path_range_tl(prog, xy, pn, start_p, end_p, out_pts, out_m);
+    if (ptr != out_pts.data()) {
+        out_pts.assign(ptr, ptr + 2 * out_m);
     }
-    const Py_ssize_t trim_end = (std::lower_bound(prog, prog + pn, end_p) - prog) - 1;
-    if (trim_end < 0) {
-        out_m = 2;
-        out_pts.resize(4);
-        std::memcpy(out_pts.data(), xy, 4 * sizeof(double));
-        return;
-    }
-    double sx = 0.0, sy = 0.0, ex = 0.0, ey = 0.0;
-    de_boor_interp_xy(prog, xy, pn, start_p, sx, sy);
-    de_boor_interp_xy(prog, xy, pn, end_p, ex, ey);
-    const Py_ssize_t mid_count = (trim_end + 1 > trim_front) ? (trim_end + 1 - trim_front) : 0;
-    out_m = mid_count + 2;
-    out_pts.resize(static_cast<size_t>(2 * out_m));
-    out_pts[0] = sx;
-    out_pts[1] = sy;
-    if (mid_count > 0) {
-        std::memcpy(out_pts.data() + 2, xy + 2 * trim_front, static_cast<size_t>(mid_count) * 2 * sizeof(double));
-    }
-    out_pts[static_cast<size_t>(2 * (out_m - 1))] = ex;
-    out_pts[static_cast<size_t>(2 * (out_m - 1) + 1)] = ey;
 }
 
 // Exact OrientedBox corners matching make_box_geos(exact_mode=false) bit-for-bit.
@@ -631,6 +575,50 @@ static int strtree_zero_tie_dist_cb(const void* a, const void* b, double* dist, 
     return 1;
 }
 
+template <typename GetEnvFn>
+static inline Py_ssize_t resolve_zero_tie_items_strtree(
+    void* ctx,
+    std::vector<ZeroTieItem>& items,
+    const double self_env[4],
+    GetEnvFn&& get_env) noexcept {
+    if (!g_geos.strtree_create || !g_geos.strtree_insert || !g_geos.strtree_build ||
+        !g_geos.strtree_nearest_generic || !g_geos.strtree_destroy) {
+        return -1;
+    }
+    std::sort(items.begin(), items.end(), [](const ZeroTieItem& a, const ZeroTieItem& b) noexcept {
+        return a.oseq < b.oseq;
+    });
+    void* tree = g_geos.strtree_create(ctx, 10);
+    if (!tree) return -1;
+    thread_local std::vector<void*> env_geoms;
+    env_geoms.clear();
+    env_geoms.reserve(items.size() + 1);
+    bool ok = true;
+    for (size_t i = 0; i < items.size(); ++i) {
+        double eb[4];
+        get_env(items[i].orig_pos, eb);
+        void* eg = make_aabb_geos(ctx, eb);
+        if (!eg) { ok = false; break; }
+        env_geoms.push_back(eg);
+        g_geos.strtree_insert(ctx, tree, eg, &items[i]);
+    }
+    void* q_eg = ok ? make_aabb_geos(ctx, self_env) : nullptr;
+    if (q_eg) env_geoms.push_back(q_eg);
+    Py_ssize_t win = -1;
+    if (ok && q_eg && g_geos.strtree_build(ctx, tree)) {
+        ZeroTieItem q_item{-1, -1, 0, false};
+        const void* best_ptr = g_geos.strtree_nearest_generic(
+            ctx, tree, &q_item, q_eg, &strtree_zero_tie_dist_cb, nullptr);
+        if (best_ptr) {
+            win = static_cast<const ZeroTieItem*>(best_ptr)->orig_pos;
+        }
+    }
+    g_geos.strtree_destroy(ctx, tree);
+    for (void* g : env_geoms) g_geos.geom_destroy(ctx, g);
+    env_geoms.clear();
+    return win;
+}
+
 // Fast 0-ULP GEOS STRtree tie-break when best_d == 0.0 using exact envelopes (zero GEOSBuffer/UnaryUnion!).
 // Returns winning index into `confirmed`, or -1 if envelopes are too close and full GEOS fallback is needed.
 static inline Py_ssize_t try_resolve_zero_tie_aabb(
@@ -700,11 +688,6 @@ static inline Py_ssize_t try_resolve_zero_tie_aabb(
     }
 
     // For n > 10: build lightweight AABB GEOS STRtree directly from exact envelopes (ZERO GEOSBuffer/UnaryUnion!).
-    if (!g_geos.strtree_create || !g_geos.strtree_insert || !g_geos.strtree_build ||
-        !g_geos.strtree_nearest_generic || !g_geos.strtree_destroy) {
-        return -1;
-    }
-
     thread_local std::vector<ZeroTieItem> items;
     items.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -716,37 +699,9 @@ static inline Py_ssize_t try_resolve_zero_tie_aabb(
             confirmed_zero[i] != 0
         };
     }
-    std::sort(items.begin(), items.end(), [](const ZeroTieItem& a, const ZeroTieItem& b) noexcept {
-        return a.oseq < b.oseq;
+    return resolve_zero_tie_items_strtree(ctx, items, self_env, [&](Py_ssize_t op, double eb[4]) noexcept {
+        std::memcpy(eb, tl_envs[static_cast<size_t>(op)].data(), 4 * sizeof(double));
     });
-
-    void* tree = g_geos.strtree_create(ctx, 10);
-    if (!tree) return -1;
-    thread_local std::vector<void*> env_geoms;
-    env_geoms.clear();
-    env_geoms.reserve(n + 1);
-    bool ok = true;
-    for (size_t i = 0; i < n; ++i) {
-        void* eg = make_aabb_geos(ctx, tl_envs[static_cast<size_t>(items[i].orig_pos)].data());
-        if (!eg) { ok = false; break; }
-        env_geoms.push_back(eg);
-        g_geos.strtree_insert(ctx, tree, eg, &items[i]);
-    }
-    void* q_eg = ok ? make_aabb_geos(ctx, self_env) : nullptr;
-    if (q_eg) env_geoms.push_back(q_eg);
-    Py_ssize_t win = -1;
-    if (ok && q_eg && g_geos.strtree_build(ctx, tree)) {
-        ZeroTieItem q_item{-1, -1, 0, false};
-        const void* best_ptr = g_geos.strtree_nearest_generic(
-            ctx, tree, &q_item, q_eg, &strtree_zero_tie_dist_cb, nullptr);
-        if (best_ptr) {
-            win = static_cast<const ZeroTieItem*>(best_ptr)->orig_pos;
-        }
-    }
-    g_geos.strtree_destroy(ctx, tree);
-    for (void* g : env_geoms) g_geos.geom_destroy(ctx, g);
-    env_geoms.clear();
-    return win;
 }
 
 // Resolve exact GEOS STRtree tie-break among confirmed intersecting hits (matching STRTreeOccupancyMap).
@@ -825,14 +780,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
         PyErr_SetString(PyExc_TypeError, "Invalid state_tuple or cls_tuple");
         return nullptr;
     }
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-        if (corr_cache != nullptr && static_cast<size_t>(occ_n) > corr_cache->slots.size()) {
-            corr_cache->slots.resize(static_cast<size_t>(occ_n) + 16);
-        }
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap, occ_n);
 
     PyObject* fast_batch = PySequence_Fast(batch_seq, "batch must be a sequence");
     if (!fast_batch) return nullptr;
@@ -852,28 +800,20 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
     }
 
     constexpr int kWFlags = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE;
-    ScopedBuffer b_buf, k_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
-    if (!b_buf.acquire(PyTuple_GET_ITEM(state_tuple, 0), kWFlags) ||
-        !k_buf.acquire(PyTuple_GET_ITEM(state_tuple, 1), kWFlags) ||
-        !cx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 2), kWFlags) ||
-        !cy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 3), kWFlags) ||
-        !hx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 4), kWFlags) ||
-        !hy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 5), kWFlags) ||
-        !ux_buf.acquire(PyTuple_GET_ITEM(state_tuple, 6), kWFlags) ||
-        !uy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 7), kWFlags) ||
-        !ehw_buf.acquire(PyTuple_GET_ITEM(state_tuple, 9), kWFlags)) {
+    SlotStateArrays ss;
+    if (!ss.acquire(state_tuple, kWFlags)) {
         Py_DECREF(fast_batch);
         return nullptr;
     }
-    auto* b_arr = static_cast<double*>(b_buf.view.buf);
-    auto* k_arr = static_cast<uint8_t*>(k_buf.view.buf);
-    auto* cx_arr = static_cast<double*>(cx_buf.view.buf);
-    auto* cy_arr = static_cast<double*>(cy_buf.view.buf);
-    auto* hx_arr = static_cast<double*>(hx_buf.view.buf);
-    auto* hy_arr = static_cast<double*>(hy_buf.view.buf);
-    auto* ux_arr = static_cast<double*>(ux_buf.view.buf);
-    auto* uy_arr = static_cast<double*>(uy_buf.view.buf);
-    auto* ehw_arr = static_cast<double*>(ehw_buf.view.buf);
+    auto* b_arr = ss.aabbs;
+    auto* k_arr = ss.kinds;
+    auto* cx_arr = ss.cx;
+    auto* cy_arr = ss.cy;
+    auto* hx_arr = ss.hx;
+    auto* hy_arr = ss.hy;
+    auto* ux_arr = ss.ux;
+    auto* uy_arr = ss.uy;
+    auto* ehw_arr = ss.ehw;
 
     PyObject* polylines_list = PyTuple_GET_ITEM(state_tuple, 8);
     PyObject* ids_list = PyTuple_GET_ITEM(state_tuple, 10);
@@ -2992,8 +2932,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                         best_cand_g = nullptr;
                                         resolved_fast_tie = true;
                                     }
-                                } else if (all_boxes && g_geos.strtree_create && g_geos.strtree_insert &&
-                                           g_geos.strtree_build && g_geos.strtree_nearest_generic && g_geos.strtree_destroy) {
+                                } else if (all_boxes) {
                                     // n > 10 box tie: exact AABB STRtree (ZERO make_box_geos / GEOSDistance calls!)
                                     const size_t nc = p_confirmed.size();
                                     thread_local std::vector<ZeroTieItem> p_items;
@@ -3006,41 +2945,17 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                             p_conf_zero[k] != 0
                                         };
                                     }
-                                    std::sort(p_items.begin(), p_items.end(), [](const ZeroTieItem& a, const ZeroTieItem& b) noexcept {
-                                        return a.oseq < b.oseq;
-                                    });
-                                    void* tree = g_geos.strtree_create(geos_ctx, 10);
-                                    if (tree) {
-                                        thread_local std::vector<void*> p_env_g;
-                                        p_env_g.clear();
-                                        p_env_g.reserve(nc + 1);
-                                        bool ok_t = true;
-                                        for (size_t k = 0; k < nc; ++k) {
-                                            const auto& e = tl_obs[p_conf_meta[static_cast<size_t>(p_items[k].orig_pos)].second];
-                                            const double eb[4] = {e.obb.minx, e.obb.miny, e.obb.maxx, e.obb.maxy};
-                                            void* eg = make_aabb_geos(geos_ctx, eb);
-                                            if (!eg) { ok_t = false; break; }
-                                            p_env_g.push_back(eg);
-                                            g_geos.strtree_insert(geos_ctx, tree, eg, &p_items[k]);
-                                        }
-                                        const double qb[4] = {cur_ego_obb.minx, cur_ego_obb.miny, cur_ego_obb.maxx, cur_ego_obb.maxy};
-                                        void* q_eg = ok_t ? make_aabb_geos(geos_ctx, qb) : nullptr;
-                                        if (q_eg) p_env_g.push_back(q_eg);
-                                        if (ok_t && q_eg && g_geos.strtree_build(geos_ctx, tree)) {
-                                            ZeroTieItem q_item{-1, -1, 0, false};
-                                            const void* best_ptr = g_geos.strtree_nearest_generic(
-                                                geos_ctx, tree, &q_item, q_eg, &strtree_zero_tie_dist_cb, nullptr);
-                                            if (best_ptr) {
-                                                const size_t wk = static_cast<size_t>(static_cast<const ZeroTieItem*>(best_ptr)->orig_pos);
-                                                best_is_poly = false;
-                                                best_i = p_conf_meta[wk].second;
-                                                best_cand_g = nullptr;
-                                                resolved_fast_tie = true;
-                                            }
-                                        }
-                                        g_geos.strtree_destroy(geos_ctx, tree);
-                                        for (void* g : p_env_g) g_geos.geom_destroy(geos_ctx, g);
-                                        p_env_g.clear();
+                                    const double qb[4] = {cur_ego_obb.minx, cur_ego_obb.miny, cur_ego_obb.maxx, cur_ego_obb.maxy};
+                                    const Py_ssize_t win_op = resolve_zero_tie_items_strtree(
+                                        geos_ctx, p_items, qb, [&](Py_ssize_t op, double eb[4]) noexcept {
+                                            const auto& e = tl_obs[p_conf_meta[static_cast<size_t>(op)].second];
+                                            eb[0] = e.obb.minx; eb[1] = e.obb.miny; eb[2] = e.obb.maxx; eb[3] = e.obb.maxy;
+                                        });
+                                    if (win_op >= 0) {
+                                        best_is_poly = false;
+                                        best_i = p_conf_meta[static_cast<size_t>(win_op)].second;
+                                        best_cand_g = nullptr;
+                                        resolved_fast_tie = true;
                                     }
                                 }
                             }

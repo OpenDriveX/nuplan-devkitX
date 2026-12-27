@@ -531,132 +531,117 @@ PyObject* py_path_interp_pose_c(PyObject* /*self*/, PyObject* args) {
 }
 
 
-PyObject* py_path_trim_xy_c(PyObject* /*self*/, PyObject* args) {
-    PyObject* prog_obj = nullptr;
-    PyObject* xy_obj = nullptr;
-    double start = 0.0;
-    double end = 0.0;
-    PyObject* alloc_fn = nullptr;
-    int exact_math = 0;
-    if (!PyArg_ParseTuple(args, "OOddO|p", &prog_obj, &xy_obj, &start, &end, &alloc_fn, &exact_math)) {
-        return nullptr;
-    }
-    ScopedBuffer prog_buf, xy_buf;
-    if (!prog_buf.acquire(prog_obj) || !xy_buf.acquire(xy_obj)) {
-        return nullptr;
-    }
-    if (prog_buf.view.ndim != 1 || prog_buf.view.shape[0] < 2 ||
-        xy_buf.view.ndim != 2 || xy_buf.view.shape[0] < prog_buf.view.shape[0] || xy_buf.view.shape[1] != 2) {
-        PyErr_SetString(PyExc_ValueError, "path_trim_xy_c expects 1D progress[N>=2] and 2D xy[N,2]");
-        return nullptr;
-    }
-    const Py_ssize_t n = prog_buf.view.shape[0];
-    const auto* prog = static_cast<const double*>(prog_buf.view.buf);
-    const auto* xy = static_cast<const double*>(xy_buf.view.buf);
-
-    const Py_ssize_t trim_front = std::upper_bound(prog, prog + n, start) - prog;
-    if (trim_front >= n) {
-        PyObject* out = call_alloc_k2(alloc_fn, 2);
-        if (!out) return nullptr;
-        ScopedBuffer out_buf;
-        if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
-            Py_DECREF(out); return nullptr;
-        }
-        std::memcpy(out_buf.view.buf, xy + 2 * (n - 2), 4 * sizeof(double));
-        return out;
-    }
-    const Py_ssize_t trim_end = (std::lower_bound(prog, prog + n, end) - prog) - 1;
-    if (trim_end < 0) {
-        PyObject* out = call_alloc_k2(alloc_fn, 2);
-        if (!out) return nullptr;
-        ScopedBuffer out_buf;
-        if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
-            Py_DECREF(out); return nullptr;
-        }
-        std::memcpy(out_buf.view.buf, xy, 4 * sizeof(double));
-        return out;
-    }
-
-    double sx = 0.0, sy = 0.0, ex = 0.0, ey = 0.0;
-    if (exact_math) {
-        exact_interp_xy(prog, xy, n, start, sx, sy);
-        exact_interp_xy(prog, xy, n, end, ex, ey);
-    } else {
-        de_boor_interp_xy(prog, xy, n, start, sx, sy);
-        de_boor_interp_xy(prog, xy, n, end, ex, ey);
-    }
-    const Py_ssize_t mid_count = (trim_end + 1 > trim_front) ? (trim_end + 1 - trim_front) : 0;
-    const Py_ssize_t k = mid_count + 2;
-
+[[nodiscard]] inline PyObject* alloc_copy_k2_xy(
+    PyObject* alloc_fn, Py_ssize_t k, const double* src, Py_ssize_t n_copy) noexcept {
     PyObject* out = call_alloc_k2(alloc_fn, k);
     if (!out) return nullptr;
     ScopedBuffer out_buf;
     if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
-        Py_DECREF(out); return nullptr;
+        Py_DECREF(out);
+        return nullptr;
     }
+    std::memcpy(out_buf.view.buf, src, static_cast<size_t>(n_copy) * sizeof(double));
+    return out;
+}
+
+[[nodiscard]] inline bool parse_prog_xy_buffers(
+    PyObject* prog_obj, PyObject* xy_obj, const char* msg,
+    ScopedBuffer& prog_buf, ScopedBuffer& xy_buf,
+    Py_ssize_t& n, const double*& prog, const double*& xy) noexcept {
+    if (!prog_buf.acquire(prog_obj) || !xy_buf.acquire(xy_obj)) return false;
+    if (prog_buf.view.ndim != 1 || prog_buf.view.shape[0] < 2 ||
+        xy_buf.view.ndim != 2 || xy_buf.view.shape[0] < prog_buf.view.shape[0] || xy_buf.view.shape[1] != 2) {
+        PyErr_SetString(PyExc_ValueError, msg);
+        return false;
+    }
+    n = prog_buf.view.shape[0];
+    prog = static_cast<const double*>(prog_buf.view.buf);
+    xy = static_cast<const double*>(xy_buf.view.buf);
+    return true;
+}
+
+[[nodiscard]] inline bool idm_euler_step_checked_raw(
+    double p_in, double v_in, double lead_d, double lead_v, double lead_lr,
+    double tv_in, double mg_in, double ht_in, double amax_in, double dmax_in, double dt_in,
+    double& out_p, double& out_v) noexcept {
+    const double ad = amax_in * dmax_in;
+    if (ad < 0.0) [[unlikely]] { PyErr_SetString(PyExc_ValueError, "math domain error"); return false; }
+    const double two_sqrt = 2.0 * std::sqrt(ad);
+    if (two_sqrt == 0.0) [[unlikely]] { PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero"); return false; }
+    const double s_star = mg_in + v_in * ht_in + (v_in * (v_in - lead_v)) / two_sqrt;
+    const double s_alpha_raw = lead_d - 0.0 - lead_lr;
+    const double s_alpha = (mg_in > s_alpha_raw) ? mg_in : s_alpha_raw;
+    if (tv_in == 0.0 || s_alpha == 0.0) [[unlikely]] { PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero"); return false; }
+    const double r_v = v_in / tv_in;
+    const double p4 = pow_exact(r_v, 4.0);
+    if (std::isfinite(r_v) && std::isinf(p4)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')"); return false; }
+    const double r_s = s_star / s_alpha;
+    const double p2 = pow_exact(r_s, 2.0);
+    if (std::isfinite(r_s) && std::isinf(p2)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')"); return false; }
+    const double v_dot = amax_in * (1.0 - p4 - p2);
+    out_p = p_in + (0.0 + dt_in * v_in);
+    const double v_lo = (v_dot > -dmax_in) ? v_dot : -dmax_in;
+    const double v_clamped = (amax_in < v_lo) ? amax_in : v_lo;
+    const double nv = v_in + dt_in * v_clamped;
+    out_v = (0.0 > nv) ? 0.0 : nv;
+    return true;
+}
+
+PyObject* py_path_trim_xy_c(PyObject* /*self*/, PyObject* args) {
+    PyObject *prog_obj = nullptr, *xy_obj = nullptr, *alloc_fn = nullptr;
+    double start = 0.0, end = 0.0;
+    int exact_math = 0;
+    if (!PyArg_ParseTuple(args, "OOddO|p", &prog_obj, &xy_obj, &start, &end, &alloc_fn, &exact_math)) return nullptr;
+    ScopedBuffer prog_buf, xy_buf;
+    Py_ssize_t n = 0;
+    const double *prog = nullptr, *xy = nullptr;
+    if (!parse_prog_xy_buffers(prog_obj, xy_obj, "path_trim_xy_c expects 1D progress[N>=2] and 2D xy[N,2]", prog_buf, xy_buf, n, prog, xy)) return nullptr;
+
+    const Py_ssize_t trim_front = std::upper_bound(prog, prog + n, start) - prog;
+    if (trim_front >= n) return alloc_copy_k2_xy(alloc_fn, 2, xy + 2 * (n - 2), 4);
+    const Py_ssize_t trim_end = (std::lower_bound(prog, prog + n, end) - prog) - 1;
+    if (trim_end < 0) return alloc_copy_k2_xy(alloc_fn, 2, xy, 4);
+
+    double sx = 0.0, sy = 0.0, ex = 0.0, ey = 0.0;
+    auto interp = exact_math ? exact_interp_xy : de_boor_interp_xy;
+    interp(prog, xy, n, start, sx, sy);
+    interp(prog, xy, n, end, ex, ey);
+    const Py_ssize_t mid_count = (trim_end + 1 > trim_front) ? (trim_end + 1 - trim_front) : 0;
+    const Py_ssize_t k = mid_count + 2;
+    PyObject* out = alloc_copy_k2_xy(alloc_fn, k, xy + 2 * trim_front, 0);
+    if (!out) return nullptr;
+    ScopedBuffer out_buf;
+    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) { Py_DECREF(out); return nullptr; }
     auto* dst = static_cast<double*>(out_buf.view.buf);
-    dst[0] = sx;
-    dst[1] = sy;
-    if (mid_count > 0) {
-        std::memcpy(dst + 2, xy + 2 * trim_front, static_cast<size_t>(mid_count) * 2 * sizeof(double));
-    }
-    dst[2 * (k - 1)] = ex;
-    dst[2 * (k - 1) + 1] = ey;
+    dst[0] = sx; dst[1] = sy;
+    if (mid_count > 0) std::memcpy(dst + 2, xy + 2 * trim_front, static_cast<size_t>(mid_count) * 2 * sizeof(double));
+    dst[2 * (k - 1)] = ex; dst[2 * (k - 1) + 1] = ey;
     return out;
 }
 
 // path_trim_up_to_xy_c(prog_arr, xy_arr, progress, alloc_k2_fn[, exact_math]) -> ndarray[K, 2]
 PyObject* py_path_trim_up_to_xy_c(PyObject* /*self*/, PyObject* args) {
-    PyObject* prog_obj = nullptr;
-    PyObject* xy_obj = nullptr;
+    PyObject *prog_obj = nullptr, *xy_obj = nullptr, *alloc_fn = nullptr;
     double progress = 0.0;
-    PyObject* alloc_fn = nullptr;
     int exact_math = 0;
-    if (!PyArg_ParseTuple(args, "OOdO|p", &prog_obj, &xy_obj, &progress, &alloc_fn, &exact_math)) {
-        return nullptr;
-    }
+    if (!PyArg_ParseTuple(args, "OOdO|p", &prog_obj, &xy_obj, &progress, &alloc_fn, &exact_math)) return nullptr;
     ScopedBuffer prog_buf, xy_buf;
-    if (!prog_buf.acquire(prog_obj) || !xy_buf.acquire(xy_obj)) {
-        return nullptr;
-    }
-    if (prog_buf.view.ndim != 1 || prog_buf.view.shape[0] < 2 ||
-        xy_buf.view.ndim != 2 || xy_buf.view.shape[0] < prog_buf.view.shape[0] || xy_buf.view.shape[1] != 2) {
-        PyErr_SetString(PyExc_ValueError, "path_trim_up_to_xy_c expects 1D progress[N>=2] and 2D xy[N,2]");
-        return nullptr;
-    }
-    const Py_ssize_t n = prog_buf.view.shape[0];
-    const auto* prog = static_cast<const double*>(prog_buf.view.buf);
-    const auto* xy = static_cast<const double*>(xy_buf.view.buf);
+    Py_ssize_t n = 0;
+    const double *prog = nullptr, *xy = nullptr;
+    if (!parse_prog_xy_buffers(prog_obj, xy_obj, "path_trim_up_to_xy_c expects 1D progress[N>=2] and 2D xy[N,2]", prog_buf, xy_buf, n, prog, xy)) return nullptr;
 
     const Py_ssize_t trim_idx = std::upper_bound(prog, prog + n, progress) - prog;
-    if (trim_idx < n) {
-        double sx = 0.0, sy = 0.0;
-        if (exact_math) {
-            exact_interp_xy(prog, xy, n, progress, sx, sy);
-        } else {
-            de_boor_interp_xy(prog, xy, n, progress, sx, sy);
-        }
-        const Py_ssize_t tail_count = n - trim_idx;
-        const Py_ssize_t k = tail_count + 1;
-        PyObject* out = call_alloc_k2(alloc_fn, k);
-        if (!out) return nullptr;
-        ScopedBuffer out_buf;
-        if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
-            Py_DECREF(out); return nullptr;
-        }
-        auto* dst = static_cast<double*>(out_buf.view.buf);
-        dst[0] = sx;
-        dst[1] = sy;
-        std::memcpy(dst + 2, xy + 2 * trim_idx, static_cast<size_t>(tail_count) * 2 * sizeof(double));
-        return out;
-    }
-    PyObject* out = call_alloc_k2(alloc_fn, 2);
+    if (trim_idx >= n) return alloc_copy_k2_xy(alloc_fn, 2, xy + 2 * (n - 2), 4);
+    double sx = 0.0, sy = 0.0;
+    (exact_math ? exact_interp_xy : de_boor_interp_xy)(prog, xy, n, progress, sx, sy);
+    const Py_ssize_t tail_count = n - trim_idx;
+    PyObject* out = call_alloc_k2(alloc_fn, tail_count + 1);
     if (!out) return nullptr;
     ScopedBuffer out_buf;
-    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
-        Py_DECREF(out); return nullptr;
-    }
-    std::memcpy(out_buf.view.buf, xy + 2 * (n - 2), 4 * sizeof(double));
+    if (!out_buf.acquire(out, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) { Py_DECREF(out); return nullptr; }
+    auto* dst = static_cast<double*>(out_buf.view.buf);
+    dst[0] = sx; dst[1] = sy;
+    std::memcpy(dst + 2, xy + 2 * trim_idx, static_cast<size_t>(tail_count) * 2 * sizeof(double));
     return out;
 }
 
@@ -1317,47 +1302,7 @@ PyObject* py_idm_planner_rollout_c(PyObject* /*self*/, PyObject* args) {
     const double free_lr = ego_l / 2.0;
     const double max_lookahead = std::fabs(tv) * horizon;
 
-    auto idm_euler_step_checked = [](
-        double p_in, double v_in, double lead_d, double lead_v, double lead_lr,
-        double tv_in, double mg_in, double ht_in, double amax_in, double dmax_in, double dt_in,
-        double& out_p, double& out_v) noexcept -> bool {
-        const double ad = amax_in * dmax_in;
-        if (ad < 0.0) [[unlikely]] {
-            PyErr_SetString(PyExc_ValueError, "math domain error");
-            return false;
-        }
-        const double two_sqrt = 2.0 * std::sqrt(ad);
-        if (two_sqrt == 0.0) [[unlikely]] {
-            PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-            return false;
-        }
-        const double s_star = mg_in + v_in * ht_in + (v_in * (v_in - lead_v)) / two_sqrt;
-        const double s_alpha_raw = lead_d - 0.0 - lead_lr;
-        const double s_alpha = (mg_in > s_alpha_raw) ? mg_in : s_alpha_raw;
-        if (tv_in == 0.0 || s_alpha == 0.0) [[unlikely]] {
-            PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-            return false;
-        }
-        const double r_v = v_in / tv_in;
-        const double p4 = pow_exact(r_v, 4.0);
-        if (std::isfinite(r_v) && std::isinf(p4)) [[unlikely]] {
-            PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
-            return false;
-        }
-        const double r_s = s_star / s_alpha;
-        const double p2 = pow_exact(r_s, 2.0);
-        if (std::isfinite(r_s) && std::isinf(p2)) [[unlikely]] {
-            PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
-            return false;
-        }
-        const double v_dot = amax_in * (1.0 - p4 - p2);
-        out_p = p_in + (0.0 + dt_in * v_in);
-        const double v_lo = (v_dot > -dmax_in) ? v_dot : -dmax_in;
-        const double v_clamped = (amax_in < v_lo) ? amax_in : v_lo;
-        const double nv = v_in + dt_in * v_clamped;
-        out_v = (0.0 > nv) ? 0.0 : nv;
-        return true;
-    };
+    auto idm_euler_step_checked = idm_euler_step_checked_raw;
 
     auto clamp_p = [&](double val) noexcept {
         return !(val > lo) ? lo : (val > hi ? hi : val);
@@ -1613,41 +1558,10 @@ PyObject* py_idm_post_step_upsert_c(PyObject* /*self*/, PyObject* args) {
     }
 
     // 1. Exact IDM forward-Euler propagation matching Python max()/min() NaN & exception semantics
-    const double ad = amax * dmax;
-    if (ad < 0.0) [[unlikely]] {
-        PyErr_SetString(PyExc_ValueError, "math domain error");
+    double new_p = 0.0, new_v = 0.0;
+    if (!idm_euler_step_checked_raw(p_cur, v_cur, lead_d, lead_v, lead_lr, tv, mg, ht, amax, dmax, tspan, new_p, new_v)) [[unlikely]] {
         return nullptr;
     }
-    const double two_sqrt_ad = 2.0 * std::sqrt(ad);
-    if (two_sqrt_ad == 0.0) [[unlikely]] {
-        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-        return nullptr;
-    }
-    const double s_star = mg + v_cur * ht + (v_cur * (v_cur - lead_v)) / two_sqrt_ad;
-    const double s_alpha_raw = lead_d - 0.0 - lead_lr;
-    const double s_alpha = (mg > s_alpha_raw) ? mg : s_alpha_raw;
-    if (tv == 0.0 || s_alpha == 0.0) [[unlikely]] {
-        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-        return nullptr;
-    }
-    const double r_v = v_cur / tv;
-    const double p4 = pow_exact(r_v, 4.0);
-    if (std::isfinite(r_v) && std::isinf(p4)) [[unlikely]] {
-        PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
-        return nullptr;
-    }
-    const double r_s = s_star / s_alpha;
-    const double p2 = pow_exact(r_s, 2.0);
-    if (std::isfinite(r_s) && std::isinf(p2)) [[unlikely]] {
-        PyErr_SetString(PyExc_OverflowError, "(34, 'Numerical result out of range')");
-        return nullptr;
-    }
-    const double v_dot = amax * (1.0 - p4 - p2);
-    const double new_p = p_cur + (0.0 + tspan * v_cur);
-    const double v_lo = (v_dot > -dmax) ? v_dot : -dmax;
-    const double v_clamped = (amax < v_lo) ? amax : v_lo;
-    const double nv = v_cur + tspan * v_clamped;
-    const double new_v = (0.0 > nv) ? 0.0 : nv;
 
     auto clamp_p = [&](double val) noexcept {
         return !(val > lo) ? lo : (val > hi ? hi : val);

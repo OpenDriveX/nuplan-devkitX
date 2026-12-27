@@ -1172,16 +1172,17 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         int32_t extra_type{-1};
         uint32_t poly_job_idx{0};
     };
-    auto scan_fid_poly_table = [&](const char* tname, std::vector<RawRbRow>& out_rows) -> bool {
+    auto scan_fid_poly_table = [&](const char* tname, std::vector<RawRbRow>& out_rows,
+                                   bool require_tbl = true, bool sort_by_fid = true) -> bool {
         const auto* tbl = mdb.find_table(tname);
-        if (!tbl) return false;
+        if (!tbl) return !require_tbl;
         const int c_fid = tbl->find_col("fid");
         const int c_geom = tbl->find_col("geom");
         const int c_from = tbl->find_col("from_lane_group_fid");
         const int c_to = tbl->find_col("to_lane_group_fid");
         const int c_inter = tbl->find_col("intersection_fid");
         const int c_stype = tbl->find_col("stop_polygon_type_fid");
-        if (c_fid < 0 || c_geom < 0) return false;
+        if (c_geom < 0 || (require_tbl && c_fid < 0)) return !require_tbl;
         const int max_c = std::max({c_fid, c_geom, c_from, c_to, c_inter, c_stype});
         if (!mdb.scan_table(
                 tbl->rootpage,
@@ -1205,9 +1206,11 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
                 max_c)) {
             return false;
         }
-        std::sort(out_rows.begin(), out_rows.end(), [](const RawRbRow& a, const RawRbRow& b) noexcept {
-            return a.fid < b.fid;
-        });
+        if (sort_by_fid) {
+            std::sort(out_rows.begin(), out_rows.end(), [](const RawRbRow& a, const RawRbRow& b) noexcept {
+                return a.fid < b.fid;
+            });
+        }
         return true;
     };
 
@@ -1220,28 +1223,7 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     // Drivable area = union of road_segments, intersections, generic_drivable_areas, carpark_areas
     // Match NuPlanMap._initialize_drivable_area concatenation order and real GPKG fids!
     raw_drivable.reserve(raw_intersections.size() + 1024);
-    auto append_drivable_sub = [&](const char* sub) -> bool {
-        const auto* tbl = mdb.find_table(sub);
-        if (!tbl) return true;
-        const int c_fid = tbl->find_col("fid");
-        const int c_geom = tbl->find_col("geom");
-        if (c_geom < 0) return true;
-        const int max_c = std::max(c_fid, c_geom);
-        return mdb.scan_table(
-            tbl->rootpage,
-            [&](int64_t rid, const SqliteCellVal* cols, int ncols) -> bool {
-                if (ncols <= c_geom || cols[c_geom].kind != SqliteCellVal::Kind::Blob) return true;
-                RawRbRow r{};
-                r.gpkg_rowid = rid;
-                resolve_row_fid(tbl, c_fid, rid, cols, ncols, r.fid);
-                r.poly_job_idx = static_cast<uint32_t>(all_poly_jobs.size());
-                all_poly_jobs.push_back(blobs.capture(cols[c_geom].ptr, cols[c_geom].len));
-                raw_drivable.push_back(r);
-                return true;
-            },
-            max_c);
-    };
-    if (!append_drivable_sub("road_segments")) return false;
+    if (!scan_fid_poly_table("road_segments", raw_drivable, false, false)) return false;
     // Reuse raw_intersections poly_job_idx directly (in GPKG rowid order for tie consistency)!
     {
         std::vector<size_t> inter_ord(raw_intersections.size());
@@ -1251,8 +1233,8 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
         });
         for (size_t i : inter_ord) raw_drivable.push_back(raw_intersections[i]);
     }
-    if (!append_drivable_sub("generic_drivable_areas")) return false;
-    if (!append_drivable_sub("carpark_areas")) return false;
+    if (!scan_fid_poly_table("generic_drivable_areas", raw_drivable, false, false)) return false;
+    if (!scan_fid_poly_table("carpark_areas", raw_drivable, false, false)) return false;
 
     // 6. Parallel WKB decode + verified CityUtmProjector (Karney fallback) for ALL polygons & polylines!
     std::vector<DecodedPolygon> dec_polys(all_poly_jobs.size());

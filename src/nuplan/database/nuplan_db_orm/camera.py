@@ -7,7 +7,7 @@ import numpy.typing as npt
 from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.database.common.sqlite_orm import Column, ForeignKey, Integer, PickleType, String, inspect
 
-from nuplan.database.common import data_types, sql_types
+from nuplan.database.common import sql_types
 from nuplan.database.common.utils import simple_repr
 from nuplan.database.nuplan_db_orm.models import Base
 

@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
-    from nuplan.planning.nuboard.tabs.config.histogram_tab_config import HistogramConstantConfig
 
     METRIC_DATAFRAME_TYPE = Dict[str, Union[MetricStatisticsDataFrame, pd.DataFrame]]
 else:

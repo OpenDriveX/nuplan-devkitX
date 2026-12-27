@@ -3161,16 +3161,28 @@ int32_t native_map_get_stop_line_type_py(const std::string& gpkg_path, int64_t f
     return cmap->stop_lines[it->second].stop_line_type_fid;
 }
 
-nb::object native_map_get_poly_rings_py(const std::string& gpkg_path, int64_t fid, int layer_code) {
-    auto cmap = get_or_load_native_city_map(gpkg_path, 1);
-    if (!cmap) return nb::none();
-    std::shared_ptr<const NativeFeatureLayers> fl;
+static bool resolve_poly_by_fid_for_map(
+    const std::string& gpkg_path,
+    int64_t fid,
+    int layer_code,
+    std::shared_ptr<const NativeCityMap>& cmap_out,
+    std::shared_ptr<const NativeFeatureLayers>& fl_out,
+    PolyArenaView& av,
+    NativePolygonRef& pref) {
+    cmap_out = get_or_load_native_city_map(gpkg_path, 1);
+    if (!cmap_out) return false;
     if (layer_code == kLayerCrosswalk || layer_code == kLayerWalkways || layer_code == kLayerCarparkArea) {
-        fl = cmap->ensure_feature_layers(1);
+        fl_out = cmap_out->ensure_feature_layers(1);
     }
+    return lookup_poly_by_fid(*cmap_out, fl_out.get(), layer_code, fid, av, pref);
+}
+
+nb::object native_map_get_poly_rings_py(const std::string& gpkg_path, int64_t fid, int layer_code) {
+    std::shared_ptr<const NativeCityMap> cmap;
+    std::shared_ptr<const NativeFeatureLayers> fl;
     PolyArenaView av{};
     NativePolygonRef pref{};
-    if (!lookup_poly_by_fid(*cmap, fl.get(), layer_code, fid, av, pref)) return nb::none();
+    if (!resolve_poly_by_fid_for_map(gpkg_path, fid, layer_code, cmap, fl, av, pref)) return nb::none();
 
     nb::list parts_list;
     for (uint32_t pi = 0; pi < pref.part_count; ++pi) {
@@ -3193,29 +3205,21 @@ nb::object native_map_get_poly_rings_py(const std::string& gpkg_path, int64_t fi
 
 bool native_map_poly_contains_py(const std::string& gpkg_path, int64_t fid, int layer_code, double x, double y) {
     nb::gil_scoped_release release;
-    auto cmap = get_or_load_native_city_map(gpkg_path, 1);
-    if (!cmap) return false;
+    std::shared_ptr<const NativeCityMap> cmap;
     std::shared_ptr<const NativeFeatureLayers> fl;
-    if (layer_code == kLayerCrosswalk || layer_code == kLayerWalkways || layer_code == kLayerCarparkArea) {
-        fl = cmap->ensure_feature_layers(1);
-    }
     PolyArenaView av{};
     NativePolygonRef pref{};
-    if (!lookup_poly_by_fid(*cmap, fl.get(), layer_code, fid, av, pref)) return false;
+    if (!resolve_poly_by_fid_for_map(gpkg_path, fid, layer_code, cmap, fl, av, pref)) return false;
     return NativeCityMap::poly_contains_point_v(av, pref, x, y);
 }
 
 double native_map_poly_distance_py(const std::string& gpkg_path, int64_t fid, int layer_code, double x, double y) {
     nb::gil_scoped_release release;
-    auto cmap = get_or_load_native_city_map(gpkg_path, 1);
-    if (!cmap) return std::numeric_limits<double>::infinity();
+    std::shared_ptr<const NativeCityMap> cmap;
     std::shared_ptr<const NativeFeatureLayers> fl;
-    if (layer_code == kLayerCrosswalk || layer_code == kLayerWalkways || layer_code == kLayerCarparkArea) {
-        fl = cmap->ensure_feature_layers(1);
-    }
     PolyArenaView av{};
     NativePolygonRef pref{};
-    if (!lookup_poly_by_fid(*cmap, fl.get(), layer_code, fid, av, pref)) {
+    if (!resolve_poly_by_fid_for_map(gpkg_path, fid, layer_code, cmap, fl, av, pref)) {
         return std::numeric_limits<double>::infinity();
     }
     return NativeCityMap::poly_distance_to_point_v(av, pref, x, y);
@@ -3364,6 +3368,150 @@ inline void interp1d_linear_extrap(
     }
 }
 
+namespace {
+
+[[nodiscard]] bool compute_rel_poses_and_sg_vel_acc(
+    const double* rel,
+    size_t rel_stride,
+    size_t n_pred,
+    const double* past_ts_s,
+    const double* past_xyh,
+    size_t past_stride,
+    size_t hist_len,
+    double future_horizon,
+    double step_interval,
+    const double* ts_fut,
+    double* out_abs,
+    double* out_vel,
+    double* out_acc) noexcept {
+    if (hist_len < 2 || n_pred == 0) return false;
+    const double t_last = past_ts_s[hist_len - 1];
+    const double dt = t_last - past_ts_s[hist_len - 2];
+    if (!std::isfinite(t_last) || !std::isfinite(dt) || !(dt > 0.0)) return false;
+
+    const double raw_cnt = std::ceil(future_horizon / step_interval);
+    if (!std::isfinite(raw_cnt) || raw_cnt != static_cast<double>(n_pred)) return false;
+
+    const double x0 = past_xyh[(hist_len - 1) * past_stride + 0];
+    const double y0 = past_xyh[(hist_len - 1) * past_stride + 1];
+    const double h0 = past_xyh[(hist_len - 1) * past_stride + 2];
+    const double c0 = std::cos(h0);
+    const double s0 = std::sin(h0);
+
+    std::vector<double> ts_cp(1U + n_pred);
+    std::vector<double> poses_cp((1U + n_pred) * 3U);
+    ts_cp[0] = t_last;
+    poses_cp[0] = x0;
+    poses_cp[1] = y0;
+    poses_cp[2] = h0;
+    for (size_t i = 0; i < n_pred; ++i) {
+        const double rx = rel[i * rel_stride + 0];
+        const double ry = rel[i * rel_stride + 1];
+        const double rh = rel[i * rel_stride + 2];
+        if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rh)) return false;
+        const double ax = x0 + c0 * rx - s0 * ry;
+        const double ay = y0 + s0 * rx + c0 * ry;
+        double ah = std::fmod(h0 + rh + kPi, kTwoPi);
+        if (ah < 0.0) ah += kTwoPi;
+        ah -= kPi;
+        out_abs[3 * i + 0] = ax;
+        out_abs[3 * i + 1] = ay;
+        out_abs[3 * i + 2] = ah;
+        ts_cp[1U + i] = ts_fut[i];
+        poses_cp[3 * (1U + i) + 0] = ax;
+        poses_cp[3 * (1U + i) + 1] = ay;
+        poses_cp[3 * (1U + i) + 2] = ah;
+    }
+
+    const double stop_t = ts_fut[n_pred - 1] + 1e-6;
+    const double raw_n_grid = std::ceil((stop_t - t_last) / dt);
+    if (!std::isfinite(raw_n_grid) || raw_n_grid < 2.0 || raw_n_grid > 262144.0) return false;
+    const size_t n_grid = static_cast<size_t>(raw_n_grid);
+    if (hist_len + (n_grid - 1U) < 5U) return false;
+
+    std::vector<double> ts_cp_interp(n_grid);
+    for (size_t i = 0; i < n_grid; ++i) {
+        ts_cp_interp[i] = t_last + static_cast<double>(i) * dt;
+    }
+    std::vector<double> poses_cp_interp(n_grid * 3U);
+    interp1d_linear_extrap(
+        ts_cp.data(), poses_cp.data(), 1U + n_pred, 3U, ts_cp_interp.data(), n_grid, poses_cp_interp.data());
+
+    const size_t m_out = n_grid - 1U;
+    const size_t n_all = hist_len + m_out;
+    std::vector<double> ts_all(n_all);
+    std::vector<double> xy_all(n_all * 2U);
+    for (size_t i = 0; i < hist_len; ++i) {
+        ts_all[i] = past_ts_s[i];
+        xy_all[2 * i + 0] = past_xyh[i * past_stride + 0];
+        xy_all[2 * i + 1] = past_xyh[i * past_stride + 1];
+    }
+    for (size_t i = 0; i < m_out; ++i) {
+        ts_all[hist_len + i] = ts_cp_interp[1U + i];
+        xy_all[2 * (hist_len + i) + 0] = poses_cp_interp[3 * (1U + i) + 0];
+        xy_all[2 * (hist_len + i) + 1] = poses_cp_interp[3 * (1U + i) + 1];
+    }
+
+    double sum_dt = 0.0;
+    for (size_t i = 1; i < n_all; ++i) {
+        const double d = ts_all[i] - ts_all[i - 1];
+        if (!(d > 0.0)) return false;
+        sum_dt += d;
+    }
+    const double dt_mean = sum_dt / static_cast<double>(n_all - 1U);
+    const double inv_dt = 1.0 / dt_mean;
+    const double inv_10dt = 0.1 * inv_dt;
+    const double inv_7dt2 = (inv_dt * inv_dt) / 7.0;
+
+    std::vector<double> vel_ds(m_out * 2U);
+    std::vector<double> acc_ds(m_out * 2U);
+    auto rot_store = [&](size_t idx, double vx, double vy, double ax, double ay) noexcept {
+        const double hi = poses_cp_interp[3 * (1U + idx) + 2];
+        const double ch = std::cos(hi);
+        const double sh = std::sin(hi);
+        vel_ds[2 * idx + 0] = vx * ch + vy * sh;
+        vel_ds[2 * idx + 1] = vx * sh - vy * ch;
+        acc_ds[2 * idx + 0] = ax * ch + ay * sh;
+        acc_ds[2 * idx + 1] = ax * sh - ay * ch;
+    };
+
+    const size_t n_int = (m_out > 2U) ? (m_out - 2U) : 0U;
+    for (size_t i = 0; i < n_int; ++i) {
+        const size_t c = hist_len + i;
+        const double vx = (-2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] +
+                           xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_10dt;
+        const double vy = (-2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] +
+                           xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_10dt;
+        const double ax = (2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] - 2.0 * xy_all[2 * c] -
+                           xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_7dt2;
+        const double ay = (2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] - 2.0 * xy_all[2 * c + 1] -
+                           xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_7dt2;
+        rot_store(i, vx, vy, ax, ay);
+    }
+
+    const double* q = xy_all.data() + 2 * (n_all - 5U);
+    const double c1x = (-2.0 * q[0] - q[2] + q[6] + 2.0 * q[8]) * 0.1;
+    const double c1y = (-2.0 * q[1] - q[3] + q[7] + 2.0 * q[9]) * 0.1;
+    const double c2x = (2.0 * q[0] - q[2] - 2.0 * q[4] - q[6] + 2.0 * q[8]) / 14.0;
+    const double c2y = (2.0 * q[1] - q[3] - 2.0 * q[5] - q[7] + 2.0 * q[9]) / 14.0;
+    const double d2x = (2.0 * c2x) * (inv_dt * inv_dt);
+    const double d2y = (2.0 * c2y) * (inv_dt * inv_dt);
+
+    if (m_out >= 2U) {
+        rot_store(m_out - 2U, (c1x + 2.0 * c2x) * inv_dt, (c1y + 2.0 * c2y) * inv_dt, d2x, d2y);
+    }
+    if (m_out >= 1U) {
+        rot_store(m_out - 1U, (c1x + 4.0 * c2x) * inv_dt, (c1y + 4.0 * c2y) * inv_dt, d2x, d2y);
+    }
+
+    const double* ts_src = ts_all.data() + hist_len;
+    interp1d_linear_extrap(ts_src, vel_ds.data(), m_out, 2U, ts_fut, n_pred, out_vel);
+    interp1d_linear_extrap(ts_src, acc_ds.data(), m_out, 2U, ts_fut, n_pred, out_acc);
+    return true;
+}
+
+}  // namespace
+
 nb::object transform_predictions_to_arrays_py(
     nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> pred_rel_f64,
     nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> past_ts_s,
@@ -3383,174 +3531,27 @@ nb::object transform_predictions_to_arrays_py(
     const double* ts_p = past_ts_s.data();
     const double* xyh_p = past_xyh.data();
     const size_t past_stride = past_xyh.shape(1);
-
     const double t_last = ts_p[hist_len - 1];
-    const double dt = t_last - ts_p[hist_len - 2];
-    if (!std::isfinite(t_last) || !std::isfinite(dt) || !(dt > 0.0)) return nb::none();
+    if (!std::isfinite(t_last)) return nb::none();
 
-    // Exact match to (np.arange(0.0, future_horizon, step_interval) + step_interval) + t_last
-    const double raw_cnt = std::ceil(future_horizon / step_interval);
-    if (!std::isfinite(raw_cnt) || raw_cnt != static_cast<double>(n_pred)) return nb::none();
     std::vector<double> ts_fut(n_pred);
+    auto out_t_us = std::make_unique<int64_t[]>(n_pred);
     for (size_t i = 0; i < n_pred; ++i) {
         ts_fut[i] = (static_cast<double>(i) * step_interval + step_interval) + t_last;
+        out_t_us[i] = static_cast<int64_t>(ts_fut[i] * 1e6);
     }
 
-    auto out_t_us = std::make_unique<int64_t[]>(n_pred);
     auto out_abs = std::make_unique<double[]>(n_pred * 3U);
     auto out_vel = std::make_unique<double[]>(n_pred * 2U);
     auto out_acc = std::make_unique<double[]>(n_pred * 2U);
-    bool ok = true;
-
+    bool ok = false;
     {
         nb::gil_scoped_release release;
-        const double x0 = xyh_p[(hist_len - 1) * past_stride + 0];
-        const double y0 = xyh_p[(hist_len - 1) * past_stride + 1];
-        const double h0 = xyh_p[(hist_len - 1) * past_stride + 2];
-        const double c0 = std::cos(h0);
-        const double s0 = std::sin(h0);
-
-        std::vector<double> ts_cp(1U + n_pred);
-        std::vector<double> poses_cp((1U + n_pred) * 3U);
-        ts_cp[0] = t_last;
-        poses_cp[0] = x0;
-        poses_cp[1] = y0;
-        poses_cp[2] = h0;
-        for (size_t i = 0; i < n_pred; ++i) {
-            const double rx = rel[i * rel_stride + 0];
-            const double ry = rel[i * rel_stride + 1];
-            const double rh = rel[i * rel_stride + 2];
-            if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rh)) {
-                ok = false;
-                break;
-            }
-            const double ax = x0 + c0 * rx - s0 * ry;
-            const double ay = y0 + s0 * rx + c0 * ry;
-            double ah = std::fmod(h0 + rh + kPi, kTwoPi);
-            if (ah < 0.0) ah += kTwoPi;
-            ah -= kPi;
-            out_abs[3 * i + 0] = ax;
-            out_abs[3 * i + 1] = ay;
-            out_abs[3 * i + 2] = ah;
-            ts_cp[1U + i] = ts_fut[i];
-            poses_cp[3 * (1U + i) + 0] = ax;
-            poses_cp[3 * (1U + i) + 1] = ay;
-            poses_cp[3 * (1U + i) + 2] = ah;
-            out_t_us[i] = static_cast<int64_t>(ts_fut[i] * 1e6);
-        }
-
-        // Dense grid: np.arange(start=t_last, stop=ts_fut.back() + 1e-6, step=dt)
-        const double stop_t = ts_fut.back() + 1e-6;
-        const double raw_n_grid = std::ceil((stop_t - t_last) / dt);
-        const size_t n_grid =
-            (ok && std::isfinite(raw_n_grid) && raw_n_grid >= 2.0 && raw_n_grid <= 262144.0)
-                ? static_cast<size_t>(raw_n_grid)
-                : 0U;
-        if (!ok || n_grid < 2U || hist_len + (n_grid - 1U) < 5U) {
-            ok = false;
-        } else {
-            std::vector<double> ts_cp_interp(n_grid);
-            for (size_t i = 0; i < n_grid; ++i) {
-                ts_cp_interp[i] = t_last + static_cast<double>(i) * dt;
-            }
-            std::vector<double> poses_cp_interp(n_grid * 3U);
-            interp1d_linear_extrap(ts_cp.data(), poses_cp.data(), 1U + n_pred, 3U,
-                                   ts_cp_interp.data(), n_grid, poses_cp_interp.data());
-
-            const size_t m_out = n_grid - 1U;
-            const size_t n_all = hist_len + m_out;
-            std::vector<double> ts_all(n_all);
-            std::vector<double> xy_all(n_all * 2U);
-            for (size_t i = 0; i < hist_len; ++i) {
-                ts_all[i] = ts_p[i];
-                xy_all[2 * i + 0] = xyh_p[i * past_stride + 0];
-                xy_all[2 * i + 1] = xyh_p[i * past_stride + 1];
-            }
-            for (size_t i = 0; i < m_out; ++i) {
-                ts_all[hist_len + i] = ts_cp_interp[1U + i];
-                xy_all[2 * (hist_len + i) + 0] = poses_cp_interp[3 * (1U + i) + 0];
-                xy_all[2 * (hist_len + i) + 1] = poses_cp_interp[3 * (1U + i) + 1];
-            }
-
-            double sum_dt = 0.0;
-            for (size_t i = 1; i < n_all; ++i) {
-                const double d = ts_all[i] - ts_all[i - 1];
-                if (!(d > 0.0)) {
-                    ok = false;
-                    break;
-                }
-                sum_dt += d;
-            }
-            if (ok) {
-                const double dt_mean = sum_dt / static_cast<double>(n_all - 1U);
-                const double inv_dt = 1.0 / dt_mean;
-                const double inv_10dt = 0.1 * inv_dt;
-                const double inv_7dt2 = (inv_dt * inv_dt) / 7.0;
-
-                std::vector<double> vel_ds(m_out * 2U);
-                std::vector<double> acc_ds(m_out * 2U);
-
-                // Interior Savitzky-Golay (window=5, polyorder=2)
-                const size_t n_int = (m_out > 2U) ? (m_out - 2U) : 0U;
-                for (size_t i = 0; i < n_int; ++i) {
-                    const size_t c = hist_len + i;
-                    const double vx = (-2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] +
-                                       xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_10dt;
-                    const double vy = (-2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] +
-                                       xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_10dt;
-                    const double ax = (2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] - 2.0 * xy_all[2 * c] -
-                                       xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_7dt2;
-                    const double ay = (2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] - 2.0 * xy_all[2 * c + 1] -
-                                       xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_7dt2;
-                    const double hi = poses_cp_interp[3 * (1U + i) + 2];
-                    const double ch = std::cos(hi);
-                    const double sh = std::sin(hi);
-                    vel_ds[2 * i + 0] = vx * ch + vy * sh;
-                    vel_ds[2 * i + 1] = vx * sh - vy * ch;
-                    acc_ds[2 * i + 0] = ax * ch + ay * sh;
-                    acc_ds[2 * i + 1] = ax * sh - ay * ch;
-                }
-
-                // Right edge points (last 2)
-                const double* q = xy_all.data() + 2 * (n_all - 5U);
-                const double c1x = (-2.0 * q[0] - q[2] + q[6] + 2.0 * q[8]) * 0.1;
-                const double c1y = (-2.0 * q[1] - q[3] + q[7] + 2.0 * q[9]) * 0.1;
-                const double c2x = (2.0 * q[0] - q[2] - 2.0 * q[4] - q[6] + 2.0 * q[8]) / 14.0;
-                const double c2y = (2.0 * q[1] - q[3] - 2.0 * q[5] - q[7] + 2.0 * q[9]) / 14.0;
-                const double d2x = (2.0 * c2x) * (inv_dt * inv_dt);
-                const double d2y = (2.0 * c2y) * (inv_dt * inv_dt);
-
-                if (m_out >= 2U) {
-                    const size_t i = m_out - 2U;
-                    const double vx = (c1x + 2.0 * c2x) * inv_dt;
-                    const double vy = (c1y + 2.0 * c2y) * inv_dt;
-                    const double hi = poses_cp_interp[3 * (1U + i) + 2];
-                    const double ch = std::cos(hi), sh = std::sin(hi);
-                    vel_ds[2 * i + 0] = vx * ch + vy * sh;
-                    vel_ds[2 * i + 1] = vx * sh - vy * ch;
-                    acc_ds[2 * i + 0] = d2x * ch + d2y * sh;
-                    acc_ds[2 * i + 1] = d2x * sh - d2y * ch;
-                }
-                if (m_out >= 1U) {
-                    const size_t i = m_out - 1U;
-                    const double vx = (c1x + 4.0 * c2x) * inv_dt;
-                    const double vy = (c1y + 4.0 * c2y) * inv_dt;
-                    const double hi = poses_cp_interp[3 * (1U + i) + 2];
-                    const double ch = std::cos(hi), sh = std::sin(hi);
-                    vel_ds[2 * i + 0] = vx * ch + vy * sh;
-                    vel_ds[2 * i + 1] = vx * sh - vy * ch;
-                    acc_ds[2 * i + 0] = d2x * ch + d2y * sh;
-                    acc_ds[2 * i + 1] = d2x * sh - d2y * ch;
-                }
-
-                // Interpolate back onto future prediction timestamps
-                const double* ts_src = ts_all.data() + hist_len;
-                interp1d_linear_extrap(ts_src, vel_ds.data(), m_out, 2U, ts_fut.data(), n_pred, out_vel.get());
-                interp1d_linear_extrap(ts_src, acc_ds.data(), m_out, 2U, ts_fut.data(), n_pred, out_acc.get());
-            }
-        }
+        ok = compute_rel_poses_and_sg_vel_acc(
+            rel, rel_stride, n_pred, ts_p, xyh_p, past_stride, hist_len,
+            future_horizon, step_interval, ts_fut.data(),
+            out_abs.get(), out_vel.get(), out_acc.get());
     }
-
     if (!ok) return nb::none();
     return nb::make_tuple(
         make_numpy_1d(std::move(out_t_us), n_pred),
@@ -3931,35 +3932,29 @@ nb::object build_ml_trajectory_arrays_py(
     out_linear[7] = steer0;
     out_headings[0] = h0;
 
-    std::vector<double> ts_cp(n);
-    std::vector<double> poses_cp(n * 3U);
-    ts_cp[0] = t_last;
-    poses_cp[0] = x0;
-    poses_cp[1] = y0;
-    poses_cp[2] = h0;
+    double stack_vel_out[64 * 2], stack_acc_out[64 * 2];
+    std::vector<double> heap_vel_out, heap_acc_out;
+    double* vel_out = stack_vel_out;
+    double* acc_out = stack_acc_out;
+    if (n_pred > 64) {
+        heap_vel_out.resize(n_pred * 2U);
+        heap_acc_out.resize(n_pred * 2U);
+        vel_out = heap_vel_out.data();
+        acc_out = heap_acc_out.data();
+    }
+    if (!compute_rel_poses_and_sg_vel_acc(
+            rel, 3U, n_pred, past_ts_s, past_xyh, 3U, hist_len,
+            future_horizon, step_interval, ts_fut, out_abs.get(), vel_out, acc_out)) {
+        return nb::none();
+    }
 
     for (size_t i = 0; i < n_pred; ++i) {
-        const double rx = rel[3 * i + 0];
-        const double ry = rel[3 * i + 1];
-        const double rh = rel[3 * i + 2];
-        if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rh)) {
-            return nb::none();
-        }
-        const double ax = x0 + c0 * rx - s0 * ry;
-        const double ay = y0 + s0 * rx + c0 * ry;
-        double ah = std::fmod(h0 + rh + kPi, kTwoPi);
-        if (ah < 0.0) ah += kTwoPi;
-        ah -= kPi;
-        out_abs[3 * i + 0] = ax;
-        out_abs[3 * i + 1] = ay;
-        out_abs[3 * i + 2] = ah;
-        ts_cp[1U + i] = ts_fut[i];
-        poses_cp[3 * (1U + i) + 0] = ax;
-        poses_cp[3 * (1U + i) + 1] = ay;
-        poses_cp[3 * (1U + i) + 2] = ah;
         const int64_t t_us_i = static_cast<int64_t>(ts_fut[i] * 1e6);
         if (t_us_i <= out_times_us[i]) return nb::none();
         out_times_us[1U + i] = t_us_i;
+        const double ax = out_abs[3 * i + 0];
+        const double ay = out_abs[3 * i + 1];
+        const double ah = out_abs[3 * i + 2];
         double* lrow = out_linear.get() + (1U + i) * 8U;
         lrow[0] = static_cast<double>(t_us_i);
         if (math_exact) {
@@ -3971,127 +3966,12 @@ nb::object build_ml_trajectory_arrays_py(
             lrow[1] = (ax + rear_axle_to_center * ch) + (-rear_axle_to_center) * ch;
             lrow[2] = (ay + rear_axle_to_center * sh) + (-rear_axle_to_center) * sh;
         }
-        lrow[7] = 0.0;
-        out_headings[1U + i] = ah;
-    }
-
-    const double stop_t = ts_fut[n_pred - 1] + 1e-6;
-    const double raw_n_grid = std::ceil((stop_t - t_last) / dt);
-    if (!std::isfinite(raw_n_grid) || raw_n_grid < 2.0 || raw_n_grid > 262144.0) {
-        return nb::none();
-    }
-    const size_t n_grid = static_cast<size_t>(raw_n_grid);
-    if (hist_len + (n_grid - 1U) < 5U) {
-        return nb::none();
-    }
-
-    std::vector<double> ts_cp_interp(n_grid);
-    for (size_t i = 0; i < n_grid; ++i) {
-        ts_cp_interp[i] = t_last + static_cast<double>(i) * dt;
-    }
-    std::vector<double> poses_cp_interp(n_grid * 3U);
-    interp1d_linear_extrap(ts_cp.data(), poses_cp.data(), n, 3U,
-                           ts_cp_interp.data(), n_grid, poses_cp_interp.data());
-
-    const size_t m_out = n_grid - 1U;
-    const size_t n_all = hist_len + m_out;
-    std::vector<double> ts_all(n_all);
-    std::vector<double> xy_all(n_all * 2U);
-    for (size_t i = 0; i < hist_len; ++i) {
-        ts_all[i] = past_ts_s[i];
-        xy_all[2 * i + 0] = past_xyh[3 * i + 0];
-        xy_all[2 * i + 1] = past_xyh[3 * i + 1];
-    }
-    for (size_t i = 0; i < m_out; ++i) {
-        ts_all[hist_len + i] = ts_cp_interp[1U + i];
-        xy_all[2 * (hist_len + i) + 0] = poses_cp_interp[3 * (1U + i) + 0];
-        xy_all[2 * (hist_len + i) + 1] = poses_cp_interp[3 * (1U + i) + 1];
-    }
-
-    double sum_dt = 0.0;
-    for (size_t i = 1; i < n_all; ++i) {
-        const double d = ts_all[i] - ts_all[i - 1];
-        if (!(d > 0.0)) return nb::none();
-        sum_dt += d;
-    }
-    const double dt_mean = sum_dt / static_cast<double>(n_all - 1U);
-    const double inv_dt = 1.0 / dt_mean;
-    const double inv_10dt = 0.1 * inv_dt;
-    const double inv_7dt2 = (inv_dt * inv_dt) / 7.0;
-
-    std::vector<double> vel_ds(m_out * 2U);
-    std::vector<double> acc_ds(m_out * 2U);
-    const size_t n_int = (m_out > 2U) ? (m_out - 2U) : 0U;
-    for (size_t i = 0; i < n_int; ++i) {
-        const size_t c = hist_len + i;
-        const double vx = (-2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] +
-                           xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_10dt;
-        const double vy = (-2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] +
-                           xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_10dt;
-        const double ax = (2.0 * xy_all[2 * (c - 2)] - xy_all[2 * (c - 1)] - 2.0 * xy_all[2 * c] -
-                           xy_all[2 * (c + 1)] + 2.0 * xy_all[2 * (c + 2)]) * inv_7dt2;
-        const double ay = (2.0 * xy_all[2 * (c - 2) + 1] - xy_all[2 * (c - 1) + 1] - 2.0 * xy_all[2 * c + 1] -
-                           xy_all[2 * (c + 1) + 1] + 2.0 * xy_all[2 * (c + 2) + 1]) * inv_7dt2;
-        const double hi = poses_cp_interp[3 * (1U + i) + 2];
-        const double ch = std::cos(hi);
-        const double sh = std::sin(hi);
-        vel_ds[2 * i + 0] = vx * ch + vy * sh;
-        vel_ds[2 * i + 1] = vx * sh - vy * ch;
-        acc_ds[2 * i + 0] = ax * ch + ay * sh;
-        acc_ds[2 * i + 1] = ax * sh - ay * ch;
-    }
-
-    const double* q = xy_all.data() + 2 * (n_all - 5U);
-    const double c1x = (-2.0 * q[0] - q[2] + q[6] + 2.0 * q[8]) * 0.1;
-    const double c1y = (-2.0 * q[1] - q[3] + q[7] + 2.0 * q[9]) * 0.1;
-    const double c2x = (2.0 * q[0] - q[2] - 2.0 * q[4] - q[6] + 2.0 * q[8]) / 14.0;
-    const double c2y = (2.0 * q[1] - q[3] - 2.0 * q[5] - q[7] + 2.0 * q[9]) / 14.0;
-    const double d2x = (2.0 * c2x) * (inv_dt * inv_dt);
-    const double d2y = (2.0 * c2y) * (inv_dt * inv_dt);
-
-    if (m_out >= 2U) {
-        const size_t i = m_out - 2U;
-        const double vx = (c1x + 2.0 * c2x) * inv_dt;
-        const double vy = (c1y + 2.0 * c2y) * inv_dt;
-        const double hi = poses_cp_interp[3 * (1U + i) + 2];
-        const double ch = std::cos(hi), sh = std::sin(hi);
-        vel_ds[2 * i + 0] = vx * ch + vy * sh;
-        vel_ds[2 * i + 1] = vx * sh - vy * ch;
-        acc_ds[2 * i + 0] = d2x * ch + d2y * sh;
-        acc_ds[2 * i + 1] = d2x * sh - d2y * ch;
-    }
-    if (m_out >= 1U) {
-        const size_t i = m_out - 1U;
-        const double vx = (c1x + 4.0 * c2x) * inv_dt;
-        const double vy = (c1y + 4.0 * c2y) * inv_dt;
-        const double hi = poses_cp_interp[3 * (1U + i) + 2];
-        const double ch = std::cos(hi), sh = std::sin(hi);
-        vel_ds[2 * i + 0] = vx * ch + vy * sh;
-        vel_ds[2 * i + 1] = vx * sh - vy * ch;
-        acc_ds[2 * i + 0] = d2x * ch + d2y * sh;
-        acc_ds[2 * i + 1] = d2x * sh - d2y * ch;
-    }
-
-    double stack_vel_out[64 * 2], stack_acc_out[64 * 2];
-    std::vector<double> heap_vel_out, heap_acc_out;
-    double* vel_out = stack_vel_out;
-    double* acc_out = stack_acc_out;
-    if (n_pred > 64) {
-        heap_vel_out.resize(n_pred * 2U);
-        heap_acc_out.resize(n_pred * 2U);
-        vel_out = heap_vel_out.data();
-        acc_out = heap_acc_out.data();
-    }
-    const double* ts_src = ts_all.data() + hist_len;
-    interp1d_linear_extrap(ts_src, vel_ds.data(), m_out, 2U, ts_fut, n_pred, vel_out);
-    interp1d_linear_extrap(ts_src, acc_ds.data(), m_out, 2U, ts_fut, n_pred, acc_out);
-
-    for (size_t i = 0; i < n_pred; ++i) {
-        double* lrow = out_linear.get() + (1U + i) * 8U;
         lrow[3] = vel_out[2 * i + 0];
         lrow[4] = vel_out[2 * i + 1];
         lrow[5] = acc_out[2 * i + 0];
         lrow[6] = acc_out[2 * i + 1];
+        lrow[7] = 0.0;
+        out_headings[1U + i] = ah;
     }
 
     unwrap_angles_1d(out_headings.get(), out_headings_unw.get(), n);

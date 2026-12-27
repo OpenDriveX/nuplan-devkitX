@@ -3975,8 +3975,61 @@ template <typename InsertFn>
         }
 
         out_rows.reserve(max_type16.size());
+        bool bad_ts = false;
+        auto emit_lp_filtered_row = [&](std::string_view tok_sv, int32_t ty_id, const SqliteCellVal* cols, int ncols) -> bool {
+            if (bad_ts || ncols <= lp_max_c) return true;
+            if (cols[lp_lid].kind != SqliteCellVal::Kind::Blob || cols[lp_lid].len == 0 ||
+                cols[lp_sc].kind != SqliteCellVal::Kind::Blob || cols[lp_sc].len == 0) {
+                return true;
+            }
+            int32_t map_idx = -2;
+            if (lidar_tok16_ok) {
+                Token16 lk{};
+                if (!Token16::try_from_blob(cols[lp_lid].ptr, cols[lp_lid].len, lk)) return true;
+                const int32_t* mp = lidar_to_map_idx.find(lk);
+                if (!mp) return true;
+                map_idx = *mp;
+            } else {
+                auto lit = lidar_to_map.find(cols[lp_lid].sv());
+                if (lit == lidar_to_map.end()) return true;
+                map_idx = lit->second.has_value ? -3 : -1;
+            }
+            if (scene_tok16_ok) {
+                Token16 sk{};
+                if (!Token16::try_from_blob(cols[lp_sc].ptr, cols[lp_sc].len, sk) ||
+                    !valid_scenes_tok16.find(sk)) {
+                    return true;
+                }
+            } else if (valid_scenes.find(cols[lp_sc].sv()) == valid_scenes.end()) {
+                return true;
+            }
+            if (flt.include_cameras) {
+                if (cols[lp_ep].kind != SqliteCellVal::Kind::Blob || cols[lp_ep].len == 0) return true;
+                if (img_ego_poses.find(cols[lp_ep].sv()) == img_ego_poses.end()) return true;
+            }
+            DiscoveredScenarioRow out{};
+            out.token_bytes.assign(tok_sv.data(), tok_sv.size());
+            if (cols[lp_ts].kind == SqliteCellVal::Kind::Int) {
+                out.has_timestamp = true;
+                out.timestamp = cols[lp_ts].i;
+            } else if (cols[lp_ts].kind != SqliteCellVal::Kind::Null) {
+                bad_ts = true;
+                return false;
+            }
+            if (map_idx >= 0) {
+                out.has_map_name = true;
+                out.map_pool_idx = map_idx;
+            } else if (map_idx == -3) {
+                out.has_map_name = true;
+                out.map_name = lidar_to_map.find(cols[lp_lid].sv())->second.value;
+            }
+            out.has_scenario_type = true;
+            out.filter_type_idx = ty_id;
+            out_rows.push_back(std::move(out));
+            return true;
+        };
+
         if (max_type16.size() <= 64U) {
-            // Very selective type filter: use sorted batch index + rowid lookup.
             std::vector<std::pair<Token16, uint16_t>> ordered_matches;
             ordered_matches.reserve(max_type16.size());
             max_type16.for_each([&](const Token16& k, uint16_t ty_id) { ordered_matches.emplace_back(k, ty_id); });
@@ -3999,71 +4052,22 @@ template <typename InsertFn>
             std::sort(rid_jobs.begin(), rid_jobs.end(), [](const auto& a, const auto& b) noexcept {
                 return a.first < b.first;
             });
-            bool bad_ts = false;
             if (!mdb.lookup_table_rowids_batch(
                     t_lp->rootpage, rid_jobs.data(), rid_jobs.size(),
                     [&](int64_t, uint32_t mi, const SqliteCellVal* cols, int ncols) {
-                        if (bad_ts || ncols <= lp_max_c) return;
-                        if (cols[lp_lid].kind != SqliteCellVal::Kind::Blob || cols[lp_lid].len == 0 ||
-                            cols[lp_sc].kind != SqliteCellVal::Kind::Blob || cols[lp_sc].len == 0) {
-                            return;
-                        }
-                        int32_t map_idx = -2;
-                        if (lidar_tok16_ok) {
-                            Token16 lk{};
-                            if (!Token16::try_from_blob(cols[lp_lid].ptr, cols[lp_lid].len, lk)) return;
-                            const int32_t* mp = lidar_to_map_idx.find(lk);
-                            if (!mp) return;
-                            map_idx = *mp;
-                        } else {
-                            auto lit = lidar_to_map.find(cols[lp_lid].sv());
-                            if (lit == lidar_to_map.end()) return;
-                            map_idx = lit->second.has_value ? -3 : -1;
-                        }
-                        if (scene_tok16_ok) {
-                            Token16 sk{};
-                            if (!Token16::try_from_blob(cols[lp_sc].ptr, cols[lp_sc].len, sk) ||
-                                !valid_scenes_tok16.find(sk)) {
-                                return;
-                            }
-                        } else if (valid_scenes.find(cols[lp_sc].sv()) == valid_scenes.end()) {
-                            return;
-                        }
-                        if (flt.include_cameras) {
-                            if (cols[lp_ep].kind != SqliteCellVal::Kind::Blob || cols[lp_ep].len == 0) return;
-                            if (img_ego_poses.find(cols[lp_ep].sv()) == img_ego_poses.end()) return;
-                        }
-                        DiscoveredScenarioRow out{};
                         uint8_t tb[16];
                         const uint32_t tl = ordered_matches[mi].first.to_bytes(tb);
-                        out.token_bytes.assign(reinterpret_cast<const char*>(tb), tl);
-                        if (cols[lp_ts].kind == SqliteCellVal::Kind::Int) {
-                            out.has_timestamp = true;
-                            out.timestamp = cols[lp_ts].i;
-                        } else if (cols[lp_ts].kind != SqliteCellVal::Kind::Null) {
-                            bad_ts = true;
-                            return;
-                        }
-                        if (map_idx >= 0) {
-                            out.has_map_name = true;
-                            out.map_pool_idx = map_idx;
-                        } else if (map_idx == -3) {
-                            out.has_map_name = true;
-                            out.map_name = lidar_to_map.find(cols[lp_lid].sv())->second.value;
-                        }
-                        out.has_scenario_type = true;
-                        out.filter_type_idx = static_cast<int32_t>(ordered_matches[mi].second);
-                        out_rows.push_back(std::move(out));
+                        (void)emit_lp_filtered_row(
+                            std::string_view(reinterpret_cast<const char*>(tb), tl),
+                            static_cast<int32_t>(ordered_matches[mi].second),
+                            cols, ncols);
                     },
                     lp_max_c) ||
                 bad_ts) {
                 return false;
             }
         } else {
-            // Broad type filter (e.g. Test14-random matching ~27% of lidar_pc):
-            // One coalesced sequential scan of tiny lidar_pc (~100 leaf pages) beats 1,150+ random index probes!
             uint16_t matched_ty_id = 0;
-            bool bad_ts = false;
             if (!mdb.scan_table_filter_blob_col(
                     t_lp->rootpage,
                     lp_tok,
@@ -4077,56 +4081,8 @@ template <typename InsertFn>
                         return true;
                     },
                     [&](int64_t, const SqliteCellVal* cols, int ncols) -> bool {
-                        if (ncols <= lp_max_c) return true;
-                        if (cols[lp_lid].kind != SqliteCellVal::Kind::Blob || cols[lp_lid].len == 0 ||
-                            cols[lp_sc].kind != SqliteCellVal::Kind::Blob || cols[lp_sc].len == 0) {
-                            return true;
-                        }
-                        int32_t map_idx = -2;
-                        if (lidar_tok16_ok) {
-                            Token16 lk{};
-                            if (!Token16::try_from_blob(cols[lp_lid].ptr, cols[lp_lid].len, lk)) return true;
-                            const int32_t* mp = lidar_to_map_idx.find(lk);
-                            if (!mp) return true;
-                            map_idx = *mp;
-                        } else {
-                            auto lit = lidar_to_map.find(cols[lp_lid].sv());
-                            if (lit == lidar_to_map.end()) return true;
-                            map_idx = lit->second.has_value ? -3 : -1;
-                        }
-                        if (scene_tok16_ok) {
-                            Token16 sk{};
-                            if (!Token16::try_from_blob(cols[lp_sc].ptr, cols[lp_sc].len, sk) ||
-                                !valid_scenes_tok16.find(sk)) {
-                                return true;
-                            }
-                        } else if (valid_scenes.find(cols[lp_sc].sv()) == valid_scenes.end()) {
-                            return true;
-                        }
-                        if (flt.include_cameras) {
-                            if (cols[lp_ep].kind != SqliteCellVal::Kind::Blob || cols[lp_ep].len == 0) return true;
-                            if (img_ego_poses.find(cols[lp_ep].sv()) == img_ego_poses.end()) return true;
-                        }
-                        DiscoveredScenarioRow out{};
-                        out.token_bytes.assign(cols[lp_tok].sv());
-                        if (cols[lp_ts].kind == SqliteCellVal::Kind::Int) {
-                            out.has_timestamp = true;
-                            out.timestamp = cols[lp_ts].i;
-                        } else if (cols[lp_ts].kind != SqliteCellVal::Kind::Null) {
-                            bad_ts = true;
-                            return false;
-                        }
-                        if (map_idx >= 0) {
-                            out.has_map_name = true;
-                            out.map_pool_idx = map_idx;
-                        } else if (map_idx == -3) {
-                            out.has_map_name = true;
-                            out.map_name = lidar_to_map.find(cols[lp_lid].sv())->second.value;
-                        }
-                        out.has_scenario_type = true;
-                        out.filter_type_idx = static_cast<int32_t>(matched_ty_id);
-                        out_rows.push_back(std::move(out));
-                        return true;
+                        return emit_lp_filtered_row(
+                            cols[lp_tok].sv(), static_cast<int32_t>(matched_ty_id), cols, ncols);
                     }) ||
                 bad_ts) {
                 return false;
@@ -4457,6 +4413,51 @@ template <typename InsertFn>
         return rc == kSqliteDone;
     };
 
+    auto emit_sql_lp_row = [&](
+        const std::string& tok,
+        bool has_ts,
+        int64_t ts_val,
+        const void* lt_p,
+        int lt_n,
+        const void* sc_p,
+        int sc_n,
+        bool has_ep,
+        const void* ep_p,
+        int ep_n,
+        bool check_goal,
+        const std::string* opt_type) -> bool {
+        if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) return true;
+        auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
+        if (lit == lidar_to_map.end()) return true;
+        std::string_view sc_sv(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n));
+        auto sit = valid_scenes.find(sc_sv);
+        if (sit == valid_scenes.end()) return true;
+        if (check_goal) {
+            bool sql_ok = true;
+            if (!is_scene_goal_valid(sc_sv, sit->second, sql_ok)) return sql_ok;
+        }
+        if (flt.include_cameras) {
+            if (!has_ep || !ep_p || ep_n <= 0) return true;
+            if (img_ego_poses.find(std::string_view(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n))) == img_ego_poses.end()) {
+                return true;
+            }
+        }
+        DiscoveredScenarioRow out{};
+        out.token_bytes = tok;
+        if (has_ts) {
+            out.has_timestamp = true;
+            out.timestamp = ts_val;
+        }
+        out.has_map_name = lit->second.has_value;
+        out.map_name = lit->second.value;
+        if (opt_type != nullptr) {
+            out.has_scenario_type = true;
+            out.scenario_type = *opt_type;
+        }
+        out_rows.push_back(std::move(out));
+        return true;
+    };
+
     if (flt.has_filter_tokens) {
         // PATH A: Probe lidar_pc PRIMARY KEY first! Short-circuits non-matching DBs in <0.05 ms.
         sqlite3_stmt* lp_stmt = nullptr;
@@ -4591,6 +4592,7 @@ template <typename InsertFn>
             return false;
         }
         out_rows.reserve(ordered_matches.size());
+
         for (const auto* kv_ptr : ordered_matches) {
             const std::string& tok = kv_ptr->first;
             const std::string& scen_type = kv_ptr->second;
@@ -4601,47 +4603,20 @@ template <typename InsertFn>
                 if (sqlite3_column_type(lp_stmt, 1) != kSqliteBlob || sqlite3_column_type(lp_stmt, 2) != kSqliteBlob) {
                     continue;
                 }
-                const void* lt_p = sqlite3_column_blob(lp_stmt, 1);
-                const int lt_n = sqlite3_column_bytes(lp_stmt, 1);
-                const void* sc_p = sqlite3_column_blob(lp_stmt, 2);
-                const int sc_n = sqlite3_column_bytes(lp_stmt, 2);
-                if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) continue;
-
-                auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
-                if (lit == lidar_to_map.end()) continue;
-
-                std::string_view sc_sv(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n));
-                auto sit = valid_scenes.find(sc_sv);
-                if (sit == valid_scenes.end()) continue;
-
-                bool sql_ok = true;
-                if (!is_scene_goal_valid(sc_sv, sit->second, sql_ok)) {
-                    if (!sql_ok) {
-                        sqlite3_finalize(lp_stmt);
-                        return false;
-                    }
-                    continue;
+                const bool ok = emit_sql_lp_row(
+                    tok,
+                    sqlite3_column_type(lp_stmt, 0) != kSqliteNull,
+                    sqlite3_column_int64(lp_stmt, 0),
+                    sqlite3_column_blob(lp_stmt, 1), sqlite3_column_bytes(lp_stmt, 1),
+                    sqlite3_column_blob(lp_stmt, 2), sqlite3_column_bytes(lp_stmt, 2),
+                    sqlite3_column_type(lp_stmt, 3) == kSqliteBlob,
+                    sqlite3_column_blob(lp_stmt, 3), sqlite3_column_bytes(lp_stmt, 3),
+                    /*check_goal=*/true,
+                    &scen_type);
+                if (!ok) {
+                    sqlite3_finalize(lp_stmt);
+                    return false;
                 }
-                if (flt.include_cameras) {
-                    if (sqlite3_column_type(lp_stmt, 3) != kSqliteBlob) continue;
-                    const void* ep_p = sqlite3_column_blob(lp_stmt, 3);
-                    const int ep_n = sqlite3_column_bytes(lp_stmt, 3);
-                    if (!ep_p || ep_n <= 0) continue;
-                    if (img_ego_poses.find(std::string_view(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n))) == img_ego_poses.end()) {
-                        continue;
-                    }
-                }
-                DiscoveredScenarioRow out{};
-                out.token_bytes = tok;
-                if (sqlite3_column_type(lp_stmt, 0) != kSqliteNull) {
-                    out.has_timestamp = true;
-                    out.timestamp = sqlite3_column_int64(lp_stmt, 0);
-                }
-                out.has_map_name = lit->second.has_value;
-                out.map_name = lit->second.value;
-                out.has_scenario_type = true;
-                out.scenario_type = scen_type;
-                out_rows.push_back(std::move(out));
             } else if (rc != kSqliteDone) {
                 sqlite3_finalize(lp_stmt);
                 return false;
@@ -4686,45 +4661,24 @@ template <typename InsertFn>
                 sqlite3_column_type(lp_stmt, 3) != kSqliteBlob) {
                 continue;
             }
-            const void* lt_p = sqlite3_column_blob(lp_stmt, 2);
-            const int lt_n = sqlite3_column_bytes(lp_stmt, 2);
-            const void* sc_p = sqlite3_column_blob(lp_stmt, 3);
-            const int sc_n = sqlite3_column_bytes(lp_stmt, 3);
-            if (!lt_p || lt_n <= 0 || !sc_p || sc_n <= 0) continue;
-
-            auto lit = lidar_to_map.find(std::string_view(static_cast<const char*>(lt_p), static_cast<size_t>(lt_n)));
-            if (lit == lidar_to_map.end()) continue;
-
-            if (valid_scenes.find(std::string_view(static_cast<const char*>(sc_p), static_cast<size_t>(sc_n))) == valid_scenes.end()) {
-                continue;
-            }
-            if (flt.include_cameras) {
-                if (sqlite3_column_type(lp_stmt, 4) != kSqliteBlob) continue;
-                const void* ep_p = sqlite3_column_blob(lp_stmt, 4);
-                const int ep_n = sqlite3_column_bytes(lp_stmt, 4);
-                if (!ep_p || ep_n <= 0) continue;
-                if (img_ego_poses.find(std::string_view(static_cast<const char*>(ep_p), static_cast<size_t>(ep_n))) == img_ego_poses.end()) {
-                    continue;
-                }
-            }
             const void* tok_p = sqlite3_column_blob(lp_stmt, 0);
             const int tok_n = sqlite3_column_bytes(lp_stmt, 0);
             if (!tok_p || tok_n <= 0) continue;
-
-            DiscoveredScenarioRow out{};
-            out.token_bytes.assign(static_cast<const char*>(tok_p), static_cast<size_t>(tok_n));
-            if (sqlite3_column_type(lp_stmt, 1) != kSqliteNull) {
-                out.has_timestamp = true;
-                out.timestamp = sqlite3_column_int64(lp_stmt, 1);
+            std::string tok(static_cast<const char*>(tok_p), static_cast<size_t>(tok_n));
+            auto mit = max_type.find(std::string_view(tok));
+            if (!emit_sql_lp_row(
+                    tok,
+                    sqlite3_column_type(lp_stmt, 1) != kSqliteNull,
+                    sqlite3_column_int64(lp_stmt, 1),
+                    sqlite3_column_blob(lp_stmt, 2), sqlite3_column_bytes(lp_stmt, 2),
+                    sqlite3_column_blob(lp_stmt, 3), sqlite3_column_bytes(lp_stmt, 3),
+                    sqlite3_column_type(lp_stmt, 4) == kSqliteBlob,
+                    sqlite3_column_blob(lp_stmt, 4), sqlite3_column_bytes(lp_stmt, 4),
+                    /*check_goal=*/false,
+                    (mit != max_type.end()) ? &mit->second : nullptr)) {
+                sqlite3_finalize(lp_stmt);
+                return false;
             }
-            out.has_map_name = lit->second.has_value;
-            out.map_name = lit->second.value;
-            auto mit = max_type.find(std::string_view(out.token_bytes));
-            if (mit != max_type.end()) {
-                out.has_scenario_type = true;
-                out.scenario_type = mit->second;
-            }
-            out_rows.push_back(std::move(out));
         }
         sqlite3_finalize(lp_stmt);
         if (rc != kSqliteDone) return false;

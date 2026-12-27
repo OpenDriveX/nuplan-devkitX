@@ -1442,6 +1442,108 @@ def _collect_sorted_corridor_cands(
     return cands
 
 
+def _eval_corridor_nearest_cands(
+    fidx: Any,
+    q_corr: ExactCorridorPy,
+    cands: List[Tuple[float, int]],
+    self_kind: int,
+    self_obb: Optional[OBB2D],
+    self_corr: Optional[ExactCorridorPy],
+    self_gs: Optional[ExactGeomSetPy],
+    *,
+    require_q_inter_on_zero: bool,
+) -> Optional[Tuple[str, Any, float]]:
+    kinds = fidx.kinds
+    ids = fidx.ids
+    geoms = fidx.geoms
+
+    best_d = _INF
+    best_gid: Optional[str] = None
+    for d_lb, idx in cands:
+        if d_lb > best_d:
+            break
+        kind = int(kinds[idx])
+        d = _INF
+        if kind == 0:
+            cobb = _slot_obb(fidx, idx)
+            if self_kind == 0 and self_corr is None and self_obb is not None:
+                d = _obb_dist_obb(self_obb, cobb)
+                if d > best_d:
+                    continue
+                if (require_q_inter_on_zero or d > 0.0) and not _corridor_intersects_obb(q_corr, cobb):
+                    continue
+            else:
+                if not _corridor_intersects_obb(q_corr, cobb):
+                    continue
+                if self_obb is not None:
+                    d = _obb_dist_obb(self_obb, cobb)
+                    if d > 0.0 and self_corr is not None:
+                        d = _corridor_dist_obb(self_corr, cobb, d)
+                elif self_gs is not None:
+                    d = _geomset_dist_obb_shifted(self_gs, cobb, 0.0, 0.0, _next_ub(best_d))
+        elif kind == 1:
+            cobb = _slot_obb(fidx, idx)
+            cand_corr = _resolve_slot_corridor_py(fidx, idx)
+            if not require_q_inter_on_zero and self_obb is not None and self_corr is None:
+                d = _obb_dist_obb(self_obb, cobb)
+                if d > 0.0 and cand_corr is not None:
+                    d = _corridor_dist_obb(cand_corr, self_obb, d)
+                if d > best_d:
+                    continue
+                if d > 0.0 and not (
+                    _corridor_intersects_obb(q_corr, cobb)
+                    or (cand_corr is not None and _corridor_intersects_corridor(q_corr, cand_corr))
+                ):
+                    continue
+            else:
+                hits = _corridor_intersects_obb(q_corr, cobb) or (
+                    cand_corr is not None and _corridor_intersects_corridor(q_corr, cand_corr)
+                )
+                if not hits:
+                    continue
+                if self_obb is not None:
+                    d = _obb_dist_obb(self_obb, cobb)
+                    if d > 0.0 and cand_corr is not None:
+                        d = _corridor_dist_obb(cand_corr, self_obb, d)
+                    if d > 0.0 and self_corr is not None:
+                        d = _corridor_dist_obb(self_corr, cobb, d)
+                        if d > 0.0 and cand_corr is not None:
+                            d = _corridor_dist_corridor(self_corr, cand_corr, d)
+                elif self_gs is not None:
+                    d = _geomset_dist_obb_shifted(self_gs, cobb, 0.0, 0.0, _next_ub(best_d))
+                    if d > 0.0 and cand_corr is not None:
+                        d = _geomset_dist_corridor(self_gs, cand_corr, d)
+        else:
+            cg = geoms[idx]
+            if cg is None:
+                cg = fidx.materialize_slot(idx)
+            cand_gs = ExactGeomSetPy(cg)
+            if not require_q_inter_on_zero and self_obb is not None and self_corr is None:
+                d = _geomset_dist_obb_shifted(cand_gs, self_obb, 0.0, 0.0, _next_ub(best_d))
+                if d > best_d:
+                    continue
+                if d > 0.0 and not _geomset_intersects_corridor(cand_gs, q_corr):
+                    continue
+            else:
+                if not _geomset_intersects_corridor(cand_gs, q_corr):
+                    continue
+                if self_obb is not None:
+                    d = _geomset_dist_obb_shifted(cand_gs, self_obb, 0.0, 0.0, _next_ub(best_d))
+                    if d > 0.0 and self_corr is not None:
+                        d = _geomset_dist_corridor(cand_gs, self_corr, d)
+                elif self_gs is not None:
+                    d = _geomset_dist_geomset(self_gs, cand_gs)
+
+        gid = ids[idx]
+        if d < best_d or (d == best_d and (best_gid is None or gid < best_gid)):
+            best_d = d
+            best_gid = gid
+
+    if best_gid is None:
+        return None
+    return (best_gid, None, float(best_d))
+
+
 def corridor_query_nearest_exact_py(
     fidx: Any, self_slot: int, q_corr: ExactCorridorPy
 ) -> Optional[Tuple[str, Any, float]]:
@@ -1466,11 +1568,8 @@ def corridor_query_nearest_exact_py(
     )
     if not cands:
         return None
-    kinds = fidx.kinds
-    ids = fidx.ids
-    geoms = fidx.geoms
 
-    self_kind = int(kinds[self_slot])
+    self_kind = int(fidx.kinds[self_slot])
     self_obb: Optional[OBB2D] = None
     self_corr: Optional[ExactCorridorPy] = None
     self_gs: Optional[ExactGeomSetPy] = None
@@ -1479,77 +1578,14 @@ def corridor_query_nearest_exact_py(
         if self_kind == 1:
             self_corr = _resolve_slot_corridor_py(fidx, self_slot)
     else:
-        sg = geoms[self_slot]
+        sg = fidx.geoms[self_slot]
         if sg is None:
             sg = fidx.materialize_slot(self_slot)
         self_gs = ExactGeomSetPy(sg)
 
-    best_d = _INF
-    best_gid: Optional[str] = None
-    for d_lb, idx in cands:
-        if d_lb > best_d:
-            break
-        kind = int(kinds[idx])
-        d = _INF
-        if kind == 0:
-            cobb = _slot_obb(fidx, idx)
-            if self_kind == 0 and self_corr is None and self_obb is not None:
-                d = _obb_dist_obb(self_obb, cobb)
-                if d > best_d:
-                    continue
-                if not _corridor_intersects_obb(q_corr, cobb):
-                    continue
-            else:
-                if not _corridor_intersects_obb(q_corr, cobb):
-                    continue
-                if self_obb is not None:
-                    d = _obb_dist_obb(self_obb, cobb)
-                    if d > 0.0 and self_corr is not None:
-                        d = _corridor_dist_obb(self_corr, cobb, d)
-                elif self_gs is not None:
-                    d = _geomset_dist_obb_shifted(self_gs, cobb, 0.0, 0.0, _next_ub(best_d))
-        elif kind == 1:
-            cobb = _slot_obb(fidx, idx)
-            cand_corr = _resolve_slot_corridor_py(fidx, idx)
-            hits = _corridor_intersects_obb(q_corr, cobb) or (
-                cand_corr is not None and _corridor_intersects_corridor(q_corr, cand_corr)
-            )
-            if not hits:
-                continue
-            if self_obb is not None:
-                d = _obb_dist_obb(self_obb, cobb)
-                if d > 0.0 and cand_corr is not None:
-                    d = _corridor_dist_obb(cand_corr, self_obb, d)
-                if d > 0.0 and self_corr is not None:
-                    d = _corridor_dist_obb(self_corr, cobb, d)
-                    if d > 0.0 and cand_corr is not None:
-                        d = _corridor_dist_corridor(self_corr, cand_corr, d)
-            elif self_gs is not None:
-                d = _geomset_dist_obb_shifted(self_gs, cobb, 0.0, 0.0, _next_ub(best_d))
-                if d > 0.0 and cand_corr is not None:
-                    d = _geomset_dist_corridor(self_gs, cand_corr, d)
-        else:
-            cg = geoms[idx]
-            if cg is None:
-                cg = fidx.materialize_slot(idx)
-            cand_gs = ExactGeomSetPy(cg)
-            if not _geomset_intersects_corridor(cand_gs, q_corr):
-                continue
-            if self_obb is not None:
-                d = _geomset_dist_obb_shifted(cand_gs, self_obb, 0.0, 0.0, _next_ub(best_d))
-                if d > 0.0 and self_corr is not None:
-                    d = _geomset_dist_corridor(cand_gs, self_corr, d)
-            elif self_gs is not None:
-                d = _geomset_dist_geomset(self_gs, cand_gs)
-
-        gid = ids[idx]
-        if d < best_d or (d == best_d and (best_gid is None or gid < best_gid)):
-            best_d = d
-            best_gid = gid
-
-    if best_gid is None:
-        return None
-    return (best_gid, None, float(best_d))
+    return _eval_corridor_nearest_cands(
+        fidx, q_corr, cands, self_kind, self_obb, self_corr, self_gs, require_q_inter_on_zero=True
+    )
 
 
 def planner_corridor_query_nearest_exact_py(
@@ -1576,50 +1612,6 @@ def planner_corridor_query_nearest_exact_py(
     )
     if not cands:
         return None
-    kinds = fidx.kinds
-    geoms = fidx.geoms
-
-    best_d = _INF
-    best_gid: Optional[str] = None
-    for d_lb, idx in cands:
-        if d_lb > best_d:
-            break
-        kind = int(kinds[idx])
-        if kind == 0:
-            cobb = _slot_obb(fidx, idx)
-            d = _obb_dist_obb(ego_obb, cobb)
-            if d > best_d:
-                continue
-            if d > 0.0 and not _corridor_intersects_obb(q_corr, cobb):
-                continue
-        elif kind == 1:
-            cobb = _slot_obb(fidx, idx)
-            cand_corr = _resolve_slot_corridor_py(fidx, idx)
-            d = _obb_dist_obb(ego_obb, cobb)
-            if d > 0.0 and cand_corr is not None:
-                d = _corridor_dist_obb(cand_corr, ego_obb, d)
-            if d > best_d:
-                continue
-            if d > 0.0 and not (
-                _corridor_intersects_obb(q_corr, cobb)
-                or (cand_corr is not None and _corridor_intersects_corridor(q_corr, cand_corr))
-            ):
-                continue
-        else:
-            cg = geoms[idx]
-            if cg is None:
-                cg = fidx.materialize_slot(idx)
-            cand_gs = ExactGeomSetPy(cg)
-            d = _geomset_dist_obb_shifted(cand_gs, ego_obb, 0.0, 0.0, _next_ub(best_d))
-            if d > best_d:
-                continue
-            if d > 0.0 and not _geomset_intersects_corridor(cand_gs, q_corr):
-                continue
-        gid = ids[idx]
-        if d < best_d or (d == best_d and (best_gid is None or gid < best_gid)):
-            best_d = d
-            best_gid = gid
-
-    if best_gid is None:
-        return None
-    return (best_gid, None, float(best_d))
+    return _eval_corridor_nearest_cands(
+        fidx, q_corr, cands, 0, ego_obb, None, None, require_q_inter_on_zero=False
+    )

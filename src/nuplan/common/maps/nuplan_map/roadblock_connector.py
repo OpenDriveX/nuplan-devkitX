@@ -105,22 +105,19 @@ class NuPlanRoadBlockConnector(RoadBlockGraphEdgeMapObject):
             self._rbc_row_pos = pos
         return pos
 
-    @cached_property
-    def incoming_edges(self) -> List[RoadBlockGraphEdgeMapObject]:
-        """Inherited from superclass."""
+    def _edge_roadblock(self, col: str) -> List[RoadBlockGraphEdgeMapObject]:
         if is_fast_enabled():
             pos = self._fast_pos()
-            incoming_roadblock_id = (
-                fast_get_col_list(self._roadblock_connectors_df, "from_lane_group_fid")[pos]
+            rb_id = (
+                fast_get_col_list(self._roadblock_connectors_df, col)[pos]
                 if pos >= 0
-                else self._roadblock_connector["from_lane_group_fid"]
+                else self._roadblock_connector[col]
             )
         else:
-            incoming_roadblock_id = self._roadblock_connector["from_lane_group_fid"]
-
+            rb_id = self._roadblock_connector[col]
         return [
             roadblock.NuPlanRoadBlock(
-                str(incoming_roadblock_id),
+                str(rb_id),
                 self._lanes_df,
                 self._lane_connectors_df,
                 self._baseline_paths_df,
@@ -133,35 +130,16 @@ class NuPlanRoadBlockConnector(RoadBlockGraphEdgeMapObject):
                 self._map_data,
             )
         ]
+
+    @cached_property
+    def incoming_edges(self) -> List[RoadBlockGraphEdgeMapObject]:
+        """Inherited from superclass."""
+        return self._edge_roadblock("from_lane_group_fid")
 
     @cached_property
     def outgoing_edges(self) -> List[RoadBlockGraphEdgeMapObject]:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            pos = self._fast_pos()
-            outgoing_roadblock_id = (
-                fast_get_col_list(self._roadblock_connectors_df, "to_lane_group_fid")[pos]
-                if pos >= 0
-                else self._roadblock_connector["to_lane_group_fid"]
-            )
-        else:
-            outgoing_roadblock_id = self._roadblock_connector["to_lane_group_fid"]
-
-        return [
-            roadblock.NuPlanRoadBlock(
-                str(outgoing_roadblock_id),
-                self._lanes_df,
-                self._lane_connectors_df,
-                self._baseline_paths_df,
-                self._boundaries_df_raw,  # type: ignore[arg-type]
-                self._roadblocks_df,
-                self._roadblock_connectors_df,
-                self._stop_lines_df,
-                self._intersections_df,
-                self._lane_connector_polygon_df,
-                self._map_data,
-            )
-        ]
+        return self._edge_roadblock("to_lane_group_fid")
 
     @cached_property
     def interior_edges(self) -> List[LaneGraphEdgeMapObject]:

@@ -5,8 +5,7 @@ import uuid
 from contextlib import ContextDecorator
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Dict, Optional, Type, cast
-from unittest.mock import MagicMock, patch
+from typing import Dict, Optional, Type, cast
 
 from nuplan.common.utils.s3_utils import (
     download_file_from_s3,

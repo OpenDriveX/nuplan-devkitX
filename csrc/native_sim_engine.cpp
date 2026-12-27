@@ -2255,6 +2255,98 @@ public:
             double best_zero_yc = std::numeric_limits<double>::infinity();
             double self_corners[8];
             bool has_self_corners = false;
+            auto eval_self_box_geos = [&](double cx, double cy, double ch, double cw, double cl) noexcept -> double {
+                if (!has_self_corners) {
+                    fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
+                    has_self_corners = true;
+                }
+                double cc[8];
+                fill_box_corners_native(cx, cy, ch, cw, cl, cc);
+                return geos_box_box_dist_exact(self_corners, cc);
+            };
+            auto cand_intersects_q_geos = [&](NativeIdmAgent& cand) -> bool {
+                if (!ensure_q_geos()) return true;
+                void* cb_g = cand.get_or_build_geos_box(get_gctx());
+                void* cf_g = cand.get_or_build_geos_buf(get_gctx());
+                return (cb_g && g_geos.intersects(gctx, q_geos, cb_g) == 1) ||
+                       (cf_g && g_geos.intersects(gctx, q_geos, cf_g) == 1);
+            };
+            auto cand_prove_definite_in_flat = [&](
+                const NativeIdmAgent& cand, const OBB2D& cand_in, bool cand_has_in) noexcept -> bool {
+                if (!q_endcap_safe) return false;
+                if (cand_has_in && q_view_definite_in_flat(q_view, cand_in)) return true;
+                if (cand.has_proj_corr && cand.proj_corr_endcap_safe) {
+                    const double cox = cand.proj_corr.ox, coy = cand.proj_corr.oy;
+                    for (const auto& blk : cand.proj_corr.seg_blocks) {
+                        if (blk.maxx + cox < q_view.minx || blk.minx + cox > q_view.maxx ||
+                            blk.maxy + coy < q_view.miny || blk.miny + coy > q_view.maxy) {
+                            continue;
+                        }
+                        for (Py_ssize_t k = blk.seg_start; k < blk.seg_end; ++k) {
+                            const auto& so = cand.proj_corr.seg_obbs[static_cast<size_t>(k)];
+                            if (so.hx <= 2e-4 || so.hy <= 2e-4) continue;
+                            const OBB2D so_in = make_obb(so.cx + cox, so.cy + coy, so.hx - 1e-4, so.hy - 1e-4, so.ux, so.uy);
+                            if (q_view_definite_in_flat(q_view, so_in)) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            auto compute_agent_squeeze_bounds = [&](
+                const NativeIdmAgent& cand, double ub, double& box_d, double& d_s, double& d_ex) noexcept {
+                box_d = box_box_dist_exact_raw(ag.obb, cand.obb);
+                d_s = box_d;
+                if (d_s > 0.0) {
+                    if (cand.has_proj_corr) {
+                        const double dc = corridor_seg_dist_obb(cand.proj_corr, ag.obb, std::min(d_s, ub));
+                        if (dc < d_s) d_s = dc;
+                    }
+                    if (d_s > 0.0 && ag.has_proj_corr) {
+                        const double ds = corridor_seg_dist_obb(ag.proj_corr, cand.obb, std::min(d_s, ub));
+                        if (ds < d_s) d_s = ds;
+                        if (d_s > 0.0 && cand.has_proj_corr) {
+                            const double dcc = corridor_seg_dist_corridor(
+                                ag.proj_corr, cand.proj_corr, std::min(d_s, ub));
+                            if (dcc < d_s) d_s = dcc;
+                        }
+                    }
+                }
+                d_ex = d_s;
+                if (d_ex > 0.0) {
+                    if (cand.has_proj_corr) {
+                        const double dc = corridor_sec_dist_obb(cand.proj_corr, ag.obb, std::min(d_ex, ub));
+                        if (dc < d_ex) d_ex = dc;
+                    }
+                    if (d_ex > 0.0 && ag.has_proj_corr) {
+                        const double ds = corridor_sec_dist_obb(ag.proj_corr, cand.obb, std::min(d_ex, ub));
+                        if (ds < d_ex) d_ex = ds;
+                        if (d_ex > 0.0 && cand.has_proj_corr) {
+                            const double dcc = corridor_sec_dist_corridor(
+                                ag.proj_corr, cand.proj_corr, std::min(d_ex, ub));
+                            if (dcc < d_ex) d_ex = dcc;
+                        }
+                    }
+                }
+            };
+            auto compute_agent_union_free_geos = [&](NativeIdmAgent& cand, double box_d) -> double {
+                if (box_d <= 0.0) return box_d;
+                if (prof2) ++prof_geos_d;
+                double best_g = eval_self_box_geos(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length);
+                const double ag_box_b[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
+                const double cd_box_b[4] = {cand.obb.minx, cand.obb.miny, cand.obb.maxx, cand.obb.maxy};
+                const double ag_buf_b[4] = {ag.proj_corr.minx, ag.proj_corr.miny, ag.proj_corr.maxx, ag.proj_corr.maxy};
+                const double cd_buf_b[4] = {cand.proj_corr.minx, cand.proj_corr.miny, cand.proj_corr.maxx, cand.proj_corr.maxy};
+                auto update_pair = [&](void* ga, void* gb, const double ba[4], const double bb[4]) {
+                    if (best_g > 0.0 && aabb_dist(ba, bb) < best_g) {
+                        double gd = best_g;
+                        if (ga && gb && geos_nearest_dist_raw(gctx, ga, gb, gd) && gd < best_g) best_g = gd;
+                    }
+                };
+                if (cand.has_proj_corr) update_pair(get_self_geos_box(), cand.get_or_build_geos_buf(get_gctx()), ag_box_b, cd_buf_b);
+                if (ag.has_proj_corr) update_pair(get_self_geos_buf(), cand.get_or_build_geos_box(get_gctx()), ag_buf_b, cd_box_b);
+                if (ag.has_proj_corr && cand.has_proj_corr) update_pair(get_self_geos_buf(), cand.get_or_build_geos_buf(get_gctx()), ag_buf_b, cd_buf_b);
+                return best_g;
+            };
 
             auto record_hit = [&](double d, LeadKind lk, size_t aidx, double yc) noexcept {
                 if (best_kind == LeadKind::NONE || d < best_dist || (d == 0.0 && best_dist == 0.0 && yc < best_zero_yc)) {
@@ -2334,13 +2426,7 @@ public:
                         double d = d_ex;
                         if (math_exact || (d_ex == d_s && (!ag.has_proj_corr || ag.proj_corr_endcap_safe || box_d_ol == 0.0))) {
                             if (!math_exact && d > 0.0 && (!ag.has_proj_corr || d == box_d_ol)) {
-                                if (!has_self_corners) {
-                                    fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                                    has_self_corners = true;
-                                }
-                                double cc[8];
-                                fill_box_corners_native(cx, cy, ch, cw, cl, cc);
-                                d = geos_box_box_dist_exact(self_corners, cc);
+                                d = eval_self_box_geos(cx, cy, ch, cw, cl);
                             }
                         } else if (void* sbuf = get_self_geos_buf()) {
                             if (!bg) bg = make_box_geos(gctx, cx, cy, ch, cw, cl, false);
@@ -2407,13 +2493,7 @@ public:
                     }
                     double d = d_ex;
                     if (!math_exact && d > 0.0 && (!ag.has_proj_corr || d == box_d_ol)) {
-                        if (!has_self_corners) {
-                            fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                            has_self_corners = true;
-                        }
-                        double cc[8];
-                        fill_box_corners_native(cx, cy, ch, cw, cl, cc);
-                        const double d_gbox = geos_box_box_dist_exact(self_corners, cc);
+                        const double d_gbox = eval_self_box_geos(cx, cy, ch, cw, cl);
                         if (!ag.has_proj_corr || d_ex == d_s) d = d_gbox;
                     }
                     // Only invoke GEOS if a join sector beat d_s OR endcap overhang may make S slightly larger than G!
@@ -2454,53 +2534,14 @@ public:
                             if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
                             continue;
                         }
-                        if (!math_exact && hit_k == 2) {
-                            if (ensure_q_geos()) {
-                                void* cb_g = cand.get_or_build_geos_box(get_gctx());
-                                void* cf_g = cand.get_or_build_geos_buf(get_gctx());
-                                const bool hit_g = (cb_g && g_geos.intersects(gctx, q_geos, cb_g) == 1) ||
-                                                   (cf_g && g_geos.intersects(gctx, q_geos, cf_g) == 1);
-                                if (!hit_g) {
-                                    if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
-                                    continue;
-                                }
-                            }
+                        if (!math_exact && hit_k == 2 && !cand_intersects_q_geos(cand)) {
+                            if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
+                            continue;
                         }
                         const double ub =
                             (best_kind != LeadKind::NONE) ? (best_dist + 1e-5) : std::numeric_limits<double>::infinity();
-                        const double box_d = box_box_dist_exact_raw(ag.obb, cand.obb);
-                        double d_s = box_d;
-                        if (d_s > 0.0) {
-                            if (cand.has_proj_corr) {
-                                const double dc = corridor_seg_dist_obb(cand.proj_corr, ag.obb, std::min(d_s, ub));
-                                if (dc < d_s) d_s = dc;
-                            }
-                            if (d_s > 0.0 && ag.has_proj_corr) {
-                                const double ds = corridor_seg_dist_obb(ag.proj_corr, cand.obb, std::min(d_s, ub));
-                                if (ds < d_s) d_s = ds;
-                                if (d_s > 0.0 && cand.has_proj_corr) {
-                                    const double dcc = corridor_seg_dist_corridor(
-                                        ag.proj_corr, cand.proj_corr, std::min(d_s, ub));
-                                    if (dcc < d_s) d_s = dcc;
-                                }
-                            }
-                        }
-                        double d_ex = d_s;
-                        if (d_ex > 0.0) {
-                            if (cand.has_proj_corr) {
-                                const double dc = corridor_sec_dist_obb(cand.proj_corr, ag.obb, std::min(d_ex, ub));
-                                if (dc < d_ex) d_ex = dc;
-                            }
-                            if (d_ex > 0.0 && ag.has_proj_corr) {
-                                const double ds = corridor_sec_dist_obb(ag.proj_corr, cand.obb, std::min(d_ex, ub));
-                                if (ds < d_ex) d_ex = ds;
-                                if (d_ex > 0.0 && cand.has_proj_corr) {
-                                    const double dcc = corridor_sec_dist_corridor(
-                                        ag.proj_corr, cand.proj_corr, std::min(d_ex, ub));
-                                    if (dcc < d_ex) d_ex = dcc;
-                                }
-                            }
-                        }
+                        double box_d = 0.0, d_s = 0.0, d_ex = 0.0;
+                        compute_agent_squeeze_bounds(cand, ub, box_d, d_s, d_ex);
                         if (best_kind != LeadKind::NONE && d_ex > best_dist + 1e-6) {
                             if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
                             continue;
@@ -2511,53 +2552,14 @@ public:
                         if (math_exact || (d_ex == d_s && squeeze_safe)) {
                             double d_out = d_ex;
                             if (!math_exact && d_out > 0.0 && d_out == box_d) {
-                                if (!has_self_corners) {
-                                    fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                                    has_self_corners = true;
-                                }
-                                double cc[8];
-                                fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                                d_out = geos_box_box_dist_exact(self_corners, cc);
+                                d_out = eval_self_box_geos(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length);
                             }
                             if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
                             record_hit(d_out, LeadKind::AGENT, oj, yc);
                             continue;
                         }
                         // Rare near-straight join-sector hit: exact union-free GEOS (eliminates 0.8deg sagitta error!)
-                        double d_res = box_d;
-                        if (box_d > 0.0) {
-                            if (prof2) ++prof_geos_d;
-                            if (!has_self_corners) {
-                                fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                                has_self_corners = true;
-                            }
-                            double cc[8];
-                            fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                            double best_g = geos_box_box_dist_exact(self_corners, cc);
-                            const double ag_box_b[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
-                            const double cd_box_b[4] = {cand.obb.minx, cand.obb.miny, cand.obb.maxx, cand.obb.maxy};
-                            const double ag_buf_b[4] = {ag.proj_corr.minx, ag.proj_corr.miny, ag.proj_corr.maxx, ag.proj_corr.maxy};
-                            const double cd_buf_b[4] = {cand.proj_corr.minx, cand.proj_corr.miny, cand.proj_corr.maxx, cand.proj_corr.maxy};
-                            if (best_g > 0.0 && cand.has_proj_corr && aabb_dist(ag_box_b, cd_buf_b) < best_g) {
-                                void* sb = get_self_geos_box();
-                                void* cf = cand.get_or_build_geos_buf(get_gctx());
-                                double gd = best_g;
-                                if (sb && cf && geos_nearest_dist_raw(gctx, sb, cf, gd) && gd < best_g) best_g = gd;
-                            }
-                            if (best_g > 0.0 && ag.has_proj_corr && aabb_dist(ag_buf_b, cd_box_b) < best_g) {
-                                void* sf = get_self_geos_buf();
-                                void* cb = cand.get_or_build_geos_box(get_gctx());
-                                double gd = best_g;
-                                if (sf && cb && geos_nearest_dist_raw(gctx, sf, cb, gd) && gd < best_g) best_g = gd;
-                            }
-                            if (best_g > 0.0 && ag.has_proj_corr && cand.has_proj_corr && aabb_dist(ag_buf_b, cd_buf_b) < best_g) {
-                                void* sf = get_self_geos_buf();
-                                void* cf = cand.get_or_build_geos_buf(get_gctx());
-                                double gd = best_g;
-                                if (sf && cf && geos_nearest_dist_raw(gctx, sf, cf, gd) && gd < best_g) best_g = gd;
-                            }
-                            d_res = best_g;
-                        }
+                        const double d_res = compute_agent_union_free_geos(cand, box_d);
                         if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
                         record_hit(d_res, LeadKind::AGENT, oj, yc);
                         continue;
@@ -2582,30 +2584,7 @@ public:
                         if (!hit_g) continue;
                         // Confirm strict interior for curved corridors so grazing arcs and endcap overhangs defer cleanly to GEOS!
                         const double tag_d0 = prof2 ? now_ms() : 0.0;
-                        if (q_endcap_safe) {
-                            if (cand_has_in && q_view_definite_in_flat(q_view, cand_in)) {
-                                fast_inter = 1;
-                            }
-                            if (fast_inter < 0 && cand.has_proj_corr && cand.proj_corr_endcap_safe) {
-                                const double cox = cand.proj_corr.ox, coy = cand.proj_corr.oy;
-                                for (const auto& blk : cand.proj_corr.seg_blocks) {
-                                    if (blk.maxx + cox < q_view.minx || blk.minx + cox > q_view.maxx ||
-                                        blk.maxy + coy < q_view.miny || blk.miny + coy > q_view.maxy) {
-                                        continue;
-                                    }
-                                    for (Py_ssize_t k = blk.seg_start; k < blk.seg_end; ++k) {
-                                        const auto& so = cand.proj_corr.seg_obbs[static_cast<size_t>(k)];
-                                        if (so.hx <= 2e-4 || so.hy <= 2e-4) continue;
-                                        const OBB2D so_in = make_obb(so.cx + cox, so.cy + coy, so.hx - 1e-4, so.hy - 1e-4, so.ux, so.uy);
-                                        if (q_view_definite_in_flat(q_view, so_in)) {
-                                            fast_inter = 1;
-                                            break;
-                                        }
-                                    }
-                                    if (fast_inter == 1) break;
-                                }
-                            }
-                        }
+                        if (cand_prove_definite_in_flat(cand, cand_in, cand_has_in)) fast_inter = 1;
                         if (prof2) prof_ag_def_ms += (now_ms() - tag_d0);
                     } else {
                         // Rare sharp corner: check cheap block-pruned outer reject FIRST!
@@ -2641,30 +2620,7 @@ public:
                             if (prof2) prof_ag_else_ms += (now_ms() - tels0);
                             continue;
                         }
-                        if (q_endcap_safe) {
-                            if (cand_has_in && q_view_definite_in_flat(q_view, cand_in)) {
-                                fast_inter = 1;
-                            }
-                            if (fast_inter < 0 && cand.has_proj_corr && cand.proj_corr_endcap_safe) {
-                                const double cox = cand.proj_corr.ox, coy = cand.proj_corr.oy;
-                                for (const auto& blk : cand.proj_corr.seg_blocks) {
-                                    if (blk.maxx + cox < q_view.minx || blk.minx + cox > q_view.maxx ||
-                                        blk.maxy + coy < q_view.miny || blk.miny + coy > q_view.maxy) {
-                                        continue;
-                                    }
-                                    for (Py_ssize_t k = blk.seg_start; k < blk.seg_end; ++k) {
-                                        const auto& so = cand.proj_corr.seg_obbs[static_cast<size_t>(k)];
-                                        if (so.hx <= 2e-4 || so.hy <= 2e-4) continue;
-                                        const OBB2D so_in = make_obb(so.cx + cox, so.cy + coy, so.hx - 1e-4, so.hy - 1e-4, so.ux, so.uy);
-                                        if (q_view_definite_in_flat(q_view, so_in)) {
-                                            fast_inter = 1;
-                                            break;
-                                        }
-                                    }
-                                    if (fast_inter == 1) break;
-                                }
-                            }
-                        }
+                        if (cand_prove_definite_in_flat(cand, cand_in, cand_has_in)) fast_inter = 1;
                         if (prof2) prof_ag_else_ms += (now_ms() - tels0);
                     }
 
@@ -2692,40 +2648,8 @@ public:
                     const double tag_s0 = prof2 ? now_ms() : 0.0;
                     const double ub =
                         (best_kind != LeadKind::NONE) ? (best_dist + 1e-5) : std::numeric_limits<double>::infinity();
-                    const double box_d = box_box_dist_exact_raw(ag.obb, cand.obb);
-                    double d_s = box_d;
-                    if (d_s > 0.0) {
-                        if (cand.has_proj_corr) {
-                            const double dc = corridor_seg_dist_obb(cand.proj_corr, ag.obb, std::min(d_s, ub));
-                            if (dc < d_s) d_s = dc;
-                        }
-                        if (d_s > 0.0 && ag.has_proj_corr) {
-                            const double ds = corridor_seg_dist_obb(ag.proj_corr, cand.obb, std::min(d_s, ub));
-                            if (ds < d_s) d_s = ds;
-                            if (d_s > 0.0 && cand.has_proj_corr) {
-                                const double dcc = corridor_seg_dist_corridor(
-                                    ag.proj_corr, cand.proj_corr, std::min(d_s, ub));
-                                if (dcc < d_s) d_s = dcc;
-                            }
-                        }
-                    }
-                    // 2) Circular join-sector lower bound d_E (ZERO GEOS!)
-                    double d_ex = d_s;
-                    if (d_ex > 0.0) {
-                        if (cand.has_proj_corr) {
-                            const double dc = corridor_sec_dist_obb(cand.proj_corr, ag.obb, std::min(d_ex, ub));
-                            if (dc < d_ex) d_ex = dc;
-                        }
-                        if (d_ex > 0.0 && ag.has_proj_corr) {
-                            const double ds = corridor_sec_dist_obb(ag.proj_corr, cand.obb, std::min(d_ex, ub));
-                            if (ds < d_ex) d_ex = ds;
-                            if (d_ex > 0.0 && cand.has_proj_corr) {
-                                const double dcc = corridor_sec_dist_corridor(
-                                    ag.proj_corr, cand.proj_corr, std::min(d_ex, ub));
-                                if (dcc < d_ex) d_ex = dcc;
-                            }
-                        }
-                    }
+                    double box_d = 0.0, d_s = 0.0, d_ex = 0.0;
+                    compute_agent_squeeze_bounds(cand, ub, box_d, d_s, d_ex);
                     if (best_kind != LeadKind::NONE &&
                         (!ag.has_proj_corr || ag.proj_corr_geos_unsimplified) &&
                         cand_unsimplified &&
@@ -2740,13 +2664,7 @@ public:
                     if (fast_inter == 1 && squeeze_safe && d_ex == d_s) {
                         double d_out = d_ex;
                         if (d_out > 0.0 && d_out == box_d) {
-                            if (!has_self_corners) {
-                                fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                                has_self_corners = true;
-                            }
-                            double cc[8];
-                            fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                            d_out = geos_box_box_dist_exact(self_corners, cc);
+                            d_out = eval_self_box_geos(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length);
                         }
                         if (prof2) prof_ag_sqz_ms += (now_ms() - tag_s0);
                         record_hit(d_out, LeadKind::AGENT, oj, yc);
@@ -2756,52 +2674,11 @@ public:
 
                     // Rare ambiguous curved / overhang fallback: union-free GEOS (ZERO GEOSUnaryUnion_r!)
                     const double tag_g0 = prof2 ? now_ms() : 0.0;
-                    if (fast_inter < 0) {
-                        if (ensure_q_geos()) {
-                            void* cb_g = cand.get_or_build_geos_box(get_gctx());
-                            void* cf_g = cand.get_or_build_geos_buf(get_gctx());
-                            const bool hit_g = (cb_g && g_geos.intersects(gctx, q_geos, cb_g) == 1) ||
-                                               (cf_g && g_geos.intersects(gctx, q_geos, cf_g) == 1);
-                            if (!hit_g) {
-                                if (prof2) prof_ag_geo_ms += (now_ms() - tag_g0);
-                                continue;
-                            }
-                        }
+                    if (fast_inter < 0 && !cand_intersects_q_geos(cand)) {
+                        if (prof2) prof_ag_geo_ms += (now_ms() - tag_g0);
+                        continue;
                     }
-                    double d_res = box_d;
-                    if (box_d > 0.0) {
-                        if (prof2) ++prof_geos_d;
-                        if (!has_self_corners) {
-                            fill_box_corners_native(ag.occ_cx, ag.occ_cy, ag.occ_h, ag.width, ag.length, self_corners);
-                            has_self_corners = true;
-                        }
-                        double cc[8];
-                        fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                        double best_g = geos_box_box_dist_exact(self_corners, cc);
-                        const double ag_box_b[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
-                        const double cd_box_b[4] = {cand.obb.minx, cand.obb.miny, cand.obb.maxx, cand.obb.maxy};
-                        const double ag_buf_b[4] = {ag.proj_corr.minx, ag.proj_corr.miny, ag.proj_corr.maxx, ag.proj_corr.maxy};
-                        const double cd_buf_b[4] = {cand.proj_corr.minx, cand.proj_corr.miny, cand.proj_corr.maxx, cand.proj_corr.maxy};
-                        if (best_g > 0.0 && cand.has_proj_corr && aabb_dist(ag_box_b, cd_buf_b) < best_g) {
-                            void* sb = get_self_geos_box();
-                            void* cf = cand.get_or_build_geos_buf(get_gctx());
-                            double gd = best_g;
-                            if (sb && cf && geos_nearest_dist_raw(gctx, sb, cf, gd) && gd < best_g) best_g = gd;
-                        }
-                        if (best_g > 0.0 && ag.has_proj_corr && aabb_dist(ag_buf_b, cd_box_b) < best_g) {
-                            void* sf = get_self_geos_buf();
-                            void* cb = cand.get_or_build_geos_box(get_gctx());
-                            double gd = best_g;
-                            if (sf && cb && geos_nearest_dist_raw(gctx, sf, cb, gd) && gd < best_g) best_g = gd;
-                        }
-                        if (best_g > 0.0 && ag.has_proj_corr && cand.has_proj_corr && aabb_dist(ag_buf_b, cd_buf_b) < best_g) {
-                            void* sf = get_self_geos_buf();
-                            void* cf = cand.get_or_build_geos_buf(get_gctx());
-                            double gd = best_g;
-                            if (sf && cf && geos_nearest_dist_raw(gctx, sf, cf, gd) && gd < best_g) best_g = gd;
-                        }
-                        d_res = best_g;
-                    }
+                    const double d_res = compute_agent_union_free_geos(cand, box_d);
                     if (prof2) prof_ag_geo_ms += (now_ms() - tag_g0);
                     record_hit(d_res, LeadKind::AGENT, oj, yc);
                 } else {

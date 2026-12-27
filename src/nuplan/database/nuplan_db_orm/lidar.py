@@ -1,14 +1,14 @@
 from __future__ import annotations  # postpone evaluation of annotations
 
 import logging
-from typing import Any, List
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from nuplan.common.geometry.quaternion import Quaternion
 from nuplan.database.common.sqlite_orm import Column, ForeignKey, String, inspect, relationship
 
-from nuplan.database.common import data_types, sql_types
+from nuplan.database.common import sql_types
 from nuplan.database.common.utils import simple_repr
 from nuplan.database.nuplan_db_orm.lidar_pc import LidarPc
 from nuplan.database.nuplan_db_orm.models import Base

@@ -204,7 +204,7 @@ class ScenarioTab(BaseTab):
         self._available_scenario_names: List[str] = []
         self._simulation_plots: Optional[column] = None
 
-        def _make_checkbox_group(labels: List[str], css_class: str, name: str, cb: Any) -> CheckboxGroup:
+        def _make_checkbox_group(labels: List[str], css_class: str, name: str) -> CheckboxGroup:
             grp = CheckboxGroup(
                 labels=labels,
                 active=list(range(len(labels))),
@@ -212,23 +212,20 @@ class ScenarioTab(BaseTab):
                 stylesheets=[NUBOARD_STYLESHEETS["scenario_legend_checkbox"]],
                 name=name,
             )
-            grp.on_change("active", cb)
+            grp.on_change("active", lambda _attr, old, new, g=grp: self._checkbox_group_changed(g, old, new))
             return grp
 
         object_types = ['Ego', 'Vehicle', 'Pedestrian', 'Bicycle', 'Generic', 'Traffic Cone', 'Barrier', 'Czone Sign']
         self._object_checkbox_group = _make_checkbox_group(
-            object_types, "scenario-object-checkbox-group", "scenario_object_checkbox_group",
-            self._object_checkbox_group_active_on_change,
+            object_types, "scenario-object-checkbox-group", "scenario_object_checkbox_group"
         )
         trajectories = ['Expert Trajectory', 'Ego Trajectory', 'Goal', 'Traffic Light', 'RoadBlock']
         self._traj_checkbox_group = _make_checkbox_group(
-            trajectories, "scenario-traj-checkbox-group", "scenario_traj_checkbox_group",
-            self._traj_checkbox_group_active_on_change,
+            trajectories, "scenario-traj-checkbox-group", "scenario_traj_checkbox_group"
         )
         map_objects = ['Lane', 'Intersection', 'Stop Line', 'Crosswalk', 'Walkway', 'Carpark', 'Lane Connector', 'Lane Line']
         self._map_checkbox_group = _make_checkbox_group(
-            map_objects, "scenario-map-checkbox-group", "scenario_map_checkbox_group",
-            self._map_checkbox_group_active_on_change,
+            map_objects, "scenario-map-checkbox-group", "scenario_map_checkbox_group"
         )
         self.plot_state_keys = list(_EGO_EXPERT_STATE_EXTRACTORS.keys())
         self.expert_planner_key = 'Expert'
@@ -310,18 +307,6 @@ class ScenarioTab(BaseTab):
     def _checkbox_group_changed(self, group: CheckboxGroup, old: List[int], new: List[int]) -> None:
         toggled = list(set(old) ^ set(new))
         self._update_glyph_checkbox_group(glyph_names=[group.labels[index] for index in toggled])
-
-    def _traj_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """Handle traj checkbox group change."""
-        self._checkbox_group_changed(self._traj_checkbox_group, old, new)
-
-    def _map_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """Handle map checkbox group change."""
-        self._checkbox_group_changed(self._map_checkbox_group, old, new)
-
-    def _object_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """Handle object checkbox group change."""
-        self._checkbox_group_changed(self._object_checkbox_group, old, new)
 
     def _signal_loading_end(self) -> None:
         """Guarantee the client-side loading overlay closes even on early return or error."""
@@ -620,18 +605,9 @@ class ScenarioTab(BaseTab):
         scenario_scalar_figure.add_tools(hover)
 
         scenario_scalar_figure.title.text_font_size = scenario_tab_style["time_series_figure_title_text_font_size"]
-        scenario_scalar_figure.xaxis.axis_label_text_font_size = scenario_tab_style[
-            "time_series_figure_xaxis_axis_label_text_font_size"
-        ]
-        scenario_scalar_figure.xaxis.major_label_text_font_size = scenario_tab_style[
-            "time_series_figure_xaxis_major_label_text_font_size"
-        ]
-        scenario_scalar_figure.yaxis.axis_label_text_font_size = scenario_tab_style[
-            "time_series_figure_yaxis_axis_label_text_font_size"
-        ]
-        scenario_scalar_figure.yaxis.major_label_text_font_size = scenario_tab_style[
-            "time_series_figure_yaxis_major_label_text_font_size"
-        ]
+        for axis, prefix in ((scenario_scalar_figure.xaxis, "xaxis"), (scenario_scalar_figure.yaxis, "yaxis")):
+            axis.axis_label_text_font_size = scenario_tab_style[f"time_series_figure_{prefix}_axis_label_text_font_size"]
+            axis.major_label_text_font_size = scenario_tab_style[f"time_series_figure_{prefix}_major_label_text_font_size"]
         scenario_scalar_figure.toolbar.logo = None
 
         # Rotate the x_axis label with 45 (180/4) degrees.

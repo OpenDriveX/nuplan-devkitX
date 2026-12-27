@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -210,45 +210,33 @@ def build_lane_segments_from_blps(
     return obj_coords, obj_conns, obj_groupings, obj_lane_ids, obj_roadblock_ids, obj_cross_blp_conn
 
 
+def _connect_trimmed_lane_conn_edges(
+    lane_coords: Tuple[List[List[List[float]]]],
+    lane_conn: LaneConnector,
+    cross_blp_conns: Dict[str, Tuple[int, int]],
+    distance_threshold: float,
+    outgoing: bool,
+) -> List[Tuple[int, int]]:
+    conns: List[Tuple[int, int]] = []
+    lc_start, lc_end = cross_blp_conns[lane_conn.id]
+    edges = lane_conn.outgoing_edges if outgoing else lane_conn.incoming_edges
+    for edge in edges:
+        if isinstance(edge, Lane) and edge.id in cross_blp_conns:
+            other_start, other_end = cross_blp_conns[edge.id]
+            src_idx, dst_idx = (lc_end, other_start) if outgoing else (other_end, lc_start)
+            if np.linalg.norm(np.array(lane_coords[src_idx][1]) - np.array(lane_coords[dst_idx][0])) < distance_threshold:
+                conns.append((src_idx, dst_idx))
+    return conns
+
+
 def connect_trimmed_lane_conn_predecessor(
     lane_coords: Tuple[List[List[List[float]]]],
     lane_conn: LaneConnector,
     cross_blp_conns: Dict[str, Tuple[int, int]],
     distance_threshold: float = 0.3,
 ) -> List[Tuple[int, int]]:
-    """
-    Given a specific lane connector, find its predecessor lane and return new connection info. To
-                       handle the case where the end points of lane connector or/and the predecissor
-                       lane being trimmed, a distance check is performed to make sure the end points
-                       of the predecissor lane is close enough to be connected.
-    :param: lane_coords: the lane segment cooridnates
-    :param lane_conn: a specific lane connector.
-    :param cross_blp_conns: Dict recording the map object id as key(str) and corresponding [first segment index,
-        last segment index] pair as value (Tuple[int, int]).
-    :param distance_threshold: the distance to determine if the end points are close enough to be
-        connected in the lane graph.
-    :return lane_seg_pred_conns: container recording the connection [from_lane_seg_idx, to_lane_seg_idx] between
-        last predecessor segment and first segment of given lane connector.
-    """
-    lane_seg_pred_conns: List[Tuple[int, int]] = []
-    lane_conn_start_seg_idx, lane_conn_end_seg_idx = cross_blp_conns[lane_conn.id]
-    incoming_lanes = [incoming_edge for incoming_edge in lane_conn.incoming_edges if isinstance(incoming_edge, Lane)]
-
-    for incoming_lane in incoming_lanes:
-        lane_id = incoming_lane.id
-
-        if lane_id in cross_blp_conns.keys():
-            # record connection between last segment of incoming lane and first segment of given lane connector
-            predecessor_start_idx, predecessor_end_idx = cross_blp_conns[lane_id]
-            if (
-                np.linalg.norm(
-                    np.array(lane_coords[predecessor_end_idx][1]) - np.array(lane_coords[lane_conn_start_seg_idx][0])
-                )
-                < distance_threshold
-            ):
-                lane_seg_pred_conns.append((predecessor_end_idx, lane_conn_start_seg_idx))
-
-    return lane_seg_pred_conns
+    """Find trimmed predecessor lanes and return connecting segment index pairs."""
+    return _connect_trimmed_lane_conn_edges(lane_coords, lane_conn, cross_blp_conns, distance_threshold, outgoing=False)
 
 
 def connect_trimmed_lane_conn_successor(
@@ -257,39 +245,8 @@ def connect_trimmed_lane_conn_successor(
     cross_blp_conns: Dict[str, Tuple[int, int]],
     distance_threshold: float = 0.3,
 ) -> List[Tuple[int, int]]:
-    """
-    Given a specific lane connector, find its successor lane and return new connection info. To
-                       handle the case where the end points of lane connector or/and the predecissor
-                       lane being trimmed, a distance check is performed to make sure the end points
-                       of the predecissor lane is close enough to be connected.
-    :param: lane_coords: the lane segment cooridnates
-    :param lane_conn: a specific lane connector.
-    :param cross_blp_conns: Dict recording the map object id as key(str) and corresponding [first segment index,
-        last segment index] pair as value (Tuple[int, int]).
-    :param distance_threshold: the distance to determine if the end points are close enough to be
-        connected in the lane graph.
-    :return lane_seg_suc_conns: container recording the connection [from_lane_seg_idx, to_lane_seg_idx] between
-        last segment of given lane connector and first successor lane segment.
-    """
-    lane_seg_suc_conns: List[Tuple[int, int]] = []
-    lane_conn_start_seg_idx, lane_conn_end_seg_idx = cross_blp_conns[lane_conn.id]
-    outgoing_lanes = [outgoing_edge for outgoing_edge in lane_conn.outgoing_edges if isinstance(outgoing_edge, Lane)]
-
-    for outgoing_lane in outgoing_lanes:
-        lane_id = outgoing_lane.id
-
-        if lane_id in cross_blp_conns.keys():
-            # record connection between last segment of given lane connector and first segment of outgoing lane
-            successor_start_idx, successor_end_seg_idx = cross_blp_conns[lane_id]
-            if (
-                np.linalg.norm(
-                    np.array(lane_coords[lane_conn_end_seg_idx][1]) - np.array(lane_coords[successor_start_idx][0])
-                )
-                < distance_threshold
-            ):
-                lane_seg_suc_conns.append((lane_conn_end_seg_idx, successor_start_idx))
-
-    return lane_seg_suc_conns
+    """Find trimmed successor lanes and return connecting segment index pairs."""
+    return _connect_trimmed_lane_conn_edges(lane_coords, lane_conn, cross_blp_conns, distance_threshold, outgoing=True)
 
 
 def connect_lane_conn_predecessor(
@@ -618,3 +575,51 @@ def estimate_curvature_along_path(
     third_arch_position = path.interpolate(third_arc_length)
 
     return compute_curvature(first_arch_position, second_arch_position, third_arch_position)
+
+
+class LazyBoundariesMixin:
+    """Shared lazy boundary dataframe property for lane and lane-connector map objects."""
+
+    _boundaries_df_raw: Optional[Any]
+    _map_data: Any
+
+    @property
+    def _boundaries_df(self) -> Any:
+        if self._boundaries_df_raw is None:
+            self._boundaries_df_raw = self._map_data._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)
+        return self._boundaries_df_raw
+
+    @_boundaries_df.setter
+    def _boundaries_df(self, value: Optional[Any]) -> None:
+        self._boundaries_df_raw = value
+
+
+def resolve_polyline_object(
+    layer_df: Any,
+    fid_col: str,
+    key_val: str,
+    boundaries_df: Any,
+    boundary_col: Optional[str] = None,
+    fast_pos: Optional[int] = None,
+    fallback_row: Optional[Any] = None,
+) -> Any:
+    """Resolve a NuPlanPolylineMapObject for a baseline or boundary column using fast path when enabled."""
+    from nuplan._fast.maps import fast_get_col_list, fast_get_polyline_fid_geom, fast_get_row_pos
+    from nuplan.common.maps.nuplan_map.polyline_map_object import NuPlanPolylineMapObject
+
+    if boundary_col is None:
+        if is_fast_enabled():
+            fg = fast_get_polyline_fid_geom(layer_df, fid_col, key_val)
+            if fg is not None:
+                return NuPlanPolylineMapObject._from_fid_and_geom(fg[0], fg[1], length_verified=fg[2])
+        return NuPlanPolylineMapObject(get_row_with_value(layer_df, fid_col, key_val))
+
+    if is_fast_enabled():
+        pos = fast_get_row_pos(layer_df, fid_col, key_val) if fast_pos is None else fast_pos
+        if pos >= 0:
+            boundary_fid = fast_get_col_list(layer_df, boundary_col)[pos]
+            fg = fast_get_polyline_fid_geom(boundaries_df, "fid", str(boundary_fid))
+            if fg is not None:
+                return NuPlanPolylineMapObject._from_fid_and_geom(fg[0], fg[1], length_verified=fg[2])
+    row = fallback_row() if fallback_row is not None else get_row_with_value(layer_df, fid_col, key_val)
+    return NuPlanPolylineMapObject(get_row_with_value(boundaries_df, "fid", str(row[boundary_col])))

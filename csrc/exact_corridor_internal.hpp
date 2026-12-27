@@ -1738,29 +1738,38 @@ inline Sector2D shift_sector(const Sector2D& s, double sx, double sy) noexcept {
 }
 
 // Shared CorridorSliceView segment / join-sector visitors with superblock + block AABB/OBB pruning.
-template <typename Fn>
-inline bool slice_view_visit_segs(
-    const CorridorSliceView& v, double minx, double miny, double maxx, double maxy, Fn&& fn) noexcept {
-    for (int i = 0; i < v.n_extra; ++i) {
-        const auto& s = v.extra_segs[i];
-        if (s.maxx >= minx && s.minx <= maxx && s.maxy >= miny && s.miny <= maxy && !fn(s)) return false;
+template <typename ExtraItemArr, typename ValidVec, typename BlkVec, typename SBlkVec, typename BaseItemVec, typename Fn>
+inline bool slice_view_visit_blocks(
+    const ExtraItemArr& extra_items,
+    int n_extra,
+    const PrecomputedPathSegments* base,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const SBlkVec& sblocks,
+    const BlkVec& blocks,
+    const ValidVec& valid,
+    const BaseItemVec& items,
+    double minx, double miny, double maxx, double maxy,
+    Fn&& fn) noexcept {
+    for (int i = 0; i < n_extra; ++i) {
+        const auto& item = extra_items[i];
+        if (item.maxx >= minx && item.minx <= maxx && item.maxy >= miny && item.miny <= maxy && !fn(item)) return false;
     }
-    if (v.base != nullptr && v.seg_lo < v.seg_hi) {
-        const PrecomputedPathSegments& pre = *v.base;
-        const Py_ssize_t b0 = v.seg_lo / kBlockSegs, b1 = (v.seg_hi - 1) / kBlockSegs;
+    if (base != nullptr && lo < hi) {
+        const Py_ssize_t b0 = lo / kBlockSegs, b1 = (hi - 1) / kBlockSegs;
         const Py_ssize_t sb0 = b0 / kSuperBlocks, sb1 = b1 / kSuperBlocks;
         for (Py_ssize_t sb = sb0; sb <= sb1; ++sb) {
-            const auto& sblk = pre.seg_sblocks[sb];
-            if (maxx < sblk.minx || minx > sblk.maxx || maxy < sblk.miny || miny > sblk.maxy) continue;
+            const auto& sblk = sblocks[sb];
+            if (sblk.minx > sblk.maxx || maxx < sblk.minx || minx > sblk.maxx || maxy < sblk.miny || miny > sblk.maxy) continue;
             const Py_ssize_t cb0 = std::max(b0, sblk.blk_start), cb1 = std::min(b1, sblk.blk_end - 1);
             for (Py_ssize_t b = cb0; b <= cb1; ++b) {
-                const auto& blk = pre.seg_blocks[b];
-                if (maxx < blk.minx || minx > blk.maxx || maxy < blk.miny || miny > blk.maxy) continue;
-                const Py_ssize_t k0 = std::max(v.seg_lo, blk.seg_start), k1 = std::min(v.seg_hi, blk.seg_end);
+                const auto& blk = blocks[b];
+                if (blk.minx > blk.maxx || maxx < blk.minx || minx > blk.maxx || maxy < blk.miny || miny > blk.maxy) continue;
+                const Py_ssize_t k0 = std::max(lo, blk.seg_start), k1 = std::min(hi, blk.seg_end);
                 for (Py_ssize_t k = k0; k < k1; ++k) {
-                    if (!pre.seg_valid[k]) continue;
-                    const auto& s = pre.seg_obbs[k];
-                    if (s.maxx >= minx && s.minx <= maxx && s.maxy >= miny && s.miny <= maxy && !fn(s)) return false;
+                    if (!valid[k]) continue;
+                    const auto& item = items[k];
+                    if (item.maxx >= minx && item.minx <= maxx && item.maxy >= miny && item.miny <= maxy && !fn(item)) return false;
                 }
             }
         }
@@ -1769,33 +1778,37 @@ inline bool slice_view_visit_segs(
 }
 
 template <typename Fn>
+inline bool slice_view_visit_segs(
+    const CorridorSliceView& v, double minx, double miny, double maxx, double maxy, Fn&& fn) noexcept {
+    if (v.base == nullptr) {
+        for (int i = 0; i < v.n_extra; ++i) {
+            const auto& s = v.extra_segs[i];
+            if (s.maxx >= minx && s.minx <= maxx && s.maxy >= miny && s.miny <= maxy && !fn(s)) return false;
+        }
+        return true;
+    }
+    const PrecomputedPathSegments& p = *v.base;
+    return slice_view_visit_blocks(
+        v.extra_segs, v.n_extra, v.base, v.seg_lo, v.seg_hi,
+        p.seg_sblocks, p.seg_blocks, p.seg_valid, p.seg_obbs,
+        minx, miny, maxx, maxy, fn);
+}
+
+template <typename Fn>
 inline bool slice_view_visit_secs(
     const CorridorSliceView& v, double minx, double miny, double maxx, double maxy, Fn&& fn) noexcept {
-    for (int i = 0; i < v.n_extra_sec; ++i) {
-        const auto& sc = v.extra_sectors[i];
-        if (sc.maxx >= minx && sc.minx <= maxx && sc.maxy >= miny && sc.miny <= maxy && !fn(sc)) return false;
-    }
-    if (v.base != nullptr && v.sec_lo < v.sec_hi) {
-        const PrecomputedPathSegments& pre = *v.base;
-        const Py_ssize_t b0 = v.sec_lo / kBlockSegs, b1 = (v.sec_hi - 1) / kBlockSegs;
-        const Py_ssize_t sb0 = b0 / kSuperBlocks, sb1 = b1 / kSuperBlocks;
-        for (Py_ssize_t sb = sb0; sb <= sb1; ++sb) {
-            const auto& sblk = pre.sec_sblocks[sb];
-            if (sblk.minx > sblk.maxx || maxx < sblk.minx || minx > sblk.maxx || maxy < sblk.miny || miny > sblk.maxy) continue;
-            const Py_ssize_t cb0 = std::max(b0, sblk.blk_start), cb1 = std::min(b1, sblk.blk_end - 1);
-            for (Py_ssize_t b = cb0; b <= cb1; ++b) {
-                const auto& blk = pre.sec_blocks[b];
-                if (blk.minx > blk.maxx || maxx < blk.minx || minx > blk.maxx || maxy < blk.miny || miny > blk.maxy) continue;
-                const Py_ssize_t k0 = std::max(v.sec_lo, blk.seg_start), k1 = std::min(v.sec_hi, blk.seg_end);
-                for (Py_ssize_t k = k0; k < k1; ++k) {
-                    if (!pre.sector_valid[k]) continue;
-                    const auto& sc = pre.join_sectors[k];
-                    if (sc.maxx >= minx && sc.minx <= maxx && sc.maxy >= miny && sc.miny <= maxy && !fn(sc)) return false;
-                }
-            }
+    if (v.base == nullptr) {
+        for (int i = 0; i < v.n_extra_sec; ++i) {
+            const auto& sc = v.extra_sectors[i];
+            if (sc.maxx >= minx && sc.minx <= maxx && sc.maxy >= miny && sc.miny <= maxy && !fn(sc)) return false;
         }
+        return true;
     }
-    return true;
+    const PrecomputedPathSegments& p = *v.base;
+    return slice_view_visit_blocks(
+        v.extra_sectors, v.n_extra_sec, v.base, v.sec_lo, v.sec_hi,
+        p.sec_sblocks, p.sec_blocks, p.sector_valid, p.join_sectors,
+        minx, miny, maxx, maxy, fn);
 }
 
 // Local-frame slice view tests (obb / sc already shifted into v's local frame (ox, oy))
@@ -3875,6 +3888,54 @@ inline void destroy_exact_corr_cache_capsule(PyObject* cap) {
     delete c;
 }
 
+inline ExactCorridorCache* unwrap_exact_corr_cache(PyObject* cap, Py_ssize_t min_slots = 0) noexcept {
+    if (cap == nullptr || cap == Py_None || !PyCapsule_IsValid(cap, kExactCorrCacheName)) {
+        return nullptr;
+    }
+    auto* c = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(cap, kExactCorrCacheName));
+    if (c != nullptr && min_slots > 0 && static_cast<size_t>(min_slots) > c->slots.size()) {
+        c->slots.resize(static_cast<size_t>(min_slots) + 16);
+    }
+    return c;
+}
+
+struct SlotStateArrays {
+    ScopedBuffer b_buf, k_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
+    double* aabbs{nullptr};
+    uint8_t* kinds{nullptr};
+    double* cx{nullptr};
+    double* cy{nullptr};
+    double* hx{nullptr};
+    double* hy{nullptr};
+    double* ux{nullptr};
+    double* uy{nullptr};
+    double* ehw{nullptr};
+
+    [[nodiscard]] bool acquire(PyObject* state_tuple, int flags = PyBUF_ND | PyBUF_C_CONTIGUOUS) noexcept {
+        if (!b_buf.acquire(PyTuple_GET_ITEM(state_tuple, 0), flags) ||
+            !k_buf.acquire(PyTuple_GET_ITEM(state_tuple, 1), flags) ||
+            !cx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 2), flags) ||
+            !cy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 3), flags) ||
+            !hx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 4), flags) ||
+            !hy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 5), flags) ||
+            !ux_buf.acquire(PyTuple_GET_ITEM(state_tuple, 6), flags) ||
+            !uy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 7), flags) ||
+            !ehw_buf.acquire(PyTuple_GET_ITEM(state_tuple, 9), flags)) {
+            return false;
+        }
+        aabbs = static_cast<double*>(b_buf.view.buf);
+        kinds = static_cast<uint8_t*>(k_buf.view.buf);
+        cx = static_cast<double*>(cx_buf.view.buf);
+        cy = static_cast<double*>(cy_buf.view.buf);
+        hx = static_cast<double*>(hx_buf.view.buf);
+        hy = static_cast<double*>(hy_buf.view.buf);
+        ux = static_cast<double*>(ux_buf.view.buf);
+        uy = static_cast<double*>(uy_buf.view.buf);
+        ehw = static_cast<double*>(ehw_buf.view.buf);
+        return true;
+    }
+};
+
 inline void hash_polyline_128(
     const double* pts, Py_ssize_t n_pts, double ehw, uint64_t& h1, uint64_t& h2) noexcept {
     // Dual independent 64-bit mixing hashes over all vertex coordinates + half-width (zero AABB collision).
@@ -4434,8 +4495,12 @@ struct ExactPlannerHit {
     double dist{0.0};
 };
 
-inline ExactPlannerHit planner_corridor_query_exact_corr(
-    const ExactCorridor& q_corr,
+template <typename QueryBoxFn, typename ResolveCorrFn, typename IntersectCorrFn, typename ResolveGeomFn, typename IntersectGeomFn>
+inline ExactPlannerHit planner_corridor_query_core(
+    double box_minx,
+    double box_miny,
+    double box_maxx,
+    double box_maxy,
     const OBB2D& ego_obb,
     Py_ssize_t n,
     const double* aabbs,
@@ -4446,24 +4511,22 @@ inline ExactPlannerHit planner_corridor_query_exact_corr(
     const double* hy_arr,
     const double* ux_arr,
     const double* uy_arr,
-    PyObject* polylines_list,
-    const double* ehw_arr,
     PyObject* ids_list,
-    PyObject* geoms_list,
-    PyObject* ego_token_obj = nullptr,
-    PyObject* lazy_spec_list = nullptr,
-    ExactCorridorCache* corr_cache = nullptr) noexcept {
+    PyObject* ego_token_obj,
+    QueryBoxFn&& query_intersects_obb,
+    ResolveCorrFn&& resolve_corr,
+    IntersectCorrFn&& query_intersects_corr,
+    ResolveGeomFn&& resolve_geom,
+    IntersectGeomFn&& query_intersects_geom) noexcept {
     ExactPlannerHit out{};
     if (n <= 0) return out;
 
-    thread_local ExactGeomSet cand_gs;
-    thread_local ExactCorridor cand_corr;
     const double e_px = utm_aabb_pad(ego_obb.minx, ego_obb.maxx);
     const double e_py = utm_aabb_pad(ego_obb.miny, ego_obb.maxy);
-    const double q_minx = std::min(q_corr.minx, ego_obb.minx - e_px);
-    const double q_miny = std::min(q_corr.miny, ego_obb.miny - e_py);
-    const double q_maxx = std::max(q_corr.maxx, ego_obb.maxx + e_px);
-    const double q_maxy = std::max(q_corr.maxy, ego_obb.maxy + e_py);
+    const double q_minx = std::min(box_minx, ego_obb.minx - e_px);
+    const double q_miny = std::min(box_miny, ego_obb.miny - e_py);
+    const double q_maxx = std::max(box_maxx, ego_obb.maxx + e_px);
+    const double q_maxy = std::max(box_maxy, ego_obb.maxy + e_py);
     const double ego_b[4] = {
         ego_obb.minx - e_px, ego_obb.miny - e_py, ego_obb.maxx + e_px, ego_obb.maxy + e_py
     };
@@ -4506,31 +4569,28 @@ inline ExactPlannerHit planner_corridor_query_exact_corr(
 
         if (kind == 0) {
             const OBB2D cobb = make_obb(cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
-            // Distance-first pruning: exact distance to ego_obb first; skip corridor test if strictly farther!
             d = obb_exact_dist_obb(ego_obb, cobb);
             if (d > best_d) continue;
-            if (d > 0.0 && !corridor_exact_intersects_obb(q_corr, cobb)) continue;
+            if (d > 0.0 && !query_intersects_obb(cobb)) continue;
         } else if (kind == 1) {
             const OBB2D cobb = make_obb(cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
-            const ExactCorridor* cand_corr_ptr = resolve_slot_corridor(
-                idx, aabbs, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
-                polylines_list, corr_cache, cand_corr, lazy_spec_list);
-            const bool cand_has_corr = (cand_corr_ptr != nullptr);
+            const ExactCorridor* cand_corr_ptr = resolve_corr(idx);
             d = obb_exact_dist_obb(ego_obb, cobb);
-            if (d > 0.0 && cand_has_corr) {
+            if (d > 0.0 && cand_corr_ptr != nullptr) {
                 d = corridor_exact_dist_obb(*cand_corr_ptr, ego_obb, d);
             }
             if (d > best_d) continue;
             if (d > 0.0 &&
-                !(corridor_exact_intersects_obb(q_corr, cobb) ||
-                  (cand_has_corr && corridor_exact_intersects_corridor(q_corr, *cand_corr_ptr)))) {
+                !(query_intersects_obb(cobb) ||
+                  (cand_corr_ptr != nullptr && query_intersects_corr(*cand_corr_ptr)))) {
                 continue;
             }
         } else {
-            if (!extract_slot_geom_exact(idx, geoms_list, lazy_spec_list, cand_gs)) continue;
-            d = geomset_dist_obb(cand_gs, ego_obb, next_ub(best_d));
+            const ExactGeomSet* gs = resolve_geom(idx);
+            if (!gs) continue;
+            d = geomset_dist_obb(*gs, ego_obb, next_ub(best_d));
             if (d > best_d) continue;
-            if (d > 0.0 && !geomset_intersects_corridor(cand_gs, q_corr)) continue;
+            if (d > 0.0 && !query_intersects_geom(*gs)) continue;
         }
 
         PyObject* gid = PyList_GET_ITEM(ids_list, idx);
@@ -4550,6 +4610,44 @@ inline ExactPlannerHit planner_corridor_query_exact_corr(
     return out;
 }
 
+inline ExactPlannerHit planner_corridor_query_exact_corr(
+    const ExactCorridor& q_corr,
+    const OBB2D& ego_obb,
+    Py_ssize_t n,
+    const double* aabbs,
+    const uint8_t* kinds,
+    const double* cx_arr,
+    const double* cy_arr,
+    const double* hx_arr,
+    const double* hy_arr,
+    const double* ux_arr,
+    const double* uy_arr,
+    PyObject* polylines_list,
+    const double* ehw_arr,
+    PyObject* ids_list,
+    PyObject* geoms_list,
+    PyObject* ego_token_obj = nullptr,
+    PyObject* lazy_spec_list = nullptr,
+    ExactCorridorCache* corr_cache = nullptr) noexcept {
+    thread_local ExactGeomSet cand_gs;
+    thread_local ExactCorridor cand_corr;
+    return planner_corridor_query_core(
+        q_corr.minx, q_corr.miny, q_corr.maxx, q_corr.maxy,
+        ego_obb, n, aabbs, kinds, cx_arr, cy_arr, hx_arr, hy_arr, ux_arr, uy_arr,
+        ids_list, ego_token_obj,
+        [&](const OBB2D& cobb) noexcept { return corridor_exact_intersects_obb(q_corr, cobb); },
+        [&](Py_ssize_t idx) noexcept {
+            return resolve_slot_corridor(
+                idx, aabbs, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
+                polylines_list, corr_cache, cand_corr, lazy_spec_list);
+        },
+        [&](const ExactCorridor& cc) noexcept { return corridor_exact_intersects_corridor(q_corr, cc); },
+        [&](Py_ssize_t idx) noexcept -> const ExactGeomSet* {
+            return extract_slot_geom_exact(idx, geoms_list, lazy_spec_list, cand_gs) ? &cand_gs : nullptr;
+        },
+        [&](const ExactGeomSet& gs) noexcept { return geomset_intersects_corridor(gs, q_corr); });
+}
+
 // Zero-copy slice-view planner corridor query with distance-first pruning & pre-extracted non-OBB geoms!
 inline ExactPlannerHit planner_corridor_query_slice_view(
     const CorridorSliceView& q_view,
@@ -4567,108 +4665,21 @@ inline ExactPlannerHit planner_corridor_query_slice_view(
     const std::vector<std::pair<Py_ssize_t, ExactGeomSet>>& cached_geoms,
     const std::vector<std::pair<Py_ssize_t, ExactCorridor>>& cached_corrs,
     PyObject* ego_token_obj = nullptr) noexcept {
-    ExactPlannerHit out{};
-    if (n <= 0) return out;
-
-    const double e_px = utm_aabb_pad(ego_obb.minx, ego_obb.maxx);
-    const double e_py = utm_aabb_pad(ego_obb.miny, ego_obb.maxy);
-    const double q_minx = std::min(q_view.minx, ego_obb.minx - e_px);
-    const double q_miny = std::min(q_view.miny, ego_obb.miny - e_py);
-    const double q_maxx = std::max(q_view.maxx, ego_obb.maxx + e_px);
-    const double q_maxy = std::max(q_view.maxy, ego_obb.maxy + e_py);
-    const double ego_b[4] = {
-        ego_obb.minx - e_px, ego_obb.miny - e_py, ego_obb.maxx + e_px, ego_obb.maxy + e_py
+    auto lookup = [](const auto& vec, Py_ssize_t idx) noexcept {
+        for (const auto& kv : vec) {
+            if (kv.first == idx) return &kv.second;
+        }
+        return static_cast<decltype(&vec[0].second)>(nullptr);
     };
-
-    struct CandEntry {
-        double d_lb;
-        Py_ssize_t idx;
-    };
-    thread_local std::vector<CandEntry> cands;
-    cands.clear();
-    const bool check_ego = (ego_token_obj != nullptr && ego_token_obj != Py_None && PyUnicode_Check(ego_token_obj));
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        if (check_ego) {
-            PyObject* gid = PyList_GET_ITEM(ids_list, i);
-            if (gid == ego_token_obj || (PyUnicode_Check(gid) && PyUnicode_Compare(gid, ego_token_obj) == 0)) {
-                continue;
-            }
-        }
-        const double* eb = aabbs + 4 * i;
-        if (eb[2] < q_minx || eb[0] > q_maxx || eb[3] < q_miny || eb[1] > q_maxy) {
-            continue;
-        }
-        cands.push_back(CandEntry{aabb_dist(ego_b, eb), i});
-    }
-    if (cands.empty()) return out;
-
-    std::sort(cands.begin(), cands.end(), [](const CandEntry& a, const CandEntry& b) noexcept {
-        return !std::isnan(a.d_lb) && (std::isnan(b.d_lb) || a.d_lb < b.d_lb);
-    });
-
-    double best_d = std::numeric_limits<double>::infinity();
-    Py_ssize_t best_idx = -1;
-    PyObject* best_gid = nullptr;
-
-    for (const auto& c : cands) {
-        if (c.d_lb > best_d) break;
-        const Py_ssize_t idx = c.idx;
-        const uint8_t kind = kinds[idx];
-        double d = std::numeric_limits<double>::infinity();
-
-        if (kind == 0) {
-            const OBB2D cobb = make_obb(cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
-            d = obb_exact_dist_obb(ego_obb, cobb);
-            if (d > best_d) continue;
-            if (d > 0.0 && !slice_view_intersects_obb(q_view, cobb)) continue;
-        } else if (kind == 1) {
-            const OBB2D cobb = make_obb(cx_arr[idx], cy_arr[idx], hx_arr[idx], hy_arr[idx], ux_arr[idx], uy_arr[idx]);
-            const ExactCorridor* cand_corr_ptr = nullptr;
-            for (const auto& kv : cached_corrs) {
-                if (kv.first == idx) {
-                    cand_corr_ptr = &kv.second;
-                    break;
-                }
-            }
-            d = obb_exact_dist_obb(ego_obb, cobb);
-            if (d > 0.0 && cand_corr_ptr != nullptr) {
-                d = corridor_exact_dist_obb(*cand_corr_ptr, ego_obb, d);
-            }
-            if (d > best_d) continue;
-            if (d > 0.0 &&
-                !(slice_view_intersects_obb(q_view, cobb) ||
-                  (cand_corr_ptr != nullptr && slice_view_intersects_corridor(q_view, *cand_corr_ptr)))) {
-                continue;
-            }
-        } else {
-            const ExactGeomSet* gs = nullptr;
-            for (const auto& kv : cached_geoms) {
-                if (kv.first == idx) {
-                    gs = &kv.second;
-                    break;
-                }
-            }
-            if (!gs) continue;
-            d = geomset_dist_obb(*gs, ego_obb, next_ub(best_d));
-            if (d > best_d) continue;
-            if (d > 0.0 && !geomset_intersects_slice_view(*gs, q_view)) continue;
-        }
-
-        PyObject* gid = PyList_GET_ITEM(ids_list, idx);
-        if (d < best_d || (d == best_d && best_gid != nullptr && PyUnicode_Compare(gid, best_gid) < 0)) {
-            best_d = d;
-            best_idx = idx;
-            best_gid = gid;
-        }
-    }
-
-    if (best_idx >= 0 && best_gid) {
-        out.hit = true;
-        out.best_idx = best_idx;
-        out.best_gid = best_gid;
-        out.dist = best_d;
-    }
-    return out;
+    return planner_corridor_query_core(
+        q_view.minx, q_view.miny, q_view.maxx, q_view.maxy,
+        ego_obb, n, aabbs, kinds, cx_arr, cy_arr, hx_arr, hy_arr, ux_arr, uy_arr,
+        ids_list, ego_token_obj,
+        [&](const OBB2D& cobb) noexcept { return slice_view_intersects_obb(q_view, cobb); },
+        [&](Py_ssize_t idx) noexcept { return lookup(cached_corrs, idx); },
+        [&](const ExactCorridor& cc) noexcept { return slice_view_intersects_corridor(q_view, cc); },
+        [&](Py_ssize_t idx) noexcept { return lookup(cached_geoms, idx); },
+        [&](const ExactGeomSet& gs) noexcept { return geomset_intersects_slice_view(gs, q_view); });
 }
 
 

@@ -379,6 +379,33 @@ def get_statese2_for_lidarpc_token_from_db(log_file: str, token: str) -> Optiona
     return StateSE2(row["x"], row["y"], _ego_yaw_from_row(row))
 
 
+def _sampled_lidar_cte(order_direction: str, order_cmp: str) -> str:
+    return f"""
+        WITH initial_lidarpc AS
+        (
+            SELECT token, timestamp
+            FROM lidar_pc
+            WHERE token = ?
+        ),
+        ordered AS
+        (
+            SELECT  lp.token,
+                    lp.next_token,
+                    lp.prev_token,
+                    lp.ego_pose_token,
+                    lp.lidar_token,
+                    lp.scene_token,
+                    lp.filename,
+                    lp.timestamp,
+                    ROW_NUMBER() OVER (ORDER BY lp.timestamp {order_direction}) AS row_num
+            FROM lidar_pc AS lp
+            CROSS JOIN initial_lidarpc AS il
+            WHERE   lp.timestamp {order_cmp} il.timestamp
+            AND lp.lidar_token = ?
+        )
+    """
+
+
 def get_sampled_lidarpcs_from_db(
     log_file: str,
     initial_token: str,
@@ -452,29 +479,7 @@ def get_sampled_lidarpcs_from_db(
     order_direction = "ASC" if future else "DESC"
     order_cmp = ">=" if future else "<="
 
-    query = f"""
-        WITH initial_lidarpc AS
-        (
-            SELECT token, timestamp
-            FROM lidar_pc
-            WHERE token = ?
-        ),
-        ordered AS
-        (
-            SELECT  lp.token,
-                    lp.next_token,
-                    lp.prev_token,
-                    lp.ego_pose_token,
-                    lp.lidar_token,
-                    lp.scene_token,
-                    lp.filename,
-                    lp.timestamp,
-                    ROW_NUMBER() OVER (ORDER BY lp.timestamp {order_direction}) AS row_num
-            FROM lidar_pc AS lp
-            CROSS JOIN initial_lidarpc AS il
-            WHERE   lp.timestamp {order_cmp} il.timestamp
-            AND lp.lidar_token = ?
-        )
+    query = _sampled_lidar_cte(order_direction, order_cmp) + f"""
         SELECT  token,
                 next_token,
                 prev_token,
@@ -574,29 +579,7 @@ def get_sampled_ego_states_from_db(
     order_cmp = ">=" if future else "<="
 
     # TODO: We can remove dependency from lidar_pc if instead of accessing lp.scene_token we do a join on ego_pose
-    query = f"""
-        WITH initial_lidarpc AS
-        (
-            SELECT token, timestamp
-            FROM lidar_pc
-            WHERE token = ?
-        ),
-        ordered AS
-        (
-            SELECT  lp.token,
-                    lp.next_token,
-                    lp.prev_token,
-                    lp.ego_pose_token,
-                    lp.lidar_token,
-                    lp.scene_token,
-                    lp.filename,
-                    lp.timestamp,
-                    ROW_NUMBER() OVER (ORDER BY lp.timestamp {order_direction}) AS row_num
-            FROM lidar_pc AS lp
-            CROSS JOIN initial_lidarpc AS il
-            WHERE   lp.timestamp {order_cmp} il.timestamp
-            AND lidar_token = ?
-        )
+    query = _sampled_lidar_cte(order_direction, order_cmp) + f"""
         SELECT  ep.x,
                 ep.y,
                 ep.qw,
@@ -622,14 +605,7 @@ def get_sampled_ego_states_from_db(
 
     args = [bytearray.fromhex(initial_token), bytearray.fromhex(sensor_token)] + sample_indexes  # type: ignore
     for row in execute_many(query, args, log_file):
-        yield EgoState.build_from_rear_axle(
-            StateSE2(row["x"], row["y"], _ego_yaw_from_row(row)),
-            tire_steering_angle=0.0,
-            vehicle_parameters=get_pacifica_parameters(),
-            time_point=TimePoint(row["timestamp"]),
-            rear_axle_velocity_2d=StateVector2D(row["vx"], y=row["vy"]),
-            rear_axle_acceleration_2d=StateVector2D(x=row["acceleration_x"], y=row["acceleration_y"]),
-        )
+        yield _ego_state_from_row(row)
 
 
 def _ego_state_from_row(row: Any) -> EgoState:

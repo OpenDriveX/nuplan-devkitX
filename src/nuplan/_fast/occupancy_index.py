@@ -1079,32 +1079,12 @@ class FastOccupancyIndex:
                 self.lazy_spec,
                 self._geom_map,
             )
-            if res is None:
-                return None
-            if len(res) == 4:
-                best_gid, best_geom, dist, lazy_delta = res
-                self.lazy_count += lazy_delta
-                return best_gid, best_geom, dist
-            tag, lazy_delta = res
-            self.lazy_count += lazy_delta
-            if tag is None:
-                return None
-            # Exact distance tie ("TIE"): fall back to vanilla STRtree tie-breaking.
-            q_buf = q_buf_fn()
-            self.materialize_all()
-            self_geom = self.geoms[self_slot]
-            full_occ = occ_map_cls(self._geom_map)
-            full_tree, full_idx = full_occ._build_strtree()
-            hit_indices = full_tree.query(q_buf)
-            hit_map: Dict[str, Any] = {
-                full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_buf)
-            }
-            if len(hit_map) <= 1:
-                return None
-            sub = occ_map_cls(hit_map)
-            strtree, index_by_id = sub._build_strtree(agent_token)
-            nearest = strtree.geometries.take(strtree.nearest(self_geom))
-            return index_by_id[id(nearest)], nearest, fast_nearest_distance(self_geom, nearest)
+            return self._unpack_geos_corridor_res(
+                res,
+                lambda: self._strtree_tie_nearest(
+                    q_buf_fn(), agent_token, occ_map_cls, self_slot=self_slot, require_gt1=True
+                ),
+            )
 
         prefilter_obb = getattr(cpp_mod, "corridor_prefilter_obb", None)
         if prefilter_obb is not None:
@@ -1188,21 +1168,13 @@ class FastOccupancyIndex:
 
             # Exact tie: fall back to exact vanilla STRtree query + tie-breaking so
             # R-tree leaf ordering matches vanilla STRTreeOccupancyMap.intersects() identically.
-            if q_buf is None:
-                q_buf = q_buf_fn()
-            self.materialize_all()
-            full_occ = occ_map_cls(self._geom_map)
-            full_tree, full_idx = full_occ._build_strtree()
-            hit_indices = full_tree.query(q_buf)
-            hit_map: Dict[str, Any] = {
-                full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_buf)
-            }
-            sub = occ_map_cls(hit_map)
-            strtree, index_by_id = sub._build_strtree(agent_token)
-            nearest_index = strtree.nearest(self_geom)
-            nearest = strtree.geometries.take(nearest_index)
-            p1, p2 = nearest_points(self_geom, nearest)
-            return index_by_id[id(nearest)], nearest, p1.distance(p2)
+            return self._strtree_tie_nearest(
+                q_buf if q_buf is not None else q_buf_fn(),
+                agent_token,
+                occ_map_cls,
+                self_geom=self_geom,
+                use_nearest_points=True,
+            )
 
         cands = cpp_mod.corridor_prefilter(
             q_pts,
@@ -1258,19 +1230,9 @@ class FastOccupancyIndex:
 
         # Exact tie: fall back to exact vanilla STRtree query + tie-breaking so
         # R-tree leaf ordering matches vanilla STRTreeOccupancyMap.intersects() identically.
-        self.materialize_all()
-        full_occ = occ_map_cls(self._geom_map)
-        full_tree, full_idx = full_occ._build_strtree()
-        hit_indices = full_tree.query(q_buf)
-        hit_map: Dict[str, Any] = {
-            full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_buf)
-        }
-        sub = occ_map_cls(hit_map)
-        strtree, index_by_id = sub._build_strtree(agent_token)
-        nearest_index = strtree.nearest(self_geom)
-        nearest = strtree.geometries.take(nearest_index)
-        p1, p2 = nearest_points(self_geom, nearest)
-        return index_by_id[id(nearest)], nearest, p1.distance(p2)
+        return self._strtree_tie_nearest(
+            q_buf, agent_token, occ_map_cls, self_geom=self_geom, use_nearest_points=True
+        )
 
     def corridor_query_nearest_path(
         self,
@@ -1334,32 +1296,16 @@ class FastOccupancyIndex:
                 agent_token,
                 self._cpp_state,
             )
-            if res is None:
-                return None
-            if len(res) == 4:
-                best_gid, best_geom, dist, lazy_delta = res
-                self.lazy_count += lazy_delta
-                return best_gid, best_geom, dist
-            tag, lazy_delta = res
-            self.lazy_count += lazy_delta
-            if tag is None:
-                return None
-            # Exact distance tie ("TIE"): fall back to vanilla STRtree tie-breaking.
-            q_buf = agent._fast_get_path_to_go_buffer()
-            self.materialize_all()
-            self_geom = self.geoms[self_slot]
-            full_occ = occ_map_cls(self._geom_map)
-            full_tree, full_idx = full_occ._build_strtree()
-            hit_indices = full_tree.query(q_buf)
-            hit_map: Dict[str, Any] = {
-                full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_buf)
-            }
-            if len(hit_map) <= 1:
-                return None
-            sub = occ_map_cls(hit_map)
-            strtree, index_by_id = sub._build_strtree(agent_token)
-            nearest = strtree.geometries.take(strtree.nearest(self_geom))
-            return index_by_id[id(nearest)], nearest, fast_nearest_distance(self_geom, nearest)
+            return self._unpack_geos_corridor_res(
+                res,
+                lambda: self._strtree_tie_nearest(
+                    agent._fast_get_path_to_go_buffer(),
+                    agent_token,
+                    occ_map_cls,
+                    self_slot=self_slot,
+                    require_gt1=True,
+                ),
+            )
         return self.corridor_query_nearest(
             agent_token=agent_token,
             q_pts=agent._fast_get_path_to_go_xy(),
@@ -1369,6 +1315,57 @@ class FastOccupancyIndex:
             occ_map_cls=occ_map_cls,
         )
 
+    def _unpack_geos_corridor_res(
+        self,
+        res: Any,
+        tie_fallback_fn: Callable[[], Optional[Tuple[str, Any, float]]],
+    ) -> Optional[Tuple[str, Any, float]]:
+        if res is None:
+            return None
+        if len(res) == 4:
+            best_gid, best_geom, dist, lazy_delta = res
+            self.lazy_count += lazy_delta
+            return best_gid, best_geom, dist
+        tag, lazy_delta = res
+        self.lazy_count += lazy_delta
+        return None if tag is None else tie_fallback_fn()
+
+    def _strtree_tie_nearest(
+        self,
+        q_poly: Any,
+        query_token: str,
+        occ_map_cls: Type[Any],
+        *,
+        self_slot: Optional[int] = None,
+        self_geom: Any = None,
+        insert_query_geom: Any = None,
+        require_gt1: bool = False,
+        use_nearest_points: bool = False,
+    ) -> Optional[Tuple[str, Any, float]]:
+        self.materialize_all()
+        if self_geom is None and self_slot is not None:
+            self_geom = self.geoms[self_slot]
+        full_occ = occ_map_cls(self._geom_map)
+        full_tree, full_idx = full_occ._build_strtree()
+        hit_indices = full_tree.query(q_poly)
+        hit_map: Dict[str, Any] = {
+            full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_poly)
+        }
+        if (require_gt1 and len(hit_map) <= 1) or not hit_map:
+            return None
+        if insert_query_geom is not None:
+            hit_map[query_token] = insert_query_geom
+            self_geom = insert_query_geom
+        sub = occ_map_cls(hit_map)
+        strtree, index_by_id = sub._build_strtree(query_token)
+        nearest = strtree.geometries.take(strtree.nearest(self_geom))
+        if use_nearest_points:
+            p1, p2 = nearest_points(self_geom, nearest)
+            dist = p1.distance(p2)
+        else:
+            dist = fast_nearest_distance(self_geom, nearest)
+        return index_by_id[id(nearest)], nearest, dist
+
     def _planner_tie_fallback(
         self,
         ego_token: str,
@@ -1376,21 +1373,9 @@ class FastOccupancyIndex:
         q_poly: Any,
         occ_map_cls: Type[Any],
     ) -> Optional[Tuple[str, Any, float]]:
-        self.materialize_all()
-        full_occ = occ_map_cls(self._geom_map)
-        full_tree, full_idx = full_occ._build_strtree()
-        hit_indices = full_tree.query(q_poly)
-        hit_map: Dict[str, Any] = {
-            full_idx[id(g)]: g for g in full_tree.geometries.take(hit_indices) if g.intersects(q_poly)
-        }
-        if not hit_map:
-            return None
-        ego_geom = ego_box.geometry
-        hit_map[ego_token] = ego_geom
-        sub = occ_map_cls(hit_map)
-        strtree, index_by_id = sub._build_strtree(ego_token)
-        nearest = strtree.geometries.take(strtree.nearest(ego_geom))
-        return index_by_id[id(nearest)], nearest, fast_nearest_distance(ego_geom, nearest)
+        return self._strtree_tie_nearest(
+            q_poly, ego_token, occ_map_cls, insert_query_geom=ego_box.geometry
+        )
 
     def planner_corridor_query_nearest(
         self,
@@ -1437,17 +1422,9 @@ class FastOccupancyIndex:
                 self._geom_map,
                 0.005,
             )
-            if res is None:
-                return None
-            if len(res) == 4:
-                best_gid, best_geom, dist, lazy_delta = res
-                self.lazy_count += lazy_delta
-                return best_gid, best_geom, dist
-            tag, lazy_delta = res
-            self.lazy_count += lazy_delta
-            if tag is None:
-                return None
-            return self._planner_tie_fallback(ego_token, ego_box, q_poly_fn(), occ_map_cls)
+            return self._unpack_geos_corridor_res(
+                res, lambda: self._planner_tie_fallback(ego_token, ego_box, q_poly_fn(), occ_map_cls)
+            )
         return None
 
     def planner_corridor_query_nearest_path(
@@ -1509,19 +1486,12 @@ class FastOccupancyIndex:
                 self._cpp_state,
                 0.005,
             )
-            if res is None:
-                return None
-            if len(res) == 4:
-                best_gid, best_geom, dist, lazy_delta = res
-                self.lazy_count += lazy_delta
-                return best_gid, best_geom, dist
-            tag, lazy_delta = res
-            self.lazy_count += lazy_delta
-            if tag is None:
-                return None
-            pts_xy = ego_path._fast_trim_xy(start_p, end_p)
-            q_poly = fast_union_pair(fast_square_buffer_linestring(pts_xy, q_half_w), ego_box.geometry)
-            return self._planner_tie_fallback(ego_token, ego_box, q_poly, occ_map_cls)
+            def _tie_path_fallback() -> Optional[Tuple[str, Any, float]]:
+                pts_xy = ego_path._fast_trim_xy(start_p, end_p)
+                q_poly = fast_union_pair(fast_square_buffer_linestring(pts_xy, q_half_w), ego_box.geometry)
+                return self._planner_tie_fallback(ego_token, ego_box, q_poly, occ_map_cls)
+
+            return self._unpack_geos_corridor_res(res, _tie_path_fallback)
         pts_xy = ego_path._fast_trim_xy(start_p, end_p)
         return self.planner_corridor_query_nearest(
             ego_token=ego_token,

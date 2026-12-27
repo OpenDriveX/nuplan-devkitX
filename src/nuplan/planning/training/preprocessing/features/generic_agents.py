@@ -292,136 +292,59 @@ class GenericAgents(AbstractModelFeature):
         return self.agent_processing_by_type(self.get_flatten_agents_features_by_type_in_sample, sample_idx)
 
     def get_present_ego_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Return the present ego in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: 8>. ego at sample index.
-        """
+        """Return the present ego in the given sample index."""
         self._validate_ego_query(sample_idx)
         return self.ego[sample_idx][-1]
 
     def get_present_agents_by_type_in_sample(self, agent_type: str, sample_idx: int) -> FeatureDataType:
-        """
-        Return the present agents of specified type in the given sample index.
-        :param agent_type: agent feature type.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_agents, 8>. all agents at sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
+        """Return the present agents of specified type in the given sample index."""
         self._validate_agent_query(agent_type, sample_idx)
         if self.agents[agent_type][sample_idx].size == 0:
             raise RuntimeError("Feature is empty!")
         return self.agents[agent_type][sample_idx][-1]
 
     def get_present_agents_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Return the present agents of all types in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_types, num_agents, 8>. all agents at sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
+        """Return the present agents of all types in the given sample index."""
         return self.agent_processing_by_type(self.get_present_agents_by_type_in_sample, sample_idx)
 
     def get_ego_agents_center_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Return ego center in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: 2>. (x, y) positions of the ego's center at sample index.
-        """
-        self._validate_ego_query(sample_idx)
+        """Return ego center in the given sample index."""
         return self.get_present_ego_in_sample(sample_idx)[: GenericEgoFeatureIndex.y() + 1]
 
     def get_agents_centers_by_type_in_sample(self, agent_type: str, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of specified type's centers in the given sample index.
-        :param agent_type: agent feature type.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_agents, 2>. (x, y) positions of the agents' centers at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
-        self._validate_agent_query(agent_type, sample_idx)
-        if self.agents[agent_type][sample_idx].size == 0:
-            raise RuntimeError("Feature is empty!")
+        """Returns all agents of specified type's centers in the given sample index."""
         return self.get_present_agents_by_type_in_sample(agent_type, sample_idx)[:, : GenericAgentFeatureIndex.y() + 1]
 
     def get_agents_centers_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of all types' centers in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_types, num_agents, 2>.
-            (x, y) positions of the agents' centers at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
+        """Returns all agents of all types' centers in the given sample index."""
         return self.agent_processing_by_type(self.get_agents_centers_by_type_in_sample, sample_idx)
 
     def get_agents_length_by_type_in_sample(self, agent_type: str, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of specified type's length at the given sample index.
-        :param agent_type: agent feature type.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_agents>. lengths of all the agents at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
-        self._validate_agent_query(agent_type, sample_idx)
-        if self.agents[agent_type][sample_idx].size == 0:
-            raise RuntimeError("Feature is empty!")
+        """Returns all agents of specified type's length at the given sample index."""
         return self.get_present_agents_by_type_in_sample(agent_type, sample_idx)[:, GenericAgentFeatureIndex.length()]
 
     def get_agents_length_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of all types' length at the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_types, num_agents>. lengths of all the agents at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
+        """Returns all agents of all types' length at the given sample index."""
         return self.agent_processing_by_type(self.get_agents_length_by_type_in_sample, sample_idx)
 
     def get_agents_width_by_type_in_sample(self, agent_type: str, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of specified type's width in the given sample index.
-        :param agent_type: agent feature type.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_agents>. width of all the agents at the sample index.
-        :raise RuntimeError if feature at given sample index is empty
-        """
-        self._validate_agent_query(agent_type, sample_idx)
-        if self.agents[agent_type][sample_idx].size == 0:
-            raise RuntimeError("Feature is empty!")
+        """Returns all agents of specified type's width in the given sample index."""
         return self.get_present_agents_by_type_in_sample(agent_type, sample_idx)[:, GenericAgentFeatureIndex.width()]
 
     def get_agents_width_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of all types' width in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_types, num_agents>. width of all the agents at the sample index.
-        :raise RuntimeError if feature at given sample index is empty
-        """
+        """Returns all agents of all types' width in the given sample index."""
         return self.agent_processing_by_type(self.get_agents_width_by_type_in_sample, sample_idx)
 
     def get_agent_corners_by_type_in_sample(self, agent_type: str, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of specified type's corners in the given sample index.
-        :param agent_type: agent feature type.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_agents, 4, 3>. (x, y, 1) positions of all the agents' corners at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
-        self._validate_agent_query(agent_type, sample_idx)
-        if self.agents[agent_type][sample_idx].size == 0:
-            raise RuntimeError("Feature is empty!")
+        """Returns all agents of specified type's corners in the given sample index."""
+        present = self.get_present_agents_by_type_in_sample(agent_type, sample_idx)
         return _compute_agent_corners(
-            self.get_agents_width_by_type_in_sample(agent_type, sample_idx),
-            self.get_agents_length_by_type_in_sample(agent_type, sample_idx),
+            present[:, GenericAgentFeatureIndex.width()],
+            present[:, GenericAgentFeatureIndex.length()],
         )
 
     def get_agent_corners_in_sample(self, sample_idx: int) -> FeatureDataType:
-        """
-        Returns all agents of all types' corners in the given sample index.
-        :param sample_idx: the batch index of interest.
-        :return: <FeatureDataType: num_types, num_agents, 4, 3>.
-            (x, y, 1) positions of all the agents' corners at the sample index.
-        :raise RuntimeError if feature at given sample index is empty.
-        """
+        """Returns all agents of all types' corners in the given sample index."""
         return self.agent_processing_by_type(self.get_agent_corners_by_type_in_sample, sample_idx)
 
 
