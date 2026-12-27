@@ -45,37 +45,32 @@ class Raster(AbstractModelFeature):
     def to_feature_tensor(self) -> AbstractModelFeature:
         """Implemented. See interface."""
         # Exact match to torchvision.transforms.ToTensor() for numpy arrays without importing torchvision (~1.6s).
-        # Copy the transposed array so mutating the returned tensor never aliases self.data.
+        # Standard HWC arrays copy on C-contiguity; planar (C, H, W)-backed views from render_raster_raw_c are
+        # already C-contiguous after transpose((2, 0, 1)) and match torchvision's zero-copy .contiguous() fast path.
         raw = self.data
         arr = raw if isinstance(raw, np.ndarray) else np.asarray(raw)
         if arr.ndim == 2:
             arr = arr[:, :, None]
-        if arr.ndim != 3:
-            raise ValueError(f"pic should be 2/3 dimensional. Got {arr.ndim} dimensions.")
-        arr_t = np.array(arr.transpose((2, 0, 1)), copy=True, order="C")
-        t = torch.from_numpy(arr_t)
+        if arr.ndim == 3:
+            arr_t = arr.transpose((2, 0, 1))
+            if not (arr_t.flags.c_contiguous and arr_t.flags.writeable):
+                arr_t = np.ascontiguousarray(arr_t)
+            t = torch.from_numpy(arr_t)
+        else:
+            if not (arr.flags.c_contiguous and arr.flags.writeable):
+                arr = np.ascontiguousarray(arr)
+            t = torch.from_numpy(arr)
         if t.dtype == torch.uint8:
             t = t.to(dtype=torch.get_default_dtype()).div(255)
-        if type(self) is Raster:
-            obj = object.__new__(Raster)
-            obj.data = t
-            obj.num_map_channels = self.num_map_channels
-            obj.ego_agent_sep_channel_num = self.ego_agent_sep_channel_num
-            return obj
         return Raster(data=t)
 
     @classmethod
     def collate(cls, batch: List[Raster]) -> Raster:
         """Zero-copy single-element collate matching default_collate semantics."""
-        if len(batch) == 1 and cls is Raster and type(batch[0]) is Raster:
-            b0 = batch[0]
-            d = b0.data
-            if isinstance(d, torch.Tensor) and d.ndim == 3:
-                obj = object.__new__(Raster)
-                obj.data = d.unsqueeze(0)
-                obj.num_map_channels = b0.num_map_channels
-                obj.ego_agent_sep_channel_num = b0.ego_agent_sep_channel_num
-                return obj
+        if len(batch) == 1:
+            d = batch[0].data
+            if isinstance(d, torch.Tensor):
+                return cls(data=d.unsqueeze(0))
         serialized = [sample.serialize() for sample in batch]
         return cls.deserialize(default_collate(serialized))
 
@@ -83,19 +78,12 @@ class Raster(AbstractModelFeature):
         """Implemented. See interface."""
         validate_type(self.data, torch.Tensor)
         non_blocking = torch.device(device).type == "cuda"
-        t = self.data.to(device=device, non_blocking=non_blocking)
-        if type(self) is Raster and t.ndim in (3, 4):
-            obj = object.__new__(Raster)
-            obj.data = t
-            obj.num_map_channels = self.num_map_channels
-            obj.ego_agent_sep_channel_num = self.ego_agent_sep_channel_num
-            return obj
-        return Raster(data=t)
+        return Raster(data=self.data.to(device=device, non_blocking=non_blocking))
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> Raster:
         """Implemented. See interface."""
-        return Raster(data=data["data"])
+        return cls(data=data["data"])
 
     def unpack(self) -> List[Raster]:
         """Implemented. See interface."""

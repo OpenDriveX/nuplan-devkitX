@@ -1,5 +1,6 @@
 // Bit-exact corridor prefilter, GEOS queries, and occupancy index mutations.
 #include "algo_exact_corridor.hpp"
+#include "exact_corridor_internal.hpp"
 #include "exact_geom.hpp"
 #include "geos_bridge.hpp"
 
@@ -256,10 +257,11 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
         const double dx = x - q_pts[2 * (j - 1)];
         const double dy = y - q_pts[2 * (j - 1) + 1];
         const double len2 = dx * dx + dy * dy;
-        if (len2 > 0.0 && len2 <= min_seg_len2) {
+        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
             q_has_tiny_seg = true;
         }
     }
+    const bool q_endcap_safe = (!q_has_tiny_seg) && polyline_endcap_safe(q_pts, m, q_half_w);
     const double q_pad = q_has_tiny_seg ? (2.0 * q_half_w + eps) : (q_half_w + eps);
     q_minx -= q_pad;
     q_miny -= q_pad;
@@ -297,7 +299,7 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
     hits.reserve(16);
 
     auto push_hit = [&](Py_ssize_t idx, const double* cand_aabb, uint8_t status) noexcept {
-        if (q_has_tiny_seg && status == 2) {
+        if ((q_has_tiny_seg || !q_endcap_safe) && status == 2) {
             status = 1;
         }
         double d_lb = 0.0;
@@ -380,7 +382,7 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
                 const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
                 const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
                 const double plen2 = pdx * pdx + pdy * pdy;
-                if (plen2 > 0.0 && plen2 <= p_min2) {
+                if ((pdx != 0.0 || pdy != 0.0) && plen2 <= p_min2) {
                     p_has_short_seg = true;
                     break;
                 }
@@ -390,8 +392,11 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
             push_hit(i, b, 1);
             continue;
         }
-        const uint8_t p_status = classify_polyline_vs_q(
+        uint8_t p_status = classify_polyline_vs_q(
             p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
+        if (p_status == 2 && !polyline_endcap_safe(p_pts, k, entry_hw[i])) {
+            p_status = 1;
+        }
         if (p_status > status) {
             status = p_status;
         }
@@ -511,13 +516,14 @@ PyObject* corridor_query_nearest_geos_impl(
         const double dx = x - q_pts[2 * (j - 1)];
         const double dy = y - q_pts[2 * (j - 1) + 1];
         const double len2 = dx * dx + dy * dy;
-        if (len2 > 0.0 && len2 <= min_seg_len2) {
+        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
             q_has_tiny_seg = true;
         }
     }
     if (q_has_tiny_seg) [[unlikely]] {
         return Py_BuildValue("(On)", g_geos.str_tie_tag, static_cast<Py_ssize_t>(0));
     }
+    const bool q_endcap_safe = polyline_endcap_safe(q_pts, m, q_half_w);
     const double q_pad = q_half_w + eps;
     q_minx -= q_pad;
     q_miny -= q_pad;
@@ -555,7 +561,7 @@ PyObject* corridor_query_nearest_geos_impl(
     hits.reserve(16);
 
     auto push_hit = [&](Py_ssize_t idx, const double* cand_aabb, uint8_t status) noexcept {
-        if (q_has_tiny_seg && status == 2) {
+        if ((q_has_tiny_seg || !q_endcap_safe) && status == 2) {
             status = 1;
         }
         double d_lb = 0.0;
@@ -621,8 +627,29 @@ PyObject* corridor_query_nearest_geos_impl(
         }
         const auto* p_pts = static_cast<const double*>(p_buf.view.buf);
         const Py_ssize_t k = p_buf.view.shape[0];
-        const uint8_t p_status = classify_polyline_vs_q(
+        bool p_has_short_seg = false;
+        if (k >= 3 && entry_hw[i] > 0.0) {
+            const double p_min = std::max(1e-12, 0.011 * entry_hw[i]);
+            const double p_min2 = p_min * p_min;
+            for (Py_ssize_t j = 0; j < k - 1; ++j) {
+                const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
+                const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
+                const double plen2 = pdx * pdx + pdy * pdy;
+                if ((pdx != 0.0 || pdy != 0.0) && plen2 <= p_min2) {
+                    p_has_short_seg = true;
+                    break;
+                }
+            }
+        }
+        if (p_has_short_seg) [[unlikely]] {
+            push_hit(i, b, 1);
+            continue;
+        }
+        uint8_t p_status = classify_polyline_vs_q(
             p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
+        if (p_status == 2 && !polyline_endcap_safe(p_pts, k, entry_hw[i])) {
+            p_status = 1;
+        }
         if (p_status > status) {
             status = p_status;
         }
@@ -1111,7 +1138,7 @@ PlannerQueryRaw planner_corridor_query_raw(
         const double dx = x - q_pts[2 * (j - 1)];
         const double dy = y - q_pts[2 * (j - 1) + 1];
         const double len2 = dx * dx + dy * dy;
-        if (len2 > 0.0 && len2 <= min_seg_len2) {
+        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
             q_has_tiny_seg = true;
         }
     }

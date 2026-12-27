@@ -535,3 +535,232 @@ def test_utils_checkpoint_ignores_unicode_superscript_digits(tmp_path: Path) -> 
     (ckpt_dir / "epoch=12.ckpt").write_bytes(b"good")
     best = extract_last_checkpoint_from_experiment(cur_dir, "%Y.%m.%d.%H.%M.%S")
     assert best is not None and best.name == "epoch=12.ckpt"
+
+
+def test_corridor_prefilter_obb_endcap_safe_no_false_positives() -> None:
+    """Short curved end-segments clipped by GEOS flat-cap must never get status=2 (skip GEOS)."""
+    rng = np.random.default_rng(777)
+    fp = fn = 0
+    for _ in range(300):
+        m = int(rng.integers(2, 7))
+        hw = float(rng.uniform(0.3, 3.5))
+        pts = np.zeros((m, 2), dtype=np.float64)
+        for k in range(1, m):
+            step = float(10.0 ** rng.uniform(-3.0, 1.3))
+            ang = float(rng.uniform(-math.pi, math.pi))
+            pts[k] = pts[k - 1] + [step * math.cos(ang), step * math.sin(ang)]
+        q_poly = LineString(pts).buffer(hw, cap_style=CAP_STYLE.flat)
+        minx, miny, maxx, maxy = q_poly.bounds if not q_poly.is_empty else (0.0, 0.0, 1.0, 1.0)
+        n_cands = 12
+        aabbs = np.empty((n_cands, 4), dtype=np.float64)
+        kinds = np.zeros(n_cands, dtype=np.uint8)
+        cx = np.zeros(n_cands)
+        cy = np.zeros(n_cands)
+        hx = np.zeros(n_cands)
+        hy = np.zeros(n_cands)
+        ux = np.zeros(n_cands)
+        uy = np.zeros(n_cands)
+        polylines: list[object] = [None] * n_cands
+        ehw = np.zeros(n_cands, dtype=np.float64)
+        geoms = []
+        for i in range(n_cands):
+            x0 = float(rng.uniform(minx - 2.0, maxx + 2.0))
+            y0 = float(rng.uniform(miny - 2.0, maxy + 2.0))
+            if i < 8:
+                kinds[i] = 0
+                h = float(rng.uniform(-math.pi, math.pi))
+                length = float(rng.uniform(0.05, 4.0))
+                width = float(rng.uniform(0.05, 2.5))
+                g = OrientedBox(StateSE2(x0, y0, h), length, width, 1.5).geometry
+                cx[i], cy[i] = x0, y0
+                hx[i], hy[i] = 0.5 * length, 0.5 * width
+                ux[i], uy[i] = math.cos(h), math.sin(h)
+            else:
+                kinds[i] = 1
+                km = int(rng.integers(2, 6))
+                p2 = np.zeros((km, 2), dtype=np.float64)
+                p2[0] = [x0, y0]
+                for j in range(1, km):
+                    st = float(10.0 ** rng.uniform(-3.0, 1.1))
+                    ag = float(rng.uniform(-math.pi, math.pi))
+                    p2[j] = p2[j - 1] + [st * math.cos(ag), st * math.sin(ag)]
+                chw = float(rng.uniform(0.2, 2.5))
+                g = LineString(p2).buffer(chw, cap_style=CAP_STYLE.flat)
+                polylines[i] = p2
+                ehw[i] = chw
+            aabbs[i] = g.bounds if not g.is_empty else (x0, y0, x0, y0)
+            geoms.append(g)
+        res = cpp.corridor_prefilter_obb(
+            pts, hw, n_cands, aabbs, kinds, cx, cy, hx, hy, ux, uy, polylines, ehw, -1, 0.005
+        )
+        status = {int(i): int(s) for i, _d, s in res}
+        for i in range(n_cands):
+            st = status.get(i, 0)
+            hit = bool(q_poly.intersects(geoms[i]))
+            if st == 0 and hit:
+                fn += 1
+            elif st == 2 and not hit:
+                fp += 1
+    assert fn == 0 and fp == 0
+
+
+def test_exact_ode_unclamped_double_sign_change_bernstein() -> None:
+    """exact_idm_solve must isolate degree-8 unclamped saturation roots without step drift."""
+    for args in (
+        (0.0, 250.0, 15676.0, 100.0, 0.0, 20.0, 1.0, 17.67766952966369, 1.0, 2.0, 125.0),
+        (0.0, 250.0, 15676.0, 60.0, 0.0, 20.0, 10.0, 17.67766952966369, 1.0, 2.0, 125.0),
+    ):
+        x1, v1 = exact_idm_solve(*args)
+        x, v = args[0], args[1]
+        h = args[-1] / 2000.0
+        for _ in range(2000):
+            x, v = exact_idm_solve(x, v, *args[2:-1], h)
+        assert abs(x1 - x) < 1e-8
+        assert abs(v1 - v) < 1e-8
+
+
+def test_pandas_cow_scalar_mutations_invalidate_map_and_dispatch_caches() -> None:
+    """Under pandas 3.x CoW, .at/.loc/.iloc scalar writes must invalidate both maps and NuPlanMap dispatch caches."""
+    import gc
+    import weakref
+
+    from nuplan.common.actor_state.state_representation import Point2D
+    from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+    from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
+
+    p0 = Polygon([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)])
+    p1 = Polygon([(20.0, 0.0), (24.0, 0.0), (24.0, 4.0), (20.0, 4.0)])
+    p2 = Polygon([(40.0, 0.0), (44.0, 0.0), (44.0, 4.0), (40.0, 4.0)])
+
+    for mode in ("at", "loc", "iloc"):
+        df = gpd.GeoDataFrame({"fid": ["a"], "geometry": [p0]}).set_index("fid", drop=False)
+        assert fast_is_in_type(2.0, 2.0, df) is True
+        if mode == "at":
+            df.at["a", "geometry"] = p1
+        elif mode == "loc":
+            df.loc["a", "geometry"] = p1
+        else:
+            df.iloc[0, 1] = p1
+        assert fast_is_in_type(2.0, 2.0, df) is False
+        assert fast_is_in_type(22.0, 2.0, df) is True
+        df.at["a", "geometry"] = p2
+        assert fast_is_in_type(22.0, 2.0, df) is False
+        assert fast_is_in_type(42.0, 2.0, df) is True
+        wr = weakref.ref(df)
+        del df
+        gc.collect()
+        assert wr() is None
+
+    nm = NuPlanMap(SimpleNamespace(), "dummy")  # type: ignore[arg-type]
+    nm._vector_map["lanes_polygons"] = gpd.GeoDataFrame({"fid": ["l0"], "geometry": [p0]}).set_index("fid", drop=False)
+    assert nm.is_in_layer(Point2D(2.0, 2.0), SemanticMapLayer.LANE) is True
+    nm._vector_map["lanes_polygons"].at["l0", "geometry"] = p1
+    assert nm.is_in_layer(Point2D(2.0, 2.0), SemanticMapLayer.LANE) is False
+    assert nm.is_in_layer(Point2D(22.0, 2.0), SemanticMapLayer.LANE) is True
+
+
+def test_sqlite_integer_unsigned_and_sized_pk_not_rowid_alias(tmp_path: Path) -> None:
+    """INTEGER UNSIGNED PRIMARY KEY and INTEGER(8) PRIMARY KEY are NOT SQLite rowid aliases."""
+    tok = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    for idx, ddl in enumerate(("INTEGER UNSIGNED PRIMARY KEY", "INTEGER(8) PRIMARY KEY")):
+        db = tmp_path / f"pk_{idx}.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            f"""CREATE TABLE lidar_pc (
+                timestamp {ddl},
+                token BLOB UNIQUE,
+                prev_token BLOB,
+                next_token BLOB,
+                ego_pose_token BLOB,
+                lidar_token BLOB,
+                scene_token BLOB
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO lidar_pc(rowid, timestamp, token, prev_token, next_token, ego_pose_token, lidar_token, scene_token) "
+            "VALUES (1, 777777, ?, NULL, NULL, ?, ?, ?)",
+            (tok, tok, tok, tok),
+        )
+        conn.commit()
+        conn.close()
+        ts = get_sensor_data_token_timestamp_from_db(str(db), _LIDAR_SOURCE, tok.hex())
+        assert ts == 777777
+
+
+def test_non_square_agents_raster_matches_cpp_quads() -> None:
+    """get_agents_raster on non-square (40, 80) matches C++ extract_raster_agents_quads_raw_c(cols=80, rows=40)."""
+    import cv2
+
+    from nuplan.common.actor_state.agent import Agent
+    from nuplan.common.actor_state.ego_state import EgoState
+    from nuplan.common.actor_state.scene_object import SceneObjectMetadata
+    from nuplan.common.actor_state.state_representation import StateVector2D, TimePoint
+    from nuplan.common.actor_state.tracked_objects import TrackedObjects
+    from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
+    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+    from nuplan.planning.training.preprocessing.features.raster_utils import get_agents_raster
+
+    ego = EgoState.build_from_rear_axle(
+        rear_axle_pose=StateSE2(0.0, 0.0, 0.0),
+        vehicle_parameters=get_pacifica_parameters(),
+        rear_axle_velocity_2d=StateVector2D(0.0, 0.0),
+        rear_axle_acceleration_2d=StateVector2D(0.0, 0.0),
+        tire_steering_angle=0.0,
+        time_point=TimePoint(0),
+    )
+    ag = Agent(
+        tracked_object_type=TrackedObjectType.VEHICLE,
+        oriented_box=OrientedBox(StateSE2(4.0, -10.0, 0.0), 4.0, 2.0, 1.5),
+        velocity=StateVector2D(0.0, 0.0),
+        metadata=SceneObjectMetadata(0, "t1", 0, "t1"),
+    )
+    ag_py = get_agents_raster(ego, DetectionsTracks(TrackedObjects([ag])), (-20.0, 20.0), (-10.0, 10.0), (40, 80))
+    boxes = np.array([[4.0, -10.0, 0.0, 2.0, 4.0]], dtype=np.float64)
+    quads = cpp.extract_raster_agents_quads_raw_c(0.0, 0.0, 0.0, -20.0, 20.0, -10.0, 10.0, 80, 40, 9, boxes)
+    ag_cv2 = np.zeros((40, 80), dtype=np.float32)
+    cv2.fillPoly(ag_cv2, quads[0:1], color=1.0, shift=9, lineType=cv2.LINE_AA)
+    ag_cv2 = ag_cv2[::-1]
+    assert np.array_equal(ag_py, ag_cv2)
+
+
+def test_feature_dataclasses_enforce_post_init() -> None:
+    """Agents/GenericAgents/VectorMap/VectorSetMap must run __post_init__ in to_feature_tensor/to_device/collate."""
+    torch = pytest.importorskip("torch")
+
+    from nuplan.planning.training.preprocessing.features.agents import Agents
+    from nuplan.planning.training.preprocessing.features.generic_agents import GenericAgents
+    from nuplan.planning.training.preprocessing.features.vector_map import VectorMap
+    from nuplan.planning.training.preprocessing.features.vector_set_map import VectorSetMap
+
+    ag = Agents(ego=[np.zeros((3, 3), dtype=np.float32)], agents=[np.zeros((3, 2, 8), dtype=np.float32)])
+    ag.ego = []
+    with pytest.raises(AssertionError):
+        ag.to_feature_tensor()
+    with pytest.raises(AssertionError):
+        ag.to_device(torch.device("cpu"))
+
+    ga = GenericAgents(ego=[np.zeros((3, 7), dtype=np.float32)], agents={"VEHICLE": [np.zeros((3, 2, 8), dtype=np.float32)]})
+    ga.ego = []
+    with pytest.raises(AssertionError):
+        ga.to_feature_tensor()
+
+    vm = VectorMap(
+        coords=[np.zeros((2, 2, 2), dtype=np.float32)],
+        lane_groupings=[[np.zeros((2,), dtype=np.int64)]],
+        multi_scale_connections=[{1: np.zeros((1, 2), dtype=np.int64)}],
+        on_route_status=[np.zeros((2, 2), dtype=np.float32)],
+        traffic_light_data=[np.zeros((2, 4), dtype=np.float32)],
+    )
+    vm.coords = []
+    with pytest.raises(RuntimeError):
+        vm.to_feature_tensor()
+
+    vsm = VectorSetMap(
+        coords={"LANE": [np.zeros((2, 3, 2), dtype=np.float32)]},
+        traffic_light_data={"LANE": [np.zeros((2, 3, 4), dtype=np.float32)]},
+        availabilities={"LANE": [np.ones((2, 3), dtype=bool)]},
+    )
+    vsm.coords = {}
+    with pytest.raises(RuntimeError):
+        vsm.to_feature_tensor()

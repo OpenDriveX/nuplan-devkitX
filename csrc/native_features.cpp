@@ -284,7 +284,9 @@ std::pair<int32_t, double> bvh_nearest_item(
                 const double d = dist_fn(idx, best_d);
                 if (d < best_d) {
                     best_d = d;
-                    best_sq = d * d;
+                    best_sq = (d > 0.0 && std::isfinite(d))
+                        ? std::nextafter(d * d, std::numeric_limits<double>::infinity())
+                        : (d * d);
                     best_idx = static_cast<int32_t>(idx);
                     best_key = tie_key_fn(idx);
                 } else if (d == best_d && best_idx >= 0) {
@@ -3305,7 +3307,9 @@ nb::tuple native_map_nearest_py(const std::string& gpkg_path, double x, double y
                 [&](uint32_t i, double ub) noexcept {
                     return NativeCityMap::poly_distance_to_point_v(core_av, cmap->intersection_polys[i], x, y, ub);
                 },
-                [&](uint32_t i) noexcept -> int64_t { return static_cast<int64_t>(i); });
+                [&](uint32_t i) noexcept -> int64_t {
+                    return (i < cmap->intersection_rowids.size()) ? cmap->intersection_rowids[i] : static_cast<int64_t>(i);
+                });
             if (idx >= 0) { found = true; out_fid = cmap->intersection_fids[static_cast<size_t>(idx)]; out_dist = d; }
         } else if (layer_code == kLayerDrivableArea) {
             auto [idx, d] = bvh_nearest_item(

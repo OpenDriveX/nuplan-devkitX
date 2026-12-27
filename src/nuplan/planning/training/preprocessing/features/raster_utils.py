@@ -246,7 +246,7 @@ def get_agents_raster(
     """
     xmin, xmax = x_range
     ymin, ymax = y_range
-    width, height = raster_shape
+    height, width = raster_shape
 
     agents_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
 
@@ -343,7 +343,7 @@ def get_non_focus_agents_raster(
     """
     xmin, xmax = x_range
     ymin, ymax = y_range
-    width, height = raster_shape
+    height, width = raster_shape
 
     agents_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
 

@@ -217,14 +217,6 @@ class VectorSetMap(AbstractModelFeature):
     @classmethod
     def collate(cls, batch: List[VectorSetMap]) -> VectorSetMap:
         """Implemented. See interface."""
-        if len(batch) == 1 and cls is VectorSetMap and type(batch[0]) is VectorSetMap:
-            s = batch[0]
-            obj = object.__new__(VectorSetMap)
-            obj.coords = {k: list(v) for k, v in s.coords.items()}
-            obj.traffic_light_data = {k: list(v) for k, v in s.traffic_light_data.items()}
-            obj.availabilities = {k: list(v) for k, v in s.availabilities.items()}
-            return obj
-
         coords: Dict[str, List[FeatureDataType]] = defaultdict(list)
         traffic_light_data: Dict[str, List[FeatureDataType]] = defaultdict(list)
         availabilities: Dict[str, List[FeatureDataType]] = defaultdict(list)
@@ -270,12 +262,6 @@ class VectorSetMap(AbstractModelFeature):
             ]
             for feature_name, feature_avails in self.availabilities.items()
         }
-        if type(self) is VectorSetMap:
-            obj = object.__new__(VectorSetMap)
-            obj.coords = coords_t
-            obj.traffic_light_data = tl_t
-            obj.availabilities = avails_t
-            return obj
         return VectorSetMap(coords=coords_t, traffic_light_data=tl_t, availabilities=avails_t)
 
     def to_device(self, device: torch.device) -> VectorSetMap:
@@ -293,12 +279,6 @@ class VectorSetMap(AbstractModelFeature):
             feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_avails]
             for feature_name, feature_avails in self.availabilities.items()
         }
-        if type(self) is VectorSetMap:
-            obj = object.__new__(VectorSetMap)
-            obj.coords = coords_d
-            obj.traffic_light_data = tl_d
-            obj.availabilities = avails_d
-            return obj
         return VectorSetMap(coords=coords_d, traffic_light_data=tl_d, availabilities=avails_d)
 
     @classmethod

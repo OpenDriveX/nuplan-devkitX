@@ -1744,7 +1744,9 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                             const ExactCorridor* jcptr = resolve_slot_corridor(
                                                 jidx, b_arr, cx_arr, cy_arr, ux_arr, uy_arr, ehw_arr,
                                                 polylines_list, corr_cache, jcorr_tmp, lazy_spec_list);
-                                            jhit = (jcptr != nullptr) ? slice_view_intersects_corridor(q_view, *jcptr) : true;
+                                            jhit = (jcptr != nullptr && corridor_geos_unsimplified(*jcptr))
+                                                ? slice_view_intersects_corridor(q_view, *jcptr)
+                                                : true;
                                         }
                                         if (!jhit) continue;
                                     }

@@ -134,12 +134,6 @@ class GenericAgents(AbstractModelFeature):
         Implemented. See interface.
         Collates a list of features that each have batch size of 1.
         """
-        if len(batch) == 1 and cls is GenericAgents and type(batch[0]) is GenericAgents:
-            s = batch[0]
-            obj = object.__new__(GenericAgents)
-            obj.ego = [s.ego[0]]
-            obj.agents = {agent_name: [agent[0]] for agent_name, agent in s.agents.items()}
-            return obj
         agents: Dict[str, List[FeatureDataType]] = defaultdict(list)
         for sample in batch:
             for agent_name, agent in sample.agents.items():
@@ -148,29 +142,21 @@ class GenericAgents(AbstractModelFeature):
 
     def to_feature_tensor(self) -> GenericAgents:
         """Implemented. See interface."""
-        ego_t = [to_tensor(sample) for sample in self.ego]
-        agents_t = {agent_name: [to_tensor(sample) for sample in agent] for agent_name, agent in self.agents.items()}
-        if type(self) is GenericAgents:
-            obj = object.__new__(GenericAgents)
-            obj.ego = ego_t
-            obj.agents = agents_t
-            return obj
-        return GenericAgents(ego=ego_t, agents=agents_t)
+        return GenericAgents(
+            ego=[to_tensor(sample) for sample in self.ego],
+            agents={agent_name: [to_tensor(sample) for sample in agent] for agent_name, agent in self.agents.items()},
+        )
 
     def to_device(self, device: torch.device) -> GenericAgents:
         """Implemented. See interface."""
         non_blocking = torch.device(device).type == "cuda"
-        ego_d = [to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego]
-        agents_d = {
-            agent_name: [to_tensor(sample).to(device=device, non_blocking=non_blocking) for sample in agent]
-            for agent_name, agent in self.agents.items()
-        }
-        if type(self) is GenericAgents:
-            obj = object.__new__(GenericAgents)
-            obj.ego = ego_d
-            obj.agents = agents_d
-            return obj
-        return GenericAgents(ego=ego_d, agents=agents_d)
+        return GenericAgents(
+            ego=[to_tensor(ego).to(device=device, non_blocking=non_blocking) for ego in self.ego],
+            agents={
+                agent_name: [to_tensor(sample).to(device=device, non_blocking=non_blocking) for sample in agent]
+                for agent_name, agent in self.agents.items()
+            },
+        )
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> GenericAgents:

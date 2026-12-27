@@ -94,7 +94,14 @@ def resolve_native_gpkg_path(map_api: Any) -> Optional[str]:
 
             for lname, gdf in vec_map.items():
                 expected = sigs.get(lname)
-                if expected is None or expected != gdf_live_signature(gdf):
+                if expected is None:
+                    return None
+                exp_sig = (
+                    expected[0]
+                    if (isinstance(expected, tuple) and len(expected) == 2 and isinstance(expected[0], tuple))
+                    else expected
+                )
+                if exp_sig != gdf_live_signature(gdf):
                     return None
         map_root = getattr(maps_db, "_map_root", None)
         map_version = getattr(maps_db, "_map_version", None)

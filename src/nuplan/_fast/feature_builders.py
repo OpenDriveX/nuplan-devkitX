@@ -522,11 +522,11 @@ def fast_build_raster(
             return None
         builder._fast_raster_layers_cache = (mf_items, layer_codes, layer_colors)
 
-    width, height = builder.raster_shape
+    rows, cols = builder.raster_shape
     if 4 != builder.num_input_channels:
         raise RuntimeError(
             f"Invalid raster numpy array. Expected {builder.num_input_channels} channels, got 4 "
-            f"Shape is ({width}, {height}, 4)"
+            f"Shape is ({rows}, {cols}, 4)"
         )
 
     resolution = float(builder.target_pixel_size)
@@ -565,8 +565,8 @@ def fast_build_raster(
                 xmax,
                 ymin,
                 ymax,
-                int(width),
-                int(height),
+                int(rows),
+                int(cols),
                 resolution,
                 thickness,
                 float(builder.ego_longitudinal_offset),
@@ -575,11 +575,7 @@ def fast_build_raster(
                 int(builder.ego_rear_length_pixels),
             )
             if collated is not None:
-                r_obj = object.__new__(Raster)
-                r_obj.data = cast(Any, collated)
-                r_obj.num_map_channels = 2
-                r_obj.ego_agent_sep_channel_num = 1
-                return r_obj
+                return Raster(data=cast(Any, collated))
         else:
             if icpp is not None and icap is not None and hasattr(icpp, "session_export_single_obs_boxes_raw"):
                 n_ob, b_box = icpp.session_export_single_obs_boxes_raw(
@@ -619,8 +615,8 @@ def fast_build_raster(
                 xmax,
                 ymin,
                 ymax,
-                int(width),
-                int(height),
+                int(rows),
+                int(cols),
                 resolution,
                 thickness,
                 float(builder.ego_longitudinal_offset),
@@ -631,11 +627,7 @@ def fast_build_raster(
                 1,
             )
             if collated is not None:
-                r_obj = object.__new__(Raster)
-                r_obj.data = cast(Any, collated)
-                r_obj.num_map_channels = 2
-                r_obj.ego_agent_sep_channel_num = 1
-                return r_obj
+                return Raster(data=cast(Any, collated))
 
     import cv2
 
@@ -660,7 +652,7 @@ def fast_build_raster(
     poly_layers, bl_lanes_pack, bl_lcs_pack = prims
 
     # 2. Draw roadmap_raster
-    roadmap_raster = np.zeros((width, height), dtype=np.float32)
+    roadmap_raster = np.zeros((rows, cols), dtype=np.float32)
     for (coords_i32, offsets_i32), color in zip(poly_layers, layer_colors):
         n_polys = len(offsets_i32) - 1
         if n_polys <= 0:
@@ -673,7 +665,7 @@ def fast_build_raster(
                 cv2.fillPoly(roadmap_raster, [coords_i32[a:b]], color=color, shift=12, lineType=cv2.LINE_AA)
 
     # 3. Draw baseline_paths_raster
-    baseline_raster = np.zeros((width, height), dtype=np.float32)
+    baseline_raster = np.zeros((rows, cols), dtype=np.float32)
     thickness = int(builder.baseline_path_thickness)
     for bl_pack in (bl_lanes_pack, bl_lcs_pack):
         if bl_pack is None:
@@ -721,8 +713,8 @@ def fast_build_raster(
             xmax,
             ymin,
             ymax,
-            int(width),
-            int(height),
+            int(cols),
+            int(rows),
             9,
         )
     elif icpp is not None and icap is not None and hasattr(icpp, "session_export_single_obs_boxes_raw"):
@@ -739,8 +731,8 @@ def fast_build_raster(
                 xmax,
                 ymin,
                 ymax,
-                int(width),
-                int(height),
+                int(cols),
+                int(rows),
                 9,
                 boxes_f64,
             )
@@ -767,15 +759,15 @@ def fast_build_raster(
                 xmax,
                 ymin,
                 ymax,
-                int(width),
-                int(height),
+                int(cols),
+                int(rows),
                 9,
                 boxes_f64,
             )
         else:
             quads = np.empty((0, 4, 2), dtype=np.int32)
 
-    agents_raster = np.zeros((width, height), dtype=np.float32)
+    agents_raster = np.zeros((rows, cols), dtype=np.float32)
     n_quads = len(quads)
     for i in range(n_quads):
         cv2.fillPoly(agents_raster, quads[i : i + 1], color=1.0, shift=9, lineType=cv2.LINE_AA)
@@ -792,9 +784,9 @@ def fast_build_raster(
     if ego_cached is not None and ego_cached[0] == ego_cache_key:
         ego_raster = ego_cached[1]
     else:
-        ego_raster = np.zeros((width, height), dtype=np.float32)
-        map_x_center = int(height * 0.5)
-        map_y_center = int(width * (0.5 + builder.ego_longitudinal_offset))
+        ego_raster = np.zeros((rows, cols), dtype=np.float32)
+        map_x_center = int(cols * 0.5)
+        map_y_center = int(rows * (0.5 + builder.ego_longitudinal_offset))
         ego_top_left = (map_x_center - builder.ego_width_pixels // 2, map_y_center - builder.ego_front_length_pixels)
         ego_bottom_right = (map_x_center + builder.ego_width_pixels // 2, map_y_center + builder.ego_rear_length_pixels)
         cv2.rectangle(ego_raster, ego_top_left, ego_bottom_right, 1, -1)
@@ -803,10 +795,10 @@ def fast_build_raster(
     if 4 != builder.num_input_channels:
         raise RuntimeError(
             f"Invalid raster numpy array. Expected {builder.num_input_channels} channels, got 4 "
-            f"Shape is ({width}, {height}, 4)"
+            f"Shape is ({rows}, {cols}, 4)"
         )
 
-    collated = np.empty((width, height, 4), dtype=np.float32)
+    collated = np.empty((rows, cols, 4), dtype=np.float32)
     collated[:, :, 0] = ego_raster
     collated[:, :, 1] = agents_raster[::-1]
     collated[:, :, 2] = roadmap_raster[::-1]

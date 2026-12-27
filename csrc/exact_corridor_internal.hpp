@@ -712,9 +712,16 @@ struct PrecomputedPathSegments {
             const double bx = xy[2 * (i + 1)] - ox, by = xy[2 * (i + 1) + 1] - oy;
             const double dx = bx - ax, dy = by - ay;
             const double len2 = dx * dx + dy * dy;
-            if (len2 <= 0.0) {
+            if (dx == 0.0 && dy == 0.0) {
                 seg_valid[k] = 0;
                 seg_obbs[k] = OBB2D{};
+                continue;
+            }
+            if (len2 <= 0.0) {
+                // Non-zero subnormal/underflowing segment: GEOS still sees distinct vertices!
+                seg_valid[k] = 0;
+                seg_obbs[k] = OBB2D{};
+                geos_simp_segs.push_back(k);
                 continue;
             }
             const double len = std::sqrt(len2);
@@ -3660,7 +3667,7 @@ inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noe
         const double bx = pts[2 * j + 2], by = pts[2 * j + 3];
         const double dx = bx - ax, dy = by - ay;
         const double len2 = dx * dx + dy * dy;
-        if (len2 <= 0.0) continue;
+        if (dx == 0.0 && dy == 0.0) continue;
         if (len2 <= 1e-18) return false;
         const double len = std::sqrt(len2);
         const double ux = dx / len, uy = dy / len;

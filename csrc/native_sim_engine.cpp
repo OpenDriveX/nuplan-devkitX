@@ -2671,7 +2671,11 @@ public:
                         const double dsec = corridor_sec_dist_obb(ag.proj_corr, cobb, std::min(d_ex, ub_ol));
                         if (dsec < d_ex) d_ex = dsec;
                     }
-                    if (best_kind != LeadKind::NONE && d_ex > best_dist + 1e-6) continue;
+                    if (best_kind != LeadKind::NONE &&
+                        (!ag.has_proj_corr || ag.proj_corr_geos_unsimplified) &&
+                        d_ex > best_dist + 1e-6) {
+                        continue;
+                    }
 
                     void* bg = nullptr;
                     if (fast_inter < 0) {
@@ -3004,7 +3008,10 @@ public:
                             }
                         }
                     }
-                    if (best_kind != LeadKind::NONE && d_ex > best_dist + 1e-6) {
+                    if (best_kind != LeadKind::NONE &&
+                        (!ag.has_proj_corr || ag.proj_corr_geos_unsimplified) &&
+                        cand_unsimplified &&
+                        d_ex > best_dist + 1e-6) {
                         if (prof2) prof_ag_sqz_ms += (now_ms() - tag_s0);
                         continue;
                     }

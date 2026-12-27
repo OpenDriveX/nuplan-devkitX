@@ -149,15 +149,6 @@ class VectorMap(AbstractModelFeature):
     @classmethod
     def collate(cls, batch: List[VectorMap]) -> VectorMap:
         """Implemented. See interface."""
-        if len(batch) == 1 and cls is VectorMap and type(batch[0]) is VectorMap:
-            s = batch[0]
-            obj = object.__new__(VectorMap)
-            obj.coords = list(s.coords)
-            obj.lane_groupings = list(s.lane_groupings)
-            obj.multi_scale_connections = list(s.multi_scale_connections)
-            obj.on_route_status = list(s.on_route_status)
-            obj.traffic_light_data = list(s.traffic_light_data)
-            return obj
         return VectorMap(
             coords=[data for sample in batch for data in sample.coords],
             lane_groupings=[data for sample in batch for data in sample.lane_groupings],
@@ -187,14 +178,6 @@ class VectorMap(AbstractModelFeature):
         tl_t = [
             (t if t.is_contiguous() else t.contiguous()) for data in self.traffic_light_data for t in (to_tensor(data),)
         ]
-        if type(self) is VectorMap:
-            obj = object.__new__(VectorMap)
-            obj.coords = coords_t
-            obj.lane_groupings = groupings_t
-            obj.multi_scale_connections = ms_t
-            obj.on_route_status = on_route_t
-            obj.traffic_light_data = tl_t
-            return obj
         return VectorMap(
             coords=coords_t,
             lane_groupings=groupings_t,
@@ -220,14 +203,6 @@ class VectorMap(AbstractModelFeature):
         ]
         on_route_d = [status.to(device=device, non_blocking=non_blocking) for status in self.on_route_status]
         tl_d = [data.to(device=device, non_blocking=non_blocking) for data in self.traffic_light_data]
-        if type(self) is VectorMap:
-            obj = object.__new__(VectorMap)
-            obj.coords = coords_d
-            obj.lane_groupings = groupings_d
-            obj.multi_scale_connections = ms_d
-            obj.on_route_status = on_route_d
-            obj.traffic_light_data = tl_d
-            return obj
         return VectorMap(
             coords=coords_d,
             lane_groupings=groupings_d,

@@ -2279,8 +2279,25 @@ private:
             if (has_kw(rest_kws, "default") || has_kw(rest_kws, "generated")) {
                 out.has_defaults_or_generated = true;
             }
-            // SQLite rowid alias requires exact declared type `INTEGER` (first token of column type).
-            const bool is_exact_int = (!rest_kws.empty() && rest_kws[0] == "integer");
+            // SQLite rowid alias requires the ENTIRE declared column type to be the bare single
+            // token `INTEGER` (not `INTEGER(8)`, not `INTEGER UNSIGNED`, not `INT`).
+            auto is_col_constraint_start = [](std::string_view w) noexcept -> bool {
+                return w == "constraint" || w == "primary" || w == "not" || w == "null" ||
+                       w == "unique" || w == "check" || w == "default" || w == "collate" ||
+                       w == "references" || w == "generated" || w == "as";
+            };
+            bool is_exact_int = false;
+            if (!rest_kws.empty() && rest_kws[0] == "integer") {
+                // Verify nothing like `(8)` immediately follows `integer` and the next token (if any) starts a constraint.
+                size_t p_after = 0;
+                while (p_after < rest.size() && std::isspace(static_cast<unsigned char>(rest[p_after]))) ++p_after;
+                p_after += 7;  // strlen("integer")
+                while (p_after < rest.size() && std::isspace(static_cast<unsigned char>(rest[p_after]))) ++p_after;
+                const bool has_type_parens = (p_after < rest.size() && rest[p_after] == '(');
+                if (!has_type_parens && (rest_kws.size() == 1 || is_col_constraint_start(rest_kws[1]))) {
+                    is_exact_int = true;
+                }
+            }
             const bool has_pk = has_kw_pair(rest_kws, "primary", "key");
             const bool has_uniq = has_kw(rest_kws, "unique");
             const bool has_desc = has_kw(rest_kws, "desc");

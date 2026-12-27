@@ -19,6 +19,7 @@ from nuplan._fast.maps import (
     fast_get_col_list,
     fast_get_proximal_map_objects,
     fast_is_in_turn_stop,
+    gdf_live_signature,
     get_col_membership_set,
     get_fid_array,
     get_layer_geos_index,
@@ -188,9 +189,13 @@ class NuPlanMap(AbstractMap):
             if cur_vec is vec_ref:
                 cached_mgr = entry[12]
                 if cached_mgr is not None:
-                    if cur_vec._mgr is cached_mgr and len(cached_mgr.axes[1]) == entry[2]:
+                    if (
+                        cur_vec._mgr is cached_mgr
+                        and len(cached_mgr.axes[1]) == entry[2]
+                        and gdf_live_signature(cur_vec) == entry[13]
+                    ):
                         return entry
-                elif vec_ref is None or len(vec_ref) == entry[2]:
+                elif vec_ref is None or (len(vec_ref) == entry[2] and gdf_live_signature(vec_ref) == entry[13]):
                     return entry
             dispatch.pop(layer, None)
 
@@ -216,6 +221,7 @@ class NuPlanMap(AbstractMap):
                 None,
                 None,
                 None,
+                None,
             )
             dispatch[layer] = entry
             return entry
@@ -223,6 +229,7 @@ class NuPlanMap(AbstractMap):
         if cap is not None:
             fids = get_fid_array(layer_obj)
             mgr = getattr(cur_vec, "_mgr", None) if cur_vec is not None else None
+            vec_sig = gdf_live_signature(cur_vec) if cur_vec is not None else None
             entry = (
                 layer_name,
                 cur_vec,
@@ -237,6 +244,7 @@ class NuPlanMap(AbstractMap):
                 getattr(cpp, "geos_layer_contains_xy_batch_c", None),
                 getattr(cpp, "geos_layer_containing_indices_xy_batch_c", None),
                 mgr,
+                vec_sig,
             )
             dispatch[layer] = entry
             return entry
@@ -581,10 +589,10 @@ class NuPlanMap(AbstractMap):
                 self._vector_map[layer_name] = self._maps_db.load_vector_layer(self._map_name, layer_name)
             sigs = self.__dict__.get("_native_gpkg_layer_sigs")
             if sigs is not None:
-                from nuplan._fast.maps import gdf_live_signature
+                from nuplan._fast.maps import snapshot_gdf_cow_signature
 
                 gdf = self._vector_map[layer_name]
-                sigs[layer_name] = gdf_live_signature(gdf)
+                sigs[layer_name] = snapshot_gdf_cow_signature(gdf)
         return self._vector_map[layer_name]
 
     def _get_all_map_objects(self, point: Point2D, layer: SemanticMapLayer) -> List[MapObject]:
@@ -638,22 +646,27 @@ class NuPlanMap(AbstractMap):
         if lc_disp is not None and lc_disp[0] is cur_vec:
             cached_mgr = lc_disp[7]
             if cached_mgr is not None:
-                if cur_vec._mgr is cached_mgr and len(cached_mgr.axes[1]) == lc_disp[1]:
+                if (
+                    cur_vec._mgr is cached_mgr
+                    and len(cached_mgr.axes[1]) == lc_disp[1]
+                    and gdf_live_signature(cur_vec) == lc_disp[8]
+                ):
                     return lc_disp
-            elif cur_vec is None or len(cur_vec) == lc_disp[1]:
+            elif cur_vec is None or (len(cur_vec) == lc_disp[1] and gdf_live_signature(cur_vec) == lc_disp[8]):
                 return lc_disp
         lane_connectors_df = self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER)
         cur_vec = self._vector_map.get(self._LANE_CONNECTOR_POLYGON_LAYER)
         if isinstance(lane_connectors_df, _LazyGpkgLayerBase) and hasattr(
             lane_connectors_df, "containing_col_strs_xy"
         ):
-            lc_disp = (cur_vec, 0, 2, lane_connectors_df.containing_col_strs_xy, None, None, None, None)
+            lc_disp = (cur_vec, 0, 2, lane_connectors_df.containing_col_strs_xy, None, None, None, None, None)
             self._fast_lc_dispatch = lc_disp
             return lc_disp
         cpp, cap = get_layer_geos_index(lane_connectors_df)
         if cap is not None:
             lc_str_list = [str(x) for x in fast_get_col_list(lane_connectors_df, "lane_connector_fid")]
             mgr = getattr(cur_vec, "_mgr", None) if cur_vec is not None else None
+            vec_sig = gdf_live_signature(cur_vec) if cur_vec is not None else None
             lc_disp = (
                 cur_vec,
                 len(mgr.axes[1]) if mgr is not None else len(lane_connectors_df),
@@ -663,6 +676,7 @@ class NuPlanMap(AbstractMap):
                 lc_str_list,
                 getattr(cpp, "geos_layer_containing_indices_xy_batch_c", None),
                 mgr,
+                vec_sig,
             )
             self._fast_lc_dispatch = lc_disp
             return lc_disp
