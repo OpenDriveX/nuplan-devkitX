@@ -2690,68 +2690,13 @@ PyObject* py_kinematic_bicycle_propagate_algo_c(PyObject* /*self*/, PyObject* ar
         return nullptr;
     }
 
-    const double ideal_sa = dt * ideal_sr + sa;
-    const double upd_ax = dt / (dt + accel_tc) * (ideal_ax - accel) + accel;
-    const double upd_sa = dt / (dt + steer_tc) * (ideal_sa - sa) + sa;
-    const double upd_sr = (upd_sa - sa) / dt;
-
-    const double ch_cur = std::cos(h);
-    const double sh_cur = std::sin(h);
-    double x_dot = vx * ch_cur;
-    double y_dot = vx * sh_cur;
-    const double tan_sa = (sa == 0.0 && wb != 0.0) ? sa : std::tan(sa);
-    const double yaw_dot = vx * tan_sa / wb;
-
-    if (yaw_dot == 0.0) {
-        x_dot = (x_dot + r) + (-r);
-        y_dot = (y_dot + 0.0) + (-0.0);
-    } else {
-        const double yd_c = std::cos(yaw_dot);
-        const double yd_s = std::sin(yaw_dot);
-        x_dot = (x_dot + r * yd_c) + (-r) * yd_c;
-        y_dot = (y_dot + r * yd_s) + (-r) * yd_s;
-    }
-
-    const double next_x = ra_x + x_dot * dt;
-    const double next_y = ra_y + y_dot * dt;
-    const double nh_raw = h + yaw_dot * dt;
-    if (!std::isfinite(nh_raw)) [[unlikely]] {
+    KinematicBicycleAlgoOut st{};
+    if (!kinematic_bicycle_step_algo_raw(
+            ra_x, ra_y, h, vx, accel, sa, prev_ang_v, ideal_ax, ideal_sr,
+            dt, accel_tc, steer_tc, max_sa, wb, r, st)) [[unlikely]] {
         PyErr_SetString(PyExc_AssertionError, "angle is not finite");
         return nullptr;
     }
-    // Exact Python `(nh_raw - (-pi)) % (2*pi) + (-pi)` semantics!
-    constexpr double kNegPi = -3.14159265358979323846;
-    constexpr double kTwoPiLocal = 6.28318530717958647692;
-    const double diff_pi = nh_raw - kNegPi;
-    double mod_val = std::fmod(diff_pi, kTwoPiLocal);
-    if (mod_val != 0.0) {
-        if ((mod_val < 0.0) != (kTwoPiLocal < 0.0)) {
-            mod_val += kTwoPiLocal;
-        }
-    } else {
-        mod_val = std::copysign(0.0, kTwoPiLocal);
-    }
-    const double next_h = mod_val + kNegPi;
-
-    const double next_vx = vx + upd_ax * dt;
-    double nsa = sa + upd_sr * dt;
-    if (std::isnan(max_sa)) {
-        nsa = max_sa;
-    } else {
-        if (nsa < -max_sa) nsa = -max_sa;
-        if (nsa > max_sa) nsa = max_sa;
-    }
-    const double tan_nsa = (nsa == 0.0 && wb != 0.0) ? nsa : std::tan(nsa);
-    const double next_ang_v = next_vx * tan_nsa / wb;
-    const double ang_a = (next_ang_v - prev_ang_v) / dt;
-
-    const double ch = std::cos(next_h);
-    const double sh = std::sin(next_h);
-    const double cx = next_x + r * ch;
-    const double cy = next_y + r * sh;
-    const double neg_r = -r;
-    const double ra_rt_x = cx + neg_r * ch;
-    const double ra_rt_y = cy + neg_r * sh;
 
     PyObject* w_obj = PyObject_GetAttrString(vp, "width");
     PyObject* l_obj = PyObject_GetAttrString(vp, "length");
@@ -2769,12 +2714,12 @@ PyObject* py_kinematic_bicycle_propagate_algo_c(PyObject* /*self*/, PyObject* ar
         reinterpret_cast<PyTypeObject*>(cls_se2),
         reinterpret_cast<PyTypeObject*>(cls_vec2),
         reinterpret_cast<PyTypeObject*>(cls_tp),
-        cx, cy, next_h,
-        ra_rt_x, ra_rt_y,
-        true, true, next_x, next_y,
+        st.cx, st.cy, st.next_h,
+        st.ra_rt_x, st.ra_rt_y,
+        true, true, st.ra_rt_x, st.ra_rt_y,
         w_obj, l_obj, h_obj, vp, r_obj,
-        next_vx, 0.0, upd_ax, g_ego_ctor.i_zero,
-        next_ang_v, ang_a, upd_sr, nsa,
+        st.next_vx, 0.0, st.upd_ax, g_ego_ctor.i_zero,
+        st.next_ang_v, st.ang_a, st.upd_sr, st.nsa,
         t_obj);
     Py_DECREF(w_obj); Py_DECREF(l_obj); Py_DECREF(h_obj); Py_DECREF(r_obj); Py_DECREF(t_obj);
     return ego;

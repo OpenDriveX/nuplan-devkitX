@@ -14,6 +14,38 @@ from nuplan.planning.training.preprocessing.features.abstract_model_feature impo
 )
 
 
+def _flatten_agent_tensor(
+    data: FeatureDataType, template: FeatureDataType, has_agents: bool, num_frames: int, feat_dim: int
+) -> FeatureDataType:
+    """Flatten agent features from [T, N, D] to [N, T*D]."""
+    if not has_agents:
+        if isinstance(template, torch.Tensor):
+            return torch.empty((0, num_frames * feat_dim), dtype=template.dtype, device=template.device)
+        return np.empty((0, num_frames * feat_dim), dtype=template.dtype)
+    axes = (1, 0) if isinstance(data, torch.Tensor) else (1, 0, 2)
+    return data.transpose(*axes).reshape(data.shape[1], -1)
+
+
+def _compute_agent_corners(widths: FeatureDataType, lengths: FeatureDataType) -> FeatureDataType:
+    """Compute local corner coordinates <N, 4, 3> (x, y, 1) from widths and lengths."""
+    hw = widths / 2.0
+    hl = lengths / 2.0
+    if isinstance(widths, np.ndarray):
+        return np.array(
+            [[[lh, wh, 1.0], [-lh, wh, 1.0], [-lh, -wh, 1.0], [lh, -wh, 1.0]] for wh, lh in zip(hw, hl)]
+        )
+    ones = torch.ones_like(hl)
+    return torch.stack(
+        (
+            torch.stack((hl, hw, ones), dim=-1),
+            torch.stack((-hl, hw, ones), dim=-1),
+            torch.stack((-hl, -hw, ones), dim=-1),
+            torch.stack((hl, -hw, ones), dim=-1),
+        ),
+        dim=-2,
+    )
+
+
 @dataclass
 class Agents(AbstractModelFeature):
     """
@@ -180,22 +212,13 @@ class Agents(AbstractModelFeature):
         :param sample_idx: the sample index of interest
         :return: <FeatureDataType: num_agents, num_frames x 8>] agent feature
         """
-        if self.num_agents_in_sample(sample_idx) == 0:
-            if isinstance(self.ego[sample_idx], torch.Tensor):
-                return torch.empty(
-                    (0, self.num_frames * AgentFeatureIndex.dim()),
-                    dtype=self.ego[sample_idx].dtype,
-                    device=self.ego[sample_idx].device,
-                )
-            else:
-                return np.empty(
-                    (0, self.num_frames * AgentFeatureIndex.dim()),
-                    dtype=self.ego[sample_idx].dtype,
-                )
-
-        data = self.agents[sample_idx]
-        axes = (1, 0) if isinstance(data, torch.Tensor) else (1, 0, 2)
-        return data.transpose(*axes).reshape(data.shape[1], -1)
+        return _flatten_agent_tensor(
+            self.agents[sample_idx],
+            self.ego[sample_idx],
+            self.num_agents_in_sample(sample_idx) > 0,
+            self.num_frames,
+            AgentFeatureIndex.dim(),
+        )
 
     def get_present_ego_in_sample(self, sample_idx: int) -> FeatureDataType:
         """
@@ -251,34 +274,8 @@ class Agents(AbstractModelFeature):
         :param sample_idx: the batch index of interest
         :return: <FeatureDataType: num_agents, 4, 3>. (x, y, 1) positions of all the agents' corners at the sample index
         """
-        widths = self.get_agents_width_in_sample(sample_idx)
-        lengths = self.get_agents_length_in_sample(sample_idx)
-
-        half_widths = widths / 2.0
-        half_lengths = lengths / 2.0
-
-        if isinstance(widths, np.ndarray):
-            return np.array(
-                [
-                    [
-                        [half_length, half_width, 1.0],
-                        [-half_length, half_width, 1.0],
-                        [-half_length, -half_width, 1.0],
-                        [half_length, -half_width, 1.0],
-                    ]
-                    for half_width, half_length in zip(half_widths, half_lengths)
-                ]
-            )
-
-        ones = torch.ones_like(half_lengths)
-        return torch.stack(
-            (
-                torch.stack((half_lengths, half_widths, ones), dim=-1),
-                torch.stack((-half_lengths, half_widths, ones), dim=-1),
-                torch.stack((-half_lengths, -half_widths, ones), dim=-1),
-                torch.stack((half_lengths, -half_widths, ones), dim=-1),
-            ),
-            dim=-2,
+        return _compute_agent_corners(
+            self.get_agents_width_in_sample(sample_idx), self.get_agents_length_in_sample(sample_idx)
         )
 
 

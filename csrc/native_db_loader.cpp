@@ -282,6 +282,78 @@ struct RawLidarPcEntry {
     int64_t timestamp{0};
 };
 
+template <typename RowCb>
+bool lookup_by_token_index_batch(
+    MmapSqliteDb& mdb,
+    uint32_t idx_root,
+    uint32_t tbl_root,
+    const std::vector<Token16>& toks,
+    int max_col,
+    uint64_t col_mask,
+    RowCb&& row_cb,
+    std::vector<uint32_t>* counts_by_uid = nullptr,
+    double* t_idx_done_ms = nullptr,
+    double (*now_fn)() noexcept = nullptr) {
+    std::vector<std::pair<Token16, uint32_t>> keys;
+    keys.reserve(toks.size());
+    for (uint32_t uid = 0; uid < toks.size(); ++uid) keys.emplace_back(toks[uid], uid);
+    std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) noexcept {
+        return a.first.compare_bytes(b.first) < 0;
+    });
+    std::vector<std::pair<int64_t, uint32_t>> jobs;
+    jobs.reserve(counts_by_uid ? (toks.size() * 80U) : toks.size());
+    if (!mdb.lookup_index_blobs_batch(
+            idx_root, keys.data(), keys.size(),
+            [&](int64_t rid, uint32_t uid) {
+                jobs.emplace_back(rid, uid);
+                if (counts_by_uid) ++(*counts_by_uid)[uid];
+            })) {
+        return false;
+    }
+    std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) noexcept {
+        return a.first < b.first;
+    });
+    if (t_idx_done_ms && now_fn) *t_idx_done_ms = now_fn();
+    return mdb.lookup_table_rowids_batch(
+        tbl_root, jobs.data(), jobs.size(), std::forward<RowCb>(row_cb), max_col, col_mask);
+}
+
+inline void append_sqlite3_boxes(
+    sqlite3_stmt* st_bx, const uint8_t* lpb, uint32_t lpblen, std::vector<NativeBoxObj>& out) {
+    sqlite3_reset(st_bx);
+    sqlite3_bind_blob(st_bx, 1, lpb, static_cast<int>(lpblen), SQLITE_STATIC);
+    while (sqlite3_step(st_bx) == SQLITE_ROW) {
+        const void* trp = sqlite3_column_blob(st_bx, 0);
+        const unsigned char* ctxt = sqlite3_column_text(st_bx, 9);
+        Token16 ttok{};
+        if (!trp || !Token16::try_from_blob(trp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 0)), ttok) || !ctxt) continue;
+        NativeObjType ot{};
+        if (!parse_category_type(reinterpret_cast<const char*>(ctxt), ot)) continue;
+        NativeBoxObj b{};
+        b.track_lo = ttok.lo;
+        b.track_hi = ttok.hi;
+        b.track_nbytes = ttok.nbytes;
+        const void* btp = sqlite3_column_blob(st_bx, 10);
+        Token16 btok{};
+        if (btp && Token16::try_from_blob(btp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 10)), btok)) {
+            b.box_lo = btok.lo;
+            b.box_hi = btok.hi;
+            b.box_nbytes = btok.nbytes;
+        }
+        b.cx = sqlite3_column_double(st_bx, 1);
+        b.cy = sqlite3_column_double(st_bx, 2);
+        b.yaw = sqlite3_column_double(st_bx, 3);
+        b.width = sqlite3_column_double(st_bx, 4);
+        b.length = sqlite3_column_double(st_bx, 5);
+        b.height = sqlite3_column_double(st_bx, 6);
+        b.vx = sqlite3_column_double(st_bx, 7);
+        b.vy = sqlite3_column_double(st_bx, 8);
+        b.type = ot;
+        b.is_agent = is_agent_obj_type(ot);
+        out.push_back(b);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fast Path: MmapSqliteDb zero-copy B-tree loader
 // ---------------------------------------------------------------------------
@@ -755,28 +827,9 @@ bool load_native_db_group_mmap(
             r.valid = true;
         };
         if (ep_idx_root != 0 && needed_ep_toks.size() < 4096U) {
-            std::vector<std::pair<Token16, uint32_t>> ep_keys;
-            ep_keys.reserve(needed_ep_toks.size());
-            for (uint32_t uid = 0; uid < needed_ep_toks.size(); ++uid) {
-                ep_keys.emplace_back(needed_ep_toks[uid], uid);
-            }
-            std::sort(ep_keys.begin(), ep_keys.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first.compare_bytes(b.first) < 0;
-            });
-            std::vector<std::pair<int64_t, uint32_t>> ep_jobs;
-            ep_jobs.reserve(needed_ep_toks.size());
-            if (!mdb.lookup_index_blobs_batch(
-                    ep_idx_root, ep_keys.data(), ep_keys.size(),
-                    [&](int64_t rid, uint32_t uid) { ep_jobs.emplace_back(rid, uid); })) {
-                return false;
-            }
-            std::sort(ep_jobs.begin(), ep_jobs.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first < b.first;
-            });
-            if (!mdb.lookup_table_rowids_batch(
-                    t_ep->rootpage, ep_jobs.data(), ep_jobs.size(),
-                    [&](int64_t, uint32_t uid, const SqliteCellVal* cols, int ncols) { fill_ep(uid, cols, ncols); },
-                    mc)) {
+            if (!lookup_by_token_index_batch(
+                    mdb, ep_idx_root, t_ep->rootpage, needed_ep_toks, mc, UINT64_MAX,
+                    [&](int64_t, uint32_t uid, const SqliteCellVal* cols, int ncols) { fill_ep(uid, cols, ncols); })) {
                 return false;
             }
         } else {
@@ -1011,32 +1064,7 @@ bool load_native_db_group_mmap(
             boxes_by_ulp[uid].push_back(b);
         };
         if (box_idx_root != 0) {
-            std::vector<std::pair<Token16, uint32_t>> lp_keys;
-            lp_keys.reserve(n_ulp);
-            for (uint32_t uid = 0; uid < n_ulp; ++uid) {
-                lp_keys.emplace_back(needed_lp_toks[uid], uid);
-            }
-            std::sort(lp_keys.begin(), lp_keys.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first.compare_bytes(b.first) < 0;
-            });
-            std::vector<std::pair<int64_t, uint32_t>> box_jobs;
-            box_jobs.reserve(n_ulp * 80U);
             std::vector<uint32_t> counts_by_ulp(n_ulp, 0U);
-            if (!mdb.lookup_index_blobs_batch(
-                    box_idx_root, lp_keys.data(), lp_keys.size(),
-                    [&](int64_t rid, uint32_t uid) {
-                        box_jobs.emplace_back(rid, uid);
-                        ++counts_by_ulp[uid];
-                    })) {
-                return false;
-            }
-            for (uint32_t uid = 0; uid < n_ulp; ++uid) {
-                boxes_by_ulp[uid].reserve(counts_by_ulp[uid]);
-            }
-            std::sort(box_jobs.begin(), box_jobs.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first < b.first;
-            });
-            if (prof2) t_box_idx_done = now_ms();
             uint64_t box_col_mask = 0ULL;
             auto mark_col = [&](int c) noexcept {
                 if (c >= 0 && c < 64) box_col_mask |= (1ULL << c);
@@ -1051,10 +1079,11 @@ bool load_native_db_group_mmap(
             mark_col(c_h);
             mark_col(c_vx);
             mark_col(c_vy);
-            if (!mdb.lookup_table_rowids_batch(
-                    t_box->rootpage, box_jobs.data(), box_jobs.size(),
+            // Pre-reserve after index lookup isn't available before rowids_batch, so pass counts_by_ulp for stats.
+            if (!lookup_by_token_index_batch(
+                    mdb, box_idx_root, t_box->rootpage, needed_lp_toks, mc, box_col_mask,
                     [&](int64_t, uint32_t uid, const SqliteCellVal* cols, int ncols) { parse_box_row(uid, cols, ncols); },
-                    mc, box_col_mask)) {
+                    &counts_by_ulp, prof2 ? &t_box_idx_done : nullptr, now_ms)) {
                 return false;
             }
         } else {
@@ -1075,37 +1104,16 @@ bool load_native_db_group_mmap(
             }
         }
         if (lazy_track_lookup && !pending_track_toks.empty()) {
-            std::vector<std::pair<Token16, uint32_t>> tr_keys;
-            tr_keys.reserve(pending_track_toks.size());
-            for (uint32_t i = 0; i < pending_track_toks.size(); ++i) {
-                tr_keys.emplace_back(pending_track_toks[i], i);
-            }
-            std::sort(tr_keys.begin(), tr_keys.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first.compare_bytes(b.first) < 0;
-            });
-            std::vector<std::pair<int64_t, uint32_t>> tr_jobs;
-            tr_jobs.reserve(tr_keys.size());
-            if (!mdb.lookup_index_blobs_batch(
-                    track_idx_root, tr_keys.data(), tr_keys.size(),
-                    [&](int64_t rid, uint32_t ti) { tr_jobs.emplace_back(rid, ti); })) {
-                return false;
-            }
-            std::sort(tr_jobs.begin(), tr_jobs.end(), [](const auto& a, const auto& b) noexcept {
-                return a.first < b.first;
-            });
             std::vector<int8_t> resolved_types(pending_track_toks.size(), -1);
-            if (!mdb.lookup_table_rowids_batch(
-                    t_track->rootpage, tr_jobs.data(), tr_jobs.size(),
+            if (!lookup_by_token_index_batch(
+                    mdb, track_idx_root, t_track->rootpage, pending_track_toks, mc_track, UINT64_MAX,
                     [&](int64_t, uint32_t ti, const SqliteCellVal* tcols, int tncols) {
                         if (tncols <= mc_track || tcols[c_track_cat].kind != SqliteCellVal::Kind::Blob) return;
                         Token16 ctok{};
                         if (Token16::try_from_blob(tcols[c_track_cat].ptr, tcols[c_track_cat].len, ctok)) {
-                            if (const int8_t* ot = cat_to_type.find(ctok)) {
-                                resolved_types[ti] = *ot;
-                            }
+                            if (const int8_t* ot = cat_to_type.find(ctok)) resolved_types[ti] = *ot;
                         }
-                    },
-                    mc_track)) {
+                    })) {
                 return false;
             }
             for (uint32_t i = 0; i < pending_track_toks.size(); ++i) {
@@ -1416,38 +1424,7 @@ bool load_native_db_group_sqlite3(
             }
 
             d.obj_offsets[fi] = static_cast<uint32_t>(d.objs.size());
-            sqlite3_reset(st_bx);
-            sqlite3_bind_blob(st_bx, 1, lpb, static_cast<int>(lpblen), SQLITE_STATIC);
-            while (sqlite3_step(st_bx) == SQLITE_ROW) {
-                const void* trp = sqlite3_column_blob(st_bx, 0);
-                const unsigned char* ctxt = sqlite3_column_text(st_bx, 9);
-                Token16 ttok{};
-                if (!trp || !Token16::try_from_blob(trp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 0)), ttok) || !ctxt) continue;
-                NativeObjType ot{};
-                if (!parse_category_type(reinterpret_cast<const char*>(ctxt), ot)) continue;
-                NativeBoxObj b{};
-                b.track_lo = ttok.lo;
-                b.track_hi = ttok.hi;
-                b.track_nbytes = ttok.nbytes;
-                const void* btp = sqlite3_column_blob(st_bx, 10);
-                Token16 btok{};
-                if (btp && Token16::try_from_blob(btp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 10)), btok)) {
-                    b.box_lo = btok.lo;
-                    b.box_hi = btok.hi;
-                    b.box_nbytes = btok.nbytes;
-                }
-                b.cx = sqlite3_column_double(st_bx, 1);
-                b.cy = sqlite3_column_double(st_bx, 2);
-                b.yaw = sqlite3_column_double(st_bx, 3);
-                b.width = sqlite3_column_double(st_bx, 4);
-                b.length = sqlite3_column_double(st_bx, 5);
-                b.height = sqlite3_column_double(st_bx, 6);
-                b.vx = sqlite3_column_double(st_bx, 7);
-                b.vy = sqlite3_column_double(st_bx, 8);
-                b.type = ot;
-                b.is_agent = is_agent_obj_type(ot);
-                d.objs.push_back(b);
-            }
+            append_sqlite3_boxes(st_bx, lpb, lpblen, d.objs);
         }
         d.tl_offsets[nf] = static_cast<uint32_t>(d.tl_entries.size());
         d.obj_offsets[nf] = static_cast<uint32_t>(d.objs.size());
@@ -1472,38 +1449,7 @@ bool load_native_db_group_sqlite3(
             uint8_t lpb[16];
             const uint32_t lpblen = lp.token.to_bytes(lpb);
             d.past_obj_offsets[pi] = static_cast<uint32_t>(d.past_objs.size());
-            sqlite3_reset(st_bx);
-            sqlite3_bind_blob(st_bx, 1, lpb, static_cast<int>(lpblen), SQLITE_STATIC);
-            while (sqlite3_step(st_bx) == SQLITE_ROW) {
-                const void* trp = sqlite3_column_blob(st_bx, 0);
-                const unsigned char* ctxt = sqlite3_column_text(st_bx, 9);
-                Token16 ttok{};
-                if (!trp || !Token16::try_from_blob(trp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 0)), ttok) || !ctxt) continue;
-                NativeObjType ot{};
-                if (!parse_category_type(reinterpret_cast<const char*>(ctxt), ot)) continue;
-                NativeBoxObj b{};
-                b.track_lo = ttok.lo;
-                b.track_hi = ttok.hi;
-                b.track_nbytes = ttok.nbytes;
-                const void* btp = sqlite3_column_blob(st_bx, 10);
-                Token16 btok{};
-                if (btp && Token16::try_from_blob(btp, static_cast<uint32_t>(sqlite3_column_bytes(st_bx, 10)), btok)) {
-                    b.box_lo = btok.lo;
-                    b.box_hi = btok.hi;
-                    b.box_nbytes = btok.nbytes;
-                }
-                b.cx = sqlite3_column_double(st_bx, 1);
-                b.cy = sqlite3_column_double(st_bx, 2);
-                b.yaw = sqlite3_column_double(st_bx, 3);
-                b.width = sqlite3_column_double(st_bx, 4);
-                b.length = sqlite3_column_double(st_bx, 5);
-                b.height = sqlite3_column_double(st_bx, 6);
-                b.vx = sqlite3_column_double(st_bx, 7);
-                b.vy = sqlite3_column_double(st_bx, 8);
-                b.type = ot;
-                b.is_agent = is_agent_obj_type(ot);
-                d.past_objs.push_back(b);
-            }
+            append_sqlite3_boxes(st_bx, lpb, lpblen, d.past_objs);
         }
         d.past_obj_offsets[np] = static_cast<uint32_t>(d.past_objs.size());
     }

@@ -39,13 +39,6 @@ from nuplan.common.utils.seed import seed_everything
 
 logger = logging.getLogger(__name__)
 
-_TRACKIO_DIR_MODULES = (
-    "trackio",
-    "trackio.utils",
-    "trackio.sqlite_storage",
-    "trackio.bucket_storage",
-    "trackio.registry_bucket",
-)
 _BLOCKED_TRACKIO_REMOTE_ENV_VARS = (
     "TRACKIO_SPACE_ID",
     "TRACKIO_BUCKET_ID",
@@ -53,19 +46,12 @@ _BLOCKED_TRACKIO_REMOTE_ENV_VARS = (
     "TRACKIO_DATASET_ID",
     "TRACKIO_WEBHOOK_URL",
 )
-_BLOCKED_TRACKIO_REMOTE_KWARGS = (
-    "space_id",
-    "bucket_id",
-    "server_url",
-    "dataset_id",
-    "webhook_url",
-)
+_BLOCKED_TRACKIO_REMOTE_KWARGS = ("space_id", "bucket_id", "server_url", "dataset_id", "webhook_url")
 _ACTIVE_MANAGED_TRACKIO_DIR: Optional[str] = None
 
 
 def _sanitize_trackio_name(name: str, default: str) -> str:
-    cleaned = re.sub(r"[^0-9a-zA-Z._-]+", "_", str(name)).strip("._-")
-    return cleaned or default
+    return re.sub(r"[^0-9a-zA-Z._-]+", "_", str(name)).strip("._-") or default
 
 
 def _sanitize_scalar(value: Any) -> Optional[Union[int, float]]:
@@ -76,9 +62,7 @@ def _sanitize_scalar(value: Any) -> Optional[Union[int, float]]:
             return None
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, (int, float)):
-        return value
-    return None
+    return value if isinstance(value, (int, float)) else None
 
 
 def _sanitize_trackio_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -100,28 +84,13 @@ def _sanitize_trackio_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]
 
 def _set_trackio_module_dirs(target_dir: Path) -> None:
     """Sync cached ``TRACKIO_DIR`` / ``MEDIA_DIR`` / ``ARTIFACTS_DIR`` constants across all loaded trackio modules."""
-    media_dir = target_dir / "media"
-    artifacts_dir = target_dir / "artifacts"
-    seen: set[str] = set()
-    for mod_name in _TRACKIO_DIR_MODULES:
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            seen.add(mod_name)
-            if hasattr(mod, "TRACKIO_DIR"):
-                setattr(mod, "TRACKIO_DIR", target_dir)
-            if hasattr(mod, "MEDIA_DIR"):
-                setattr(mod, "MEDIA_DIR", media_dir)
-            if hasattr(mod, "ARTIFACTS_DIR"):
-                setattr(mod, "ARTIFACTS_DIR", artifacts_dir)
+    dirs = {"TRACKIO_DIR": target_dir, "MEDIA_DIR": target_dir / "media", "ARTIFACTS_DIR": target_dir / "artifacts"}
     for mod_name, mod in list(sys.modules.items()):
-        if mod is None or mod_name in seen or (mod_name != "trackio" and not mod_name.startswith("trackio.")):
+        if mod is None or (mod_name != "trackio" and not mod_name.startswith("trackio.")):
             continue
-        if hasattr(mod, "TRACKIO_DIR"):
-            setattr(mod, "TRACKIO_DIR", target_dir)
-        if hasattr(mod, "MEDIA_DIR"):
-            setattr(mod, "MEDIA_DIR", media_dir)
-        if hasattr(mod, "ARTIFACTS_DIR"):
-            setattr(mod, "ARTIFACTS_DIR", artifacts_dir)
+        for attr, val in dirs.items():
+            if hasattr(mod, attr):
+                setattr(mod, attr, val)
 
 
 def _strip_blocked_trackio_remote_env_vars() -> None:
@@ -144,25 +113,25 @@ def sync_trackio_dir(target_dir: Union[str, Path]) -> Path:
     return resolved
 
 
+def _torch_dist() -> Any:
+    dist = getattr(torch, "distributed", None) if torch is not None else None
+    return dist if (dist is not None and dist.is_available() and dist.is_initialized()) else None
+
+
 def _is_rank_zero(rank: Optional[int] = None) -> bool:
     if rank is not None:
         return int(rank) == 0
-    if torch is not None:
-        dist = getattr(torch, "distributed", None)
-        if dist is not None and dist.is_available() and dist.is_initialized():
-            return int(dist.get_rank()) == 0
-    env_rank = os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))
+    if (dist := _torch_dist()) is not None:
+        return int(dist.get_rank()) == 0
     try:
-        return int(env_rank) == 0
+        return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))) == 0
     except ValueError:
         return True
 
 
 def _is_distributed_runtime() -> bool:
-    if torch is not None:
-        dist = getattr(torch, "distributed", None)
-        if dist is not None and dist.is_available() and dist.is_initialized():
-            return int(dist.get_world_size()) > 1
+    if (dist := _torch_dist()) is not None:
+        return int(dist.get_world_size()) > 1
     try:
         return int(os.environ.get("WORLD_SIZE", "1")) > 1
     except ValueError:
@@ -594,59 +563,27 @@ class LightningDataModule:
 class Callback:
     """Base training callback with default no-op lifecycle hooks."""
 
-    def on_init_start(self, trainer: Trainer) -> None:
+    def _noop(self, *args: Any, **kwargs: Any) -> None:
         pass
 
-    def on_init_end(self, trainer: Trainer) -> None:
-        pass
-
-    def on_before_accelerator_backend_setup(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_fit_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_train_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule, unused: Any = None) -> None:
-        pass
-
-    def on_batch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_validation_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_validation_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_validation_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_validation_epoch_end(self, trainer: Trainer, pl_module: LightningModule, unused: Any = None) -> None:
-        pass
-
-    def on_test_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_test_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_test_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        pass
-
-    def on_test_epoch_end(self, trainer: Trainer, pl_module: LightningModule, unused: Any = None) -> None:
-        pass
+    on_init_start = _noop
+    on_init_end = _noop
+    on_before_accelerator_backend_setup = _noop
+    on_fit_start = _noop
+    on_fit_end = _noop
+    on_epoch_start = _noop
+    on_epoch_end = _noop
+    on_train_epoch_start = _noop
+    on_train_epoch_end = _noop
+    on_batch_end = _noop
+    on_validation_start = _noop
+    on_validation_end = _noop
+    on_validation_epoch_start = _noop
+    on_validation_epoch_end = _noop
+    on_test_start = _noop
+    on_test_end = _noop
+    on_test_epoch_start = _noop
+    on_test_epoch_end = _noop
 
 
 class ModelCheckpoint(Callback):
@@ -1396,22 +1333,15 @@ class Trainer:
         on_step: Optional[bool] = None,
         on_epoch: Optional[bool] = None,
     ) -> None:
-        if self._eval_stage is not None:
-            use_epoch = True if on_epoch is None else bool(on_epoch)
-            use_step = False if on_step is None else bool(on_step)
-            if use_epoch:
-                prev_sum, prev_cnt = self._epoch_metric_sums.get(name, (0.0, 0))
-                self._epoch_metric_sums[name] = (prev_sum + value, prev_cnt + 1)
-            if use_step or not use_epoch:
-                self._commit_metric(name, value)
-        else:
-            use_step = True if on_step is None else bool(on_step)
-            use_epoch = False if on_epoch is None else bool(on_epoch)
-            if use_epoch:
-                prev_sum, prev_cnt = self._train_epoch_metric_sums.get(name, (0.0, 0))
-                self._train_epoch_metric_sums[name] = (prev_sum + value, prev_cnt + 1)
-            if use_step or not use_epoch:
-                self._commit_metric(name, value)
+        is_eval = self._eval_stage is not None
+        use_epoch = (is_eval if on_epoch is None else bool(on_epoch))
+        use_step = ((not is_eval) if on_step is None else bool(on_step))
+        if use_epoch:
+            acc = self._epoch_metric_sums if is_eval else self._train_epoch_metric_sums
+            prev_sum, prev_cnt = acc.get(name, (0.0, 0))
+            acc[name] = (prev_sum + value, prev_cnt + 1)
+        if use_step or not use_epoch:
+            self._commit_metric(name, value)
 
     def _flush_metric_accumulator(self, acc: Dict[str, Tuple[float, int]]) -> None:
         batched: Dict[str, float] = {}
@@ -1787,17 +1717,7 @@ class Trainer:
                 for opt in self.optimizers:
                     opt.zero_grad(set_to_none=True)
 
-                if accel is not None:
-                    self._fit_epoch_accelerate(
-                        accel,
-                        model,
-                        self._prepared_model,
-                        train_loader,
-                        train_limit,
-                        datamodule,
-                    )
-                else:
-                    self._fit_epoch_native(model, train_loader, train_limit, datamodule)
+                self._fit_epoch(model, train_loader, train_limit, datamodule, accel)
 
                 self._flush_metric_accumulator(self._train_epoch_metric_sums)
                 self._fire("on_train_epoch_end", model)
@@ -1820,41 +1740,74 @@ class Trainer:
             finally:
                 self._finalize_accelerator()
 
-    def _fit_epoch_accelerate(
+    def _transfer_batch(self, batch: Any, datamodule: Optional[LightningDataModule]) -> Any:
+        return datamodule.transfer_batch_to_device(batch, self.device) if datamodule is not None else _move_to_device(batch, self.device)
+
+    def _optimizer_step(self, model_for_clip: Any, accel: Any) -> None:
+        optimizer_stepped = True
+        if accel is not None:
+            self._clip_gradients(model_for_clip)
+            for opt in self.optimizers:
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+            optimizer_stepped = not accel.optimizer_step_was_skipped
+        elif self._grad_scaler is not None:
+            scale_before = self._grad_scaler.get_scale()
+            if self.gradient_clip_val > 0.0:
+                for opt in self.optimizers:
+                    self._grad_scaler.unscale_(opt)
+                self._clip_gradients(model_for_clip)
+            for opt in self.optimizers:
+                self._grad_scaler.step(opt)
+                opt.zero_grad(set_to_none=True)
+            self._grad_scaler.update()
+            optimizer_stepped = self._grad_scaler.get_scale() >= scale_before
+        else:
+            self._clip_gradients(model_for_clip)
+            for opt in self.optimizers:
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+        if optimizer_stepped:
+            self._step_schedulers("step", self.global_step + 1)
+
+    def _fit_epoch(
         self,
-        accel: Any,
         model: LightningModule,
-        prepared_model: Any,
         train_loader: Iterable[Any],
         train_limit: Optional[int],
         datamodule: Optional[LightningDataModule],
+        accel: Any = None,
     ) -> None:
         pending_grads = False
+        clip_target = self._prepared_model if accel is not None else model
         for batch_idx, batch in self._iter_limited(train_loader, train_limit):
             self._pending_step_metrics.clear()
             self._batching_step_metrics = True
             stepped = False
             try:
-                batch_dev = (
-                    datamodule.transfer_batch_to_device(batch, self.device)
-                    if datamodule is not None
-                    else _move_to_device(batch, self.device)
-                )
-                with accel.accumulate(prepared_model):
-                    with accel.autocast():
-                        if self._accelerate_uses_adapter:
-                            loss = prepared_model(batch_dev, batch_idx, _nuplan_stage="train")
-                        else:
-                            loss = model.training_step(batch_dev, batch_idx)
-                    accel.backward(loss)
+                batch_dev = self._transfer_batch(batch, datamodule)
+                if accel is not None:
+                    with accel.accumulate(self._prepared_model):
+                        with accel.autocast():
+                            loss = self._prepared_model(batch_dev, batch_idx, _nuplan_stage="train") if self._accelerate_uses_adapter else model.training_step(batch_dev, batch_idx)
+                        accel.backward(loss)
+                        pending_grads = True
+                        if accel.sync_gradients:
+                            self._optimizer_step(clip_target, accel)
+                            stepped = True
+                            pending_grads = False
+                else:
+                    with self._autocast_ctx():
+                        loss = model.training_step(batch_dev, batch_idx)
+                        if self.accumulate_grad_batches > 1:
+                            loss = loss / float(self.accumulate_grad_batches)
+                    if self._grad_scaler is not None:
+                        self._grad_scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
                     pending_grads = True
-                    if accel.sync_gradients:
-                        self._clip_gradients(prepared_model)
-                        for opt in self.optimizers:
-                            opt.step()
-                            opt.zero_grad(set_to_none=True)
-                        if not accel.optimizer_step_was_skipped:
-                            self._step_schedulers("step", self.global_step + 1)
+                    if (batch_idx + 1) % self.accumulate_grad_batches == 0:
+                        self._optimizer_step(clip_target, None)
                         stepped = True
                         pending_grads = False
                 self._fire("on_batch_end", model)
@@ -1865,91 +1818,7 @@ class Trainer:
                 self.global_step += 1
 
         if pending_grads:
-            self._clip_gradients(prepared_model)
-            for opt in self.optimizers:
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-            if not accel.optimizer_step_was_skipped:
-                self._step_schedulers("step", self.global_step + 1)
-            self.global_step += 1
-
-    def _fit_epoch_native(
-        self,
-        model: LightningModule,
-        train_loader: Iterable[Any],
-        train_limit: Optional[int],
-        datamodule: Optional[LightningDataModule],
-    ) -> None:
-        pending_grads = False
-        for batch_idx, batch in self._iter_limited(train_loader, train_limit):
-            self._pending_step_metrics.clear()
-            self._batching_step_metrics = True
-            try:
-                batch_dev = (
-                    datamodule.transfer_batch_to_device(batch, self.device)
-                    if datamodule is not None
-                    else _move_to_device(batch, self.device)
-                )
-                with self._autocast_ctx():
-                    loss = model.training_step(batch_dev, batch_idx)
-                    if self.accumulate_grad_batches > 1:
-                        loss = loss / float(self.accumulate_grad_batches)
-                if self._grad_scaler is not None:
-                    self._grad_scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-                pending_grads = True
-
-                stepped = False
-                if (batch_idx + 1) % self.accumulate_grad_batches == 0:
-                    optimizer_stepped = True
-                    if self._grad_scaler is not None:
-                        scale_before = self._grad_scaler.get_scale()
-                        if self.gradient_clip_val > 0.0:
-                            for opt in self.optimizers:
-                                self._grad_scaler.unscale_(opt)
-                            self._clip_gradients(model)
-                        for opt in self.optimizers:
-                            self._grad_scaler.step(opt)
-                            opt.zero_grad(set_to_none=True)
-                        self._grad_scaler.update()
-                        optimizer_stepped = self._grad_scaler.get_scale() >= scale_before
-                    else:
-                        self._clip_gradients(model)
-                        for opt in self.optimizers:
-                            opt.step()
-                            opt.zero_grad(set_to_none=True)
-                    if optimizer_stepped:
-                        self._step_schedulers("step", self.global_step + 1)
-                    stepped = True
-                    pending_grads = False
-                self._fire("on_batch_end", model)
-            finally:
-                self._batching_step_metrics = False
-                self._flush_step_metrics()
-            if stepped:
-                self.global_step += 1
-
-        if pending_grads:
-            optimizer_stepped = True
-            if self._grad_scaler is not None:
-                scale_before = self._grad_scaler.get_scale()
-                if self.gradient_clip_val > 0.0:
-                    for opt in self.optimizers:
-                        self._grad_scaler.unscale_(opt)
-                    self._clip_gradients(model)
-                for opt in self.optimizers:
-                    self._grad_scaler.step(opt)
-                    opt.zero_grad(set_to_none=True)
-                self._grad_scaler.update()
-                optimizer_stepped = self._grad_scaler.get_scale() >= scale_before
-            else:
-                self._clip_gradients(model)
-                for opt in self.optimizers:
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
-            if optimizer_stepped:
-                self._step_schedulers("step", self.global_step + 1)
+            self._optimizer_step(clip_target, accel)
             self.global_step += 1
 
     def _run_eval_loop(
@@ -1973,11 +1842,7 @@ class Trainer:
         try:
             with torch.no_grad():
                 for batch_idx, batch in self._iter_limited(loader, limit):
-                    batch_dev = (
-                        datamodule.transfer_batch_to_device(batch, self.device)
-                        if datamodule is not None
-                        else _move_to_device(batch, self.device)
-                    )
+                    batch_dev = self._transfer_batch(batch, datamodule)
                     with self._autocast_ctx():
                         step_fn(batch_dev, batch_idx)
         finally:
@@ -1987,40 +1852,53 @@ class Trainer:
         self._fire("on_validation_end" if is_val else "on_test_end", model)
         return [dict(self.callback_metrics)]
 
-    def validate(
+    def _run_standalone_eval(
         self,
         model: LightningModule,
-        dataloaders: Optional[Iterable[Any]] = None,
-        datamodule: Optional[LightningDataModule] = None,
+        dataloaders: Optional[Iterable[Any]],
+        datamodule: Optional[LightningDataModule],
+        stage: str,
     ) -> List[Dict[str, float]]:
         self._model = model
         model.trainer = self
         self.datamodule = datamodule
-        val_status = "success"
+        status = "success"
         owned_accel = False
         if self.use_accelerate and self.accelerator is None:
             self._create_accelerator()
             owned_accel = True
         try:
             if datamodule is not None:
-                datamodule.setup(stage="fit")
-                loader = datamodule.val_dataloader()
+                datamodule.setup(stage="fit" if stage == "val" else "test")
+                loader = datamodule.val_dataloader() if stage == "val" else datamodule.test_dataloader()
             else:
                 loader = dataloaders
-            assert loader is not None, "dataloaders or datamodule must be provided to Trainer.validate()"
+            method = "validate" if stage == "val" else "test"
+            assert loader is not None, f"dataloaders or datamodule must be provided to Trainer.{method}()"
             model.to(self.device)
             if self.accelerator is not None and isinstance(loader, torch.utils.data.DataLoader):
                 loader = self.accelerator.prepare_data_loader(loader)
-            return self._run_eval_loop(model, loader, datamodule, stage="val")
+            res = self._run_eval_loop(model, loader, datamodule, stage=stage)
+            if stage == "test" and datamodule is not None:
+                datamodule.teardown(stage="test")
+            return res
         except Exception:
-            val_status = "failed"
+            status = "failed"
             raise
         finally:
             try:
-                self._finalize_loggers(status=val_status)
+                self._finalize_loggers(status=status)
             finally:
                 if owned_accel:
                     self._finalize_accelerator()
+
+    def validate(
+        self,
+        model: LightningModule,
+        dataloaders: Optional[Iterable[Any]] = None,
+        datamodule: Optional[LightningDataModule] = None,
+    ) -> List[Dict[str, float]]:
+        return self._run_standalone_eval(model, dataloaders, datamodule, stage="val")
 
     def test(
         self,
@@ -2028,37 +1906,7 @@ class Trainer:
         dataloaders: Optional[Iterable[Any]] = None,
         datamodule: Optional[LightningDataModule] = None,
     ) -> List[Dict[str, float]]:
-        self._model = model
-        model.trainer = self
-        self.datamodule = datamodule
-        test_status = "success"
-        owned_accel = False
-        if self.use_accelerate and self.accelerator is None:
-            self._create_accelerator()
-            owned_accel = True
-        try:
-            if datamodule is not None:
-                datamodule.setup(stage="test")
-                loader = datamodule.test_dataloader()
-            else:
-                loader = dataloaders
-            assert loader is not None, "dataloaders or datamodule must be provided to Trainer.test()"
-            model.to(self.device)
-            if self.accelerator is not None and isinstance(loader, torch.utils.data.DataLoader):
-                loader = self.accelerator.prepare_data_loader(loader)
-            res = self._run_eval_loop(model, loader, datamodule, stage="test")
-            if datamodule is not None:
-                datamodule.teardown(stage="test")
-            return res
-        except Exception:
-            test_status = "failed"
-            raise
-        finally:
-            try:
-                self._finalize_loggers(status=test_status)
-            finally:
-                if owned_accel:
-                    self._finalize_accelerator()
+        return self._run_standalone_eval(model, dataloaders, datamodule, stage="test")
 
 
 callbacks = SimpleNamespace(

@@ -427,22 +427,34 @@ def open_cached_ro_connection(db_file: str) -> Optional[sqlite3.Connection]:
     return guard.conn if guard is not None else None
 
 
+_SENTINEL_UNHANDLED = object()
+
+
+def _run_ro_cursor(db_file: str, query_text: str, query_parameters: Any, row_factory: Any, fn: Any) -> Any:
+    for _ in range(3):
+        guard = _open_cached_ro_guarded(db_file)
+        if guard is None:
+            return _SENTINEL_UNHANDLED
+        with guard.lock:
+            if guard._closed:
+                continue
+            cursor = guard.conn.cursor()
+            if row_factory is not None:
+                cursor.row_factory = row_factory
+            try:
+                cursor.execute(query_text, query_parameters)
+                return fn(cursor)
+            finally:
+                cursor.close()
+    return _SENTINEL_UNHANDLED
+
+
 def execute_many_tuples(query_text: str, query_parameters: Any, db_file: str) -> List[Tuple[Any, ...]]:
     """Read-only fetchall returning raw tuples using the cached connection when fast mode is active."""
     if is_fast_enabled():
-        for _ in range(3):
-            guard = _open_cached_ro_guarded(db_file)
-            if guard is None:
-                break
-            with guard.lock:
-                if guard._closed:
-                    continue
-                cursor = guard.conn.cursor()
-                try:
-                    cursor.execute(query_text, query_parameters)
-                    return cursor.fetchall()
-                finally:
-                    cursor.close()
+        res = _run_ro_cursor(db_file, query_text, query_parameters, None, lambda c: c.fetchall())
+        if res is not _SENTINEL_UNHANDLED:
+            return res  # type: ignore[no-any-return]
     connection = sqlite3.connect(db_file)
     cursor = connection.cursor()
     try:
@@ -457,22 +469,10 @@ def fast_execute_many(
     query_text: str, query_parameters: Any, db_file: str
 ) -> Optional[Generator[sqlite3.Row, None, None]]:
     """Run ``execute_many`` via the cached read-only connection, or return ``None`` to fall back."""
-    for _ in range(3):
-        guard = _open_cached_ro_guarded(db_file)
-        if guard is None:
-            return None
-        with guard.lock:
-            if guard._closed:
-                continue
-            cursor = guard.conn.cursor()
-            cursor.row_factory = sqlite3.Row
-            try:
-                cursor.execute(query_text, query_parameters)
-                rows = cursor.fetchall()
-            finally:
-                cursor.close()
-            return (row for row in rows)
-    return None
+    rows = _run_ro_cursor(db_file, query_text, query_parameters, sqlite3.Row, lambda c: c.fetchall())
+    if rows is _SENTINEL_UNHANDLED:
+        return None
+    return (row for row in rows)
 
 
 def fast_execute_one(query_text: str, query_parameters: Any, db_file: str) -> Tuple[bool, Optional[sqlite3.Row]]:
@@ -480,24 +480,16 @@ def fast_execute_one(query_text: str, query_parameters: Any, db_file: str) -> Tu
 
     Returns ``(handled, row)`` where ``handled=False`` signals the caller to fall back to vanilla connect.
     """
-    for _ in range(3):
-        guard = _open_cached_ro_guarded(db_file)
-        if guard is None:
-            return False, None
-        with guard.lock:
-            if guard._closed:
-                continue
-            cursor = guard.conn.cursor()
-            cursor.row_factory = sqlite3.Row
-            try:
-                cursor.execute(query_text, query_parameters)
-                result: Optional[sqlite3.Row] = cursor.fetchone()
-                if result is not None and cursor.fetchone() is not None:
-                    raise RuntimeError("execute_one query returned multiple rows.")
-                return True, result
-            finally:
-                cursor.close()
-    return False, None
+    def _fetch_one(c: sqlite3.Cursor) -> Optional[sqlite3.Row]:
+        result: Optional[sqlite3.Row] = c.fetchone()
+        if result is not None and c.fetchone() is not None:
+            raise RuntimeError("execute_one query returned multiple rows.")
+        return result
+
+    row = _run_ro_cursor(db_file, query_text, query_parameters, sqlite3.Row, _fetch_one)
+    if row is _SENTINEL_UNHANDLED:
+        return False, None
+    return True, row
 
 
 def get_allowed_categories_for_types(allowed_types: Iterable[TrackedObjectType]) -> FrozenSet[str]:
@@ -1114,6 +1106,16 @@ def materialize_tracked_objects_from_store(
     )
 
 
+def _call_local_db_cpp(log_file: str, attr_name: str, *args: Any) -> Any:
+    if not _is_local_db_file(log_file):
+        return None
+    cpp = get_fast_sim_cpp()
+    fn = getattr(cpp, attr_name, None) if cpp is not None else None
+    if fn is None:
+        return None
+    return fn(os.path.abspath(log_file), *args)
+
+
 def get_parsed_tracked_objects_direct_from_db(
     log_file: str,
     tokens: List[str],
@@ -1126,16 +1128,9 @@ def get_parsed_tracked_objects_direct_from_db(
     """
     if not tokens:
         return {}
-    cpp = get_fast_sim_cpp()
-    if cpp is None:
-        return None
-    fetch_c = getattr(cpp, "fetch_parsed_tracked_objects_direct_c", None)
-    if fetch_c is None:
-        return None
-    if not _is_local_db_file(log_file):
-        return None
-    return fetch_c(
-        os.path.abspath(log_file),
+    return _call_local_db_cpp(  # type: ignore[no-any-return]
+        log_file,
+        "fetch_parsed_tracked_objects_direct_c",
         tokens,
         None,
         None,
@@ -1158,39 +1153,27 @@ def sample_lidarpc_tokens_in_window_fast(
     log_file: str, channel: str, start_ts: int, end_ts: int, subsample_interval: int
 ) -> Optional[List[str]]:
     """Fast C++20 binary-search equivalent of ``get_sampled_sensor_tokens_in_time_window_from_db`` for lidar_pc."""
-    if not _is_local_db_file(log_file):
-        return None
-    cpp = get_fast_sim_cpp()
-    fn = getattr(cpp, "sample_lidarpc_tokens_in_window_c", None) if cpp is not None else None
-    if fn is None:
-        return None
-    return fn(os.path.abspath(log_file), channel, int(start_ts), int(end_ts), int(subsample_interval))
+    return _call_local_db_cpp(  # type: ignore[no-any-return]
+        log_file, "sample_lidarpc_tokens_in_window_c", channel, int(start_ts), int(end_ts), int(subsample_interval)
+    )
 
 
 def sample_lidarpcs_rows_fast(
     log_file: str, initial_token: str, channel: str, sample_indexes: List[int], future: bool
 ) -> Optional[List[Tuple[Any, ...]]]:
     """Fast C++20 binary-search equivalent of ``get_sampled_lidarpcs_from_db``."""
-    if not _is_local_db_file(log_file):
-        return None
-    cpp = get_fast_sim_cpp()
-    fn = getattr(cpp, "sample_lidarpcs_rows_c", None) if cpp is not None else None
-    if fn is None:
-        return None
-    return fn(os.path.abspath(log_file), initial_token, channel, sample_indexes, bool(future))
+    return _call_local_db_cpp(  # type: ignore[no-any-return]
+        log_file, "sample_lidarpcs_rows_c", initial_token, channel, sample_indexes, bool(future)
+    )
 
 
 def sample_ego_states_rows_fast(
     log_file: str, initial_token: str, channel: str, sample_indexes: List[int], future: bool
 ) -> Optional[List[Tuple[Any, ...]]]:
     """Fast C++20 binary-search equivalent of ``get_sampled_ego_states_from_db``."""
-    if not _is_local_db_file(log_file):
-        return None
-    cpp = get_fast_sim_cpp()
-    fn = getattr(cpp, "sample_ego_states_rows_c", None) if cpp is not None else None
-    if fn is None:
-        return None
-    return fn(os.path.abspath(log_file), initial_token, channel, sample_indexes, bool(future))
+    return _call_local_db_cpp(  # type: ignore[no-any-return]
+        log_file, "sample_ego_states_rows_c", initial_token, channel, sample_indexes, bool(future)
+    )
 
 
 _SCENARIO_ROW_COLUMNS: Tuple[str, str, str, str] = ("token", "timestamp", "map_name", "scenario_type")

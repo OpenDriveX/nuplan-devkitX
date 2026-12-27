@@ -269,75 +269,85 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
                     final_score_metric_columns[final_score_column_name][key] = total_values
         return final_score_metric_columns
 
-    def _group_scenario_metrics(
-        self, metric_dataframes: Dict[str, MetricStatisticsDataFrame], planner_name: str
-    ) -> metric_aggregator_dict_column:
-        """
-        Group scenario metrics in the format of {scenario_name: {metric_column: value}}.
-        :param metric_dataframes: A dict of metric dataframes.
-        :param planner_name: A planner name.
-        :return Dictionary column format in metric aggregator in {scenario_name: {metric_column: value}}.
-        """
-        metric_names = sorted(list(metric_dataframes.keys()))
-        columns = {
+    @staticmethod
+    def _make_template_columns(metric_names_sorted: List[str]) -> Dict[str, None]:
+        return {
             column: None
             for column in ['log_name', 'planner_name', 'aggregator_type', 'scenario_type', 'num_scenarios']
-            + metric_names
+            + metric_names_sorted
             + ['score']
         }
 
+    def _populate_metric_rows(
+        self,
+        scenario_metric_columns: metric_aggregator_dict_column,
+        template_columns: Dict[str, None],
+        metric_name: str,
+        scen_names: List[Any],
+        scen_types: List[Any],
+        log_names: List[Any],
+        scores: List[Any],
+        planner_name: Any,
+        planner_col: Optional[List[Any]] = None,
+    ) -> None:
+        agg_type = self._aggregator_type
+        if planner_col is None:
+            for scenario_name, scenario_type, log_name, score in zip(scen_names, scen_types, log_names, scores):
+                row_dict = scenario_metric_columns.setdefault(scenario_name, template_columns.copy())
+                row_dict['log_name'] = log_name
+                row_dict['planner_name'] = planner_name
+                row_dict['scenario_type'] = scenario_type
+                row_dict['aggregator_type'] = agg_type
+                row_dict[metric_name] = score
+            return
+        for p_name, scenario_name, scenario_type, log_name, score in zip(
+            planner_col, scen_names, scen_types, log_names, scores
+        ):
+            if p_name != planner_name:
+                continue
+            row_dict = scenario_metric_columns.setdefault(scenario_name, template_columns.copy())
+            row_dict['log_name'] = log_name
+            row_dict['planner_name'] = p_name
+            row_dict['scenario_type'] = scenario_type
+            row_dict['aggregator_type'] = agg_type
+            row_dict[metric_name] = score
+
+    def _group_scenario_metrics(
+        self, metric_dataframes: Dict[str, MetricStatisticsDataFrame], planner_name: str
+    ) -> metric_aggregator_dict_column:
+        """Group scenario metrics as {scenario_name: {metric_column: value}}."""
+        columns = self._make_template_columns(sorted(metric_dataframes.keys()))
         scenario_metric_columns: metric_aggregator_dict_column = {}
         if is_fast_enabled():
             pandas = _get_lazy_attr("pandas")
-
-            agg_type = self._aggregator_type
             for metric_name, metric_dataframe in metric_dataframes.items():
                 raw_df = getattr(metric_dataframe, 'metric_statistics_dataframe', None)
                 if (
                     isinstance(raw_df, pandas.DataFrame)
                     and not raw_df.empty
-                    and 'planner_name' in raw_df.columns
-                    and 'scenario_type' in raw_df.columns
-                    and 'log_name' in raw_df.columns
-                    and 'metric_score' in raw_df.columns
+                    and {'planner_name', 'scenario_type', 'log_name', 'metric_score'}.issubset(raw_df.columns)
                 ):
-                    planners_arr = raw_df['planner_name'].to_numpy()
-                    mask = planners_arr == planner_name
+                    mask = raw_df['planner_name'].to_numpy() == planner_name
                     if not mask.any():
                         continue
-                    if mask.all():
-                        n_hit = len(raw_df)
-                        scen_names = (
-                            raw_df['scenario_name'].tolist()
-                            if 'scenario_name' in raw_df.columns
-                            else [None] * n_hit
-                        )
-                        scen_types = raw_df['scenario_type'].tolist()
-                        log_names = raw_df['log_name'].tolist()
-                        scores = raw_df['metric_score'].tolist()
-                    else:
-                        idx_pos = np.flatnonzero(mask)
-                        n_hit = len(idx_pos)
-                        scen_names = (
-                            raw_df['scenario_name'].to_numpy()[idx_pos].tolist()
-                            if 'scenario_name' in raw_df.columns
-                            else [None] * n_hit
-                        )
-                        scen_types = raw_df['scenario_type'].to_numpy()[idx_pos].tolist()
-                        log_names = raw_df['log_name'].to_numpy()[idx_pos].tolist()
-                        scores = raw_df['metric_score'].to_numpy()[idx_pos].tolist()
-                    for scenario_name, scenario_type, log_name, score in zip(
-                        scen_names, scen_types, log_names, scores
-                    ):
-                        row_dict = scenario_metric_columns.get(scenario_name)
-                        if row_dict is None:
-                            row_dict = columns.copy()
-                            scenario_metric_columns[scenario_name] = row_dict
-                        row_dict['log_name'] = log_name
-                        row_dict['planner_name'] = planner_name
-                        row_dict['scenario_type'] = scenario_type
-                        row_dict['aggregator_type'] = agg_type
-                        row_dict[metric_name] = score
+                    idx_pos = None if mask.all() else np.flatnonzero(mask)
+                    n_hit = len(raw_df) if idx_pos is None else len(idx_pos)
+
+                    def _extract(col: str) -> List[Any]:
+                        arr = raw_df[col]
+                        return arr.tolist() if idx_pos is None else arr.to_numpy()[idx_pos].tolist()
+
+                    scen_names = _extract('scenario_name') if 'scenario_name' in raw_df.columns else [None] * n_hit
+                    self._populate_metric_rows(
+                        scenario_metric_columns,
+                        columns,
+                        metric_name,
+                        scen_names,
+                        _extract('scenario_type'),
+                        _extract('log_name'),
+                        _extract('metric_score'),
+                        planner_name,
+                    )
                     continue
                 dataframe = metric_dataframe.query_scenarios(planner_names=(planner_name,))
                 if dataframe.empty:
@@ -347,59 +357,43 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
                     if 'scenario_name' in dataframe.columns
                     else [None] * len(dataframe)
                 )
-                scen_types = dataframe['scenario_type'].tolist()
-                log_names = dataframe['log_name'].tolist()
-                planner_col = dataframe['planner_name'].tolist()
-                scores = dataframe['metric_score'].tolist()
-                for scenario_name, scenario_type, log_name, p_name, score in zip(
-                    scen_names, scen_types, log_names, planner_col, scores
-                ):
-                    row_dict = scenario_metric_columns.get(scenario_name)
-                    if row_dict is None:
-                        row_dict = columns.copy()
-                        scenario_metric_columns[scenario_name] = row_dict
-                    row_dict['log_name'] = log_name
-                    row_dict['planner_name'] = p_name
-                    row_dict['scenario_type'] = scenario_type
-                    row_dict['aggregator_type'] = agg_type
-                    row_dict[metric_name] = score
+                self._populate_metric_rows(
+                    scenario_metric_columns,
+                    columns,
+                    metric_name,
+                    scen_names,
+                    dataframe['scenario_type'].tolist(),
+                    dataframe['log_name'].tolist(),
+                    dataframe['metric_score'].tolist(),
+                    planner_name,
+                    dataframe['planner_name'].tolist(),
+                )
             return scenario_metric_columns
 
         for metric_name, metric_dataframe in metric_dataframes.items():
-            # Get only dataframe with the planner names only
-            dataframe = metric_dataframe.query_scenarios(planner_names=tuple([planner_name]))
+            dataframe = metric_dataframe.query_scenarios(planner_names=(planner_name,))
             for _, data in dataframe.iterrows():
                 scenario_name = data.get('scenario_name')
                 if scenario_name not in scenario_metric_columns:
                     scenario_metric_columns[scenario_name] = deepcopy(columns)
-                scenario_type = data['scenario_type']
-                scenario_metric_columns[scenario_name]['log_name'] = data['log_name']
-                scenario_metric_columns[scenario_name]['planner_name'] = data['planner_name']
-                scenario_metric_columns[scenario_name]['scenario_type'] = scenario_type
-                scenario_metric_columns[scenario_name]['aggregator_type'] = self._aggregator_type
-                scenario_metric_columns[scenario_name][metric_name] = data['metric_score']
+                row = scenario_metric_columns[scenario_name]
+                row['log_name'] = data['log_name']
+                row['planner_name'] = data['planner_name']
+                row['scenario_type'] = data['scenario_type']
+                row['aggregator_type'] = self._aggregator_type
+                row[metric_name] = data['metric_score']
         return scenario_metric_columns
 
-    def __call__(self, metric_dataframes: Dict[str, MetricStatisticsDataFrame]) -> None:
-        """
-        Run an aggregator to generate an aggregated parquet file.
-        :param metric_dataframes: A dictionary of metric name and dataframe.
-        """
-        # Get all planner names
-        planner_names = sorted(
-            list(
-                {
-                    planner_name
-                    for metric_statistic_dataframe in metric_dataframes.values()
-                    for planner_name in metric_statistic_dataframe.planner_names
-                }
-            )
-        )
-
-        weighted_average_dataframe_columns: Dict[str, List[Any]] = dict()
+    def _aggregate_over_planners(
+        self,
+        planner_names: List[str],
+        metric_names_sorted: List[str],
+        group_fn: Any,
+    ) -> Dict[str, List[Any]]:
+        """Aggregate scenario, scenario_type, and final_score columns across all planners."""
+        weighted_average_dataframe_columns: Dict[str, List[Any]] = {}
+        metric_names = metric_names_sorted + ['score']
         for planner_name in planner_names:
-
-            metric_names = sorted(list(metric_dataframes.keys())) + ['score']
             dataframe_columns: Dict[str, List[Any]] = {
                 'scenario': [],
                 'log_name': [],
@@ -407,33 +401,18 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
                 'num_scenarios': [],
                 'planner_name': [],
                 'aggregator_type': [],
+                **{metric_name: [] for metric_name in metric_names},
             }
-            metric_name_columns: Dict[str, List[float]] = {metric_name: [] for metric_name in metric_names}
-            dataframe_columns.update(metric_name_columns)
-            # Group scenario metrics
-            scenario_metric_columns = self._group_scenario_metrics(
-                metric_dataframes=metric_dataframes, planner_name=planner_name
-            )
-
-            # Compute scenario scores
+            scenario_metric_columns = group_fn(planner_name)
             self._compute_scenario_score(scenario_metric_columns=scenario_metric_columns)
-            # Get metric columns based on scenario types
             scenario_type_metric_columns = self._group_scenario_type_metric(
                 scenario_metric_columns=scenario_metric_columns
             )
-
-            # Compute a final score based on scenario types
             scenario_type_final_metric_columns = self._group_final_score_metric(
                 scenario_type_metric_columns=scenario_type_metric_columns
             )
-
-            # Append scenario type metric columns to scenario metric columns
             scenario_metric_columns.update(scenario_type_metric_columns)
-
-            # Append final_score metric columns to scenario metric columns
             scenario_metric_columns.update(scenario_type_final_metric_columns)
-
-            # Arrange columns into dict format
             for scenario_name, columns in scenario_metric_columns.items():
                 dataframe_columns['scenario'].append(scenario_name)
                 for key, value in columns.items():
@@ -443,13 +422,30 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
             else:
                 for column_name, value in weighted_average_dataframe_columns.items():
                     value += dataframe_columns[column_name]
-        # Convert to pandas dataframe
-        pandas = _get_lazy_attr("pandas")
+        return weighted_average_dataframe_columns
 
+    def __call__(self, metric_dataframes: Dict[str, MetricStatisticsDataFrame]) -> None:
+        """
+        Run an aggregator to generate an aggregated parquet file.
+        :param metric_dataframes: A dictionary of metric name and dataframe.
+        """
+        planner_names = sorted(
+            {
+                planner_name
+                for metric_statistic_dataframe in metric_dataframes.values()
+                for planner_name in metric_statistic_dataframe.planner_names
+            }
+        )
+        weighted_average_dataframe_columns = self._aggregate_over_planners(
+            planner_names,
+            sorted(metric_dataframes.keys()),
+            lambda planner_name: self._group_scenario_metrics(
+                metric_dataframes=metric_dataframes, planner_name=planner_name
+            ),
+        )
+        pandas = _get_lazy_attr("pandas")
         self._aggregated_columns = None
         self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
-
-        # Save to a parquet file
         self._save_parquet(dataframe=self._aggregated_metric_dataframe, save_path=self._parquet_file)
 
     def aggregate_from_arrow_tables(self, arrow_tables: Dict[str, Any]) -> None:
@@ -466,9 +462,7 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
             p_col = tbl.column("planner_name")
             p_has_null = p_col.null_count > 0
             p_list = p_col.to_pylist()
-            for p in p_list:
-                if p is not None:
-                    planner_set.add(p)
+            planner_set.update(p for p in p_list if p is not None)
             s_names = tbl.column("scenario_name").to_pylist() if "scenario_name" in names else [None] * tbl.num_rows
             s_types = tbl.column("scenario_type").to_pylist()
             l_names = tbl.column("log_name").to_pylist()
@@ -483,90 +477,34 @@ class WeightedAverageMetricAggregator(AbstractMetricAggregator):
 
         planner_names = sorted(planner_set)
         metric_names_sorted = sorted(arrow_tables.keys())
-        agg_type = self._aggregator_type
-        template_columns = {
-            column: None
-            for column in ['log_name', 'planner_name', 'aggregator_type', 'scenario_type', 'num_scenarios']
-            + metric_names_sorted
-            + ['score']
-        }
+        template_columns = self._make_template_columns(metric_names_sorted)
 
-        weighted_average_dataframe_columns: Dict[str, List[Any]] = {}
-        for planner_name in planner_names:
-            metric_names = metric_names_sorted + ['score']
-            dataframe_columns: Dict[str, List[Any]] = {
-                'scenario': [],
-                'log_name': [],
-                'scenario_type': [],
-                'num_scenarios': [],
-                'planner_name': [],
-                'aggregator_type': [],
-            }
-            for metric_name in metric_names:
-                dataframe_columns[metric_name] = []
-
+        def _group_arrow_planner(planner_name: str) -> metric_aggregator_dict_column:
             scenario_metric_columns: metric_aggregator_dict_column = {}
-            for metric_name in arrow_tables.keys():
-                cached = col_cache.get(metric_name)
-                if cached is None:
-                    continue
+            for metric_name, cached in col_cache.items():
                 p_list, scen_names, scen_types, log_names, scores, p_has_null = cached
-                if len(planner_names) == 1 and not p_has_null:
-                    for scenario_name, scenario_type, log_name, score in zip(
-                        scen_names, scen_types, log_names, scores
-                    ):
-                        row_dict = scenario_metric_columns.get(scenario_name)
-                        if row_dict is None:
-                            row_dict = template_columns.copy()
-                            scenario_metric_columns[scenario_name] = row_dict
-                        row_dict['log_name'] = log_name
-                        row_dict['planner_name'] = planner_name
-                        row_dict['scenario_type'] = scenario_type
-                        row_dict['aggregator_type'] = agg_type
-                        row_dict[metric_name] = score
-                else:
-                    for p_name, scenario_name, scenario_type, log_name, score in zip(
-                        p_list, scen_names, scen_types, log_names, scores
-                    ):
-                        if p_name != planner_name:
-                            continue
-                        row_dict = scenario_metric_columns.get(scenario_name)
-                        if row_dict is None:
-                            row_dict = template_columns.copy()
-                            scenario_metric_columns[scenario_name] = row_dict
-                        row_dict['log_name'] = log_name
-                        row_dict['planner_name'] = p_name
-                        row_dict['scenario_type'] = scenario_type
-                        row_dict['aggregator_type'] = agg_type
-                        row_dict[metric_name] = score
+                use_p_filter = None if (len(planner_names) == 1 and not p_has_null) else p_list
+                self._populate_metric_rows(
+                    scenario_metric_columns,
+                    template_columns,
+                    metric_name,
+                    scen_names,
+                    scen_types,
+                    log_names,
+                    scores,
+                    planner_name,
+                    use_p_filter,
+                )
+            return scenario_metric_columns
 
-            self._compute_scenario_score(scenario_metric_columns=scenario_metric_columns)
-            scenario_type_metric_columns = self._group_scenario_type_metric(
-                scenario_metric_columns=scenario_metric_columns
-            )
-            scenario_type_final_metric_columns = self._group_final_score_metric(
-                scenario_type_metric_columns=scenario_type_metric_columns
-            )
-            scenario_metric_columns.update(scenario_type_metric_columns)
-            scenario_metric_columns.update(scenario_type_final_metric_columns)
-
-            for scenario_name, columns in scenario_metric_columns.items():
-                dataframe_columns['scenario'].append(scenario_name)
-                for key, value in columns.items():
-                    dataframe_columns[key].append(value)
-
-            if not weighted_average_dataframe_columns:
-                weighted_average_dataframe_columns.update(dataframe_columns)
-            else:
-                for column_name, value in weighted_average_dataframe_columns.items():
-                    value += dataframe_columns[column_name]
-
+        weighted_average_dataframe_columns = self._aggregate_over_planners(
+            planner_names, metric_names_sorted, _group_arrow_planner
+        )
         self._aggregated_columns = weighted_average_dataframe_columns
         self._aggregated_metric_dataframe = None
 
         if not weighted_average_dataframe_columns or is_s3_path(self._parquet_file):
             pandas = _get_lazy_attr("pandas")
-
             self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
             self._save_parquet(dataframe=self._aggregated_metric_dataframe, save_path=self._parquet_file)
             return

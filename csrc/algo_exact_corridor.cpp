@@ -159,6 +159,290 @@ PyObject* py_corridor_prefilter(PyObject* /*self*/, PyObject* args) {
 // Fast block-AABB segment filter for generic polygons (kind == 2):
 // returns true iff at least one segment of q_pts has its padded AABB overlapping candidate AABB b.
 
+namespace {
+
+inline bool scan_q_pts_bounds(
+    const double* q_pts, Py_ssize_t m, double q_half_w,
+    double& minx, double& maxx, double& miny, double& maxy) noexcept {
+    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
+    const double min_seg_len2 = min_seg_len * min_seg_len;
+    bool has_tiny = false;
+    minx = maxx = q_pts[0];
+    miny = maxy = q_pts[1];
+    for (Py_ssize_t j = 1; j < m; ++j) {
+        const double x = q_pts[2 * j];
+        const double y = q_pts[2 * j + 1];
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+        if (y < miny) miny = y;
+        if (y > maxy) maxy = y;
+        const double dx = x - q_pts[2 * (j - 1)];
+        const double dy = y - q_pts[2 * (j - 1) + 1];
+        if ((dx != 0.0 || dy != 0.0) && (dx * dx + dy * dy) <= min_seg_len2) {
+            has_tiny = true;
+        }
+    }
+    return has_tiny;
+}
+
+inline void sort_cand_hits(std::vector<CandHit>& hits) noexcept {
+    if (hits.size() > 1) {
+        std::sort(hits.begin(), hits.end(), [](const CandHit& a, const CandHit& b) noexcept {
+            return (a.d_lb != b.d_lb) ? (a.d_lb < b.d_lb) : (a.idx < b.idx);
+        });
+    }
+}
+
+struct CorridorPrefilterState {
+    double q_pad{0.0};
+    bool q_has_nondeg{false};
+    bool q_has_tiny_seg{false};
+    Py_ssize_t q_first_seg{-1};
+    Py_ssize_t q_last_seg{-1};
+    std::vector<BlockAABB> q_blocks;
+    std::vector<CandHit> hits;
+};
+
+// Returns 1 = ok, 0 = early tie (when fail_on_tiny), -1 = Python exception set.
+int collect_corridor_candidates(
+    const double* q_pts, Py_ssize_t m, double q_half_w, Py_ssize_t n,
+    const double* aabbs, const uint8_t* kinds,
+    const double* cx, const double* cy, const double* hx, const double* hy,
+    const double* ux, const double* uy, PyObject* polylines_obj, const double* entry_hw,
+    Py_ssize_t self_idx, double eps, bool fail_on_tiny, bool validate_poly_buf,
+    CorridorPrefilterState& st) {
+    double q_minx = 0.0, q_maxx = 0.0, q_miny = 0.0, q_maxy = 0.0;
+    st.q_has_tiny_seg = scan_q_pts_bounds(q_pts, m, q_half_w, q_minx, q_maxx, q_miny, q_maxy);
+    if (fail_on_tiny && st.q_has_tiny_seg) [[unlikely]] {
+        return 0;
+    }
+    const bool q_endcap_safe = (!st.q_has_tiny_seg) && polyline_endcap_safe(q_pts, m, q_half_w);
+    const double q_pad = (!fail_on_tiny && st.q_has_tiny_seg) ? (2.0 * q_half_w + eps) : (q_half_w + eps);
+    st.q_pad = q_pad;
+    q_minx -= q_pad;
+    q_miny -= q_pad;
+    q_maxx += q_pad;
+    q_maxy += q_pad;
+
+    const double inner_eps = (eps > 0.01) ? eps : 0.01;
+    const double* self_aabb = (self_idx >= 0 && self_idx < n) ? (aabbs + 4 * self_idx) : nullptr;
+    bool q_blocks_built = false;
+
+    auto ensure_q_blocks = [&]() noexcept {
+        if (!q_blocks_built) {
+            build_q_blocks(q_pts, m, q_pad, st.q_blocks, st.q_has_nondeg);
+            for (Py_ssize_t j = 0; j < m - 1; ++j) {
+                const double dx = q_pts[2 * j + 2] - q_pts[2 * j];
+                const double dy = q_pts[2 * j + 3] - q_pts[2 * j + 1];
+                const double len2 = dx * dx + dy * dy;
+                if (len2 > 1e-24) {
+                    if (st.q_first_seg < 0) st.q_first_seg = j;
+                    st.q_last_seg = j;
+                } else if (dx != 0.0 || dy != 0.0) {
+                    st.q_has_tiny_seg = true;
+                }
+            }
+            q_blocks_built = true;
+        }
+    };
+
+    st.hits.clear();
+    st.hits.reserve(16);
+    auto push_hit = [&](Py_ssize_t idx, const double* cand_aabb, uint8_t status) noexcept {
+        if ((st.q_has_tiny_seg || !q_endcap_safe) && status == 2) {
+            status = 1;
+        }
+        double d_lb = 0.0;
+        if (self_aabb != nullptr) {
+            const double raw = aabb_dist(self_aabb, cand_aabb);
+            d_lb = raw > 1e-3 ? (raw - 1e-3) : 0.0;
+        }
+        st.hits.push_back(CandHit{d_lb, idx, status});
+    };
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (i == self_idx) continue;
+        const double* b = aabbs + 4 * i;
+        if (b[2] < q_minx || b[0] > q_maxx || b[3] < q_miny || b[1] > q_maxy) continue;
+        if (!fail_on_tiny && st.q_has_tiny_seg) [[unlikely]] {
+            push_hit(i, b, 1);
+            continue;
+        }
+        const uint8_t kind = kinds[i];
+        ensure_q_blocks();
+        if (fail_on_tiny && st.q_has_tiny_seg) [[unlikely]] {
+            return 0;
+        }
+        if (kind == 2) {
+            if (!st.q_has_nondeg) {
+                if (q_pts[0] >= b[0] - q_pad && q_pts[0] <= b[2] + q_pad &&
+                    q_pts[1] >= b[1] - q_pad && q_pts[1] <= b[3] + q_pad) {
+                    push_hit(i, b, 1);
+                }
+            } else if (has_any_local_seg(q_pts, st.q_blocks, b, q_pad)) {
+                push_hit(i, b, 1);
+            }
+            continue;
+        }
+        const double hxi = hx[i], hyi = hy[i];
+        const OBB2D box_out = make_obb(cx[i], cy[i], hxi + eps, hyi + eps, ux[i], uy[i]);
+        const bool has_inner_box = (hxi > inner_eps + 1e-3) && (hyi > inner_eps + 1e-3);
+        const OBB2D box_in = has_inner_box
+            ? make_obb(cx[i], cy[i], hxi - inner_eps, hyi - inner_eps, ux[i], uy[i])
+            : OBB2D{};
+
+        uint8_t status = classify_obb_vs_q(
+            box_out, box_in, has_inner_box, q_pts, m, q_half_w, eps, inner_eps, st.q_blocks, st.q_has_nondeg);
+        if (status == 2) {
+            push_hit(i, b, 2);
+            continue;
+        }
+        if (kind == 0) {
+            if (status == 1) push_hit(i, b, 1);
+            continue;
+        }
+        PyObject* poly_obj = PyList_GET_ITEM(polylines_obj, i);
+        if (poly_obj == Py_None) {
+            push_hit(i, b, 1);
+            continue;
+        }
+        ScopedBuffer p_buf;
+        if (!p_buf.acquire(poly_obj)) return -1;
+        if (validate_poly_buf &&
+            (p_buf.view.ndim != 2 || p_buf.view.shape[1] != 2 || p_buf.view.itemsize != sizeof(double))) {
+            PyErr_SetString(PyExc_ValueError, "entry polyline must be contiguous float64[K, 2]");
+            return -1;
+        }
+        const auto* p_pts = static_cast<const double*>(p_buf.view.buf);
+        const Py_ssize_t k = p_buf.view.shape[0];
+        bool p_has_short_seg = false;
+        if (k >= 3 && entry_hw[i] > 0.0) {
+            const double p_min = std::max(1e-12, 0.011 * entry_hw[i]);
+            const double p_min2 = p_min * p_min;
+            for (Py_ssize_t j = 0; j < k - 1; ++j) {
+                const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
+                const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
+                if ((pdx != 0.0 || pdy != 0.0) && (pdx * pdx + pdy * pdy) <= p_min2) {
+                    p_has_short_seg = true;
+                    break;
+                }
+            }
+        }
+        if (p_has_short_seg) [[unlikely]] {
+            push_hit(i, b, 1);
+            continue;
+        }
+        uint8_t p_status = classify_polyline_vs_q(
+            p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, st.q_blocks, st.q_has_nondeg);
+        if (p_status == 2 && !polyline_endcap_safe(p_pts, k, entry_hw[i])) {
+            p_status = 1;
+        }
+        if (p_status > status) status = p_status;
+        if (status > 0) push_hit(i, b, status);
+    }
+
+    sort_cand_hits(st.hits);
+    return 1;
+}
+
+struct WritableSlotBuffers {
+    ScopedBuffer bounds_buf, kinds_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, r_buf, hw_buf, seq_buf;
+    double* bounds{nullptr};
+    uint8_t* kinds{nullptr};
+    double* cx{nullptr};
+    double* cy{nullptr};
+    double* hx{nullptr};
+    double* hy{nullptr};
+    double* ux{nullptr};
+    double* uy{nullptr};
+    double* r_box{nullptr};
+    double* entry_hw{nullptr};
+    int64_t* order_seq{nullptr};
+
+    bool acquire(
+        PyObject* bounds_obj, PyObject* kinds_obj, PyObject* cx_obj, PyObject* cy_obj,
+        PyObject* hx_obj, PyObject* hy_obj, PyObject* ux_obj, PyObject* uy_obj,
+        PyObject* r_box_obj, PyObject* entry_hw_obj, PyObject* order_seq_obj) {
+        constexpr int kWriteFlags = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE;
+        if (!bounds_buf.acquire(bounds_obj, kWriteFlags) ||
+            !kinds_buf.acquire(kinds_obj, kWriteFlags) ||
+            !cx_buf.acquire(cx_obj, kWriteFlags) ||
+            !cy_buf.acquire(cy_obj, kWriteFlags) ||
+            !hx_buf.acquire(hx_obj, kWriteFlags) ||
+            !hy_buf.acquire(hy_obj, kWriteFlags) ||
+            !ux_buf.acquire(ux_obj, kWriteFlags) ||
+            !uy_buf.acquire(uy_obj, kWriteFlags) ||
+            !r_buf.acquire(r_box_obj, kWriteFlags) ||
+            !hw_buf.acquire(entry_hw_obj, kWriteFlags) ||
+            (order_seq_obj != nullptr && !seq_buf.acquire(order_seq_obj, kWriteFlags))) {
+            return false;
+        }
+        bounds = static_cast<double*>(bounds_buf.view.buf);
+        kinds = static_cast<uint8_t*>(kinds_buf.view.buf);
+        cx = static_cast<double*>(cx_buf.view.buf);
+        cy = static_cast<double*>(cy_buf.view.buf);
+        hx = static_cast<double*>(hx_buf.view.buf);
+        hy = static_cast<double*>(hy_buf.view.buf);
+        ux = static_cast<double*>(ux_buf.view.buf);
+        uy = static_cast<double*>(uy_buf.view.buf);
+        r_box = static_cast<double*>(r_buf.view.buf);
+        entry_hw = static_cast<double*>(hw_buf.view.buf);
+        order_seq = order_seq_obj ? static_cast<int64_t*>(seq_buf.view.buf) : nullptr;
+        return true;
+    }
+};
+
+void write_box_slot(
+    WritableSlotBuffers& sb, Py_ssize_t slot,
+    double x, double y, double h, double w, double l, double eps, int exact_mode,
+    bool is_finite_box, uint8_t finite_kind, double hw_val,
+    double pminx, double pminy, double pmaxx, double pmaxy) noexcept {
+    const double ahx = std::fabs(0.5 * l);
+    const double ahy = std::fabs(0.5 * w);
+    const double ux_v = is_finite_box ? std::cos(h) : std::numeric_limits<double>::quiet_NaN();
+    const double uy_v = is_finite_box ? std::sin(h) : std::numeric_limits<double>::quiet_NaN();
+    double* b = sb.bounds + 4 * slot;
+    uint8_t slot_kind = finite_kind;
+    if (!is_finite_box) [[unlikely]] {
+        b[0] = -std::numeric_limits<double>::infinity();
+        b[1] = -std::numeric_limits<double>::infinity();
+        b[2] = std::numeric_limits<double>::infinity();
+        b[3] = std::numeric_limits<double>::infinity();
+        slot_kind = 2;
+    } else {
+        double ex = 0.0, ey = 0.0;
+        if (!exact_mode && std::fabs(h) > 1e6) [[unlikely]] {
+            const double hp = h + kHalfPi;
+            const double ex_orth = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy;
+            const double ey_orth = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy;
+            const double ex_shear = std::fabs(ux_v) * ahx + std::fabs(std::cos(hp)) * ahy;
+            const double ey_shear = std::fabs(uy_v) * ahx + std::fabs(std::sin(hp)) * ahy;
+            ex = ex_orth > ex_shear ? ex_orth : ex_shear;
+            ey = ey_orth > ey_shear ? ey_orth : ey_shear;
+            slot_kind = 2;
+        } else {
+            ex = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy;
+            ey = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy;
+        }
+        const double b_minx = x - ex, b_miny = y - ey, b_maxx = x + ex, b_maxy = y + ey;
+        b[0] = (pminx < b_minx ? pminx : b_minx) - eps;
+        b[1] = (pminy < b_miny ? pminy : b_miny) - eps;
+        b[2] = (pmaxx > b_maxx ? pmaxx : b_maxx) + eps;
+        b[3] = (pmaxy > b_maxy ? pmaxy : b_maxy) + eps;
+    }
+    sb.kinds[slot] = slot_kind;
+    sb.cx[slot] = x;
+    sb.cy[slot] = y;
+    sb.hx[slot] = ahx;
+    sb.hy[slot] = ahy;
+    sb.ux[slot] = ux_v;
+    sb.uy[slot] = uy_v;
+    sb.r_box[slot] = std::hypot(ahx, ahy);
+    sb.entry_hw[slot] = hw_val;
+}
+
+}  // namespace
+
 PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
     PyObject* q_pts_obj = nullptr;
     double q_half_w = 0.0;
@@ -231,188 +515,21 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
         return PyList_New(0);
     }
 
-    const auto* q_pts = static_cast<const double*>(q_buf.view.buf);
-    const auto* aabbs = static_cast<const double*>(aabbs_buf.view.buf);
-    const auto* kinds = static_cast<const uint8_t*>(kinds_buf.view.buf);
-    const auto* cx = static_cast<const double*>(cx_buf.view.buf);
-    const auto* cy = static_cast<const double*>(cy_buf.view.buf);
-    const auto* hx = static_cast<const double*>(hx_buf.view.buf);
-    const auto* hy = static_cast<const double*>(hy_buf.view.buf);
-    const auto* ux = static_cast<const double*>(ux_buf.view.buf);
-    const auto* uy = static_cast<const double*>(uy_buf.view.buf);
-    const auto* entry_hw = static_cast<const double*>(hw_buf.view.buf);
-
-    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
-    const double min_seg_len2 = min_seg_len * min_seg_len;
-    bool q_has_tiny_seg = false;
-    double q_minx = q_pts[0], q_maxx = q_pts[0];
-    double q_miny = q_pts[1], q_maxy = q_pts[1];
-    for (Py_ssize_t j = 1; j < m; ++j) {
-        const double x = q_pts[2 * j];
-        const double y = q_pts[2 * j + 1];
-        if (x < q_minx) q_minx = x;
-        if (x > q_maxx) q_maxx = x;
-        if (y < q_miny) q_miny = y;
-        if (y > q_maxy) q_maxy = y;
-        const double dx = x - q_pts[2 * (j - 1)];
-        const double dy = y - q_pts[2 * (j - 1) + 1];
-        const double len2 = dx * dx + dy * dy;
-        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
-            q_has_tiny_seg = true;
-        }
-    }
-    const bool q_endcap_safe = (!q_has_tiny_seg) && polyline_endcap_safe(q_pts, m, q_half_w);
-    const double q_pad = q_has_tiny_seg ? (2.0 * q_half_w + eps) : (q_half_w + eps);
-    q_minx -= q_pad;
-    q_miny -= q_pad;
-    q_maxx += q_pad;
-    q_maxy += q_pad;
-
-    const double inner_eps = (eps > 0.01) ? eps : 0.01;
-    const double* self_aabb = (self_idx >= 0 && self_idx < n) ? (aabbs + 4 * self_idx) : nullptr;
-
-    std::vector<BlockAABB> q_blocks;
-    bool q_blocks_built = false;
-    bool q_has_nondeg = false;
-    Py_ssize_t q_first_seg = -1;
-    Py_ssize_t q_last_seg = -1;
-
-    auto ensure_q_blocks = [&]() noexcept {
-        if (!q_blocks_built) {
-            build_q_blocks(q_pts, m, q_pad, q_blocks, q_has_nondeg);
-            for (Py_ssize_t j = 0; j < m - 1; ++j) {
-                const double dx = q_pts[2 * j + 2] - q_pts[2 * j];
-                const double dy = q_pts[2 * j + 3] - q_pts[2 * j + 1];
-                const double len2 = dx * dx + dy * dy;
-                if (len2 > 1e-24) {
-                    if (q_first_seg < 0) q_first_seg = j;
-                    q_last_seg = j;
-                } else if (dx != 0.0 || dy != 0.0) {
-                    q_has_tiny_seg = true;
-                }
-            }
-            q_blocks_built = true;
-        }
-    };
-
-    std::vector<CandHit> hits;
-    hits.reserve(16);
-
-    auto push_hit = [&](Py_ssize_t idx, const double* cand_aabb, uint8_t status) noexcept {
-        if ((q_has_tiny_seg || !q_endcap_safe) && status == 2) {
-            status = 1;
-        }
-        double d_lb = 0.0;
-        if (self_aabb != nullptr) {
-            const double raw = aabb_dist(self_aabb, cand_aabb);
-            d_lb = raw > 1e-3 ? (raw - 1e-3) : 0.0;
-        }
-        hits.push_back(CandHit{d_lb, idx, status});
-    };
-
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        if (i == self_idx) {
-            continue;
-        }
-        const double* b = aabbs + 4 * i;
-        if (b[2] < q_minx || b[0] > q_maxx || b[3] < q_miny || b[1] > q_maxy) {
-            continue;
-        }
-        if (q_has_tiny_seg) [[unlikely]] {
-            // GEOS SIMPLIFY_FACTOR=0.01 may drop short segments and shift flat-cap/offset edges
-            // outside S/U; defer all AABB-overlapping candidates to exact GEOS.
-            push_hit(i, b, 1);
-            continue;
-        }
-        const uint8_t kind = kinds[i];
-        ensure_q_blocks();
-        if (kind == 2) {
-            if (!q_has_nondeg) {
-                if (q_pts[0] >= b[0] - q_pad && q_pts[0] <= b[2] + q_pad &&
-                    q_pts[1] >= b[1] - q_pad && q_pts[1] <= b[3] + q_pad) {
-                    push_hit(i, b, 1);
-                }
-            } else if (has_any_local_seg(q_pts, q_blocks, b, q_pad)) {
-                push_hit(i, b, 1);
-            }
-            continue;
-        }
-        const double hxi = hx[i];
-        const double hyi = hy[i];
-        const OBB2D box_out = make_obb(cx[i], cy[i], hxi + eps, hyi + eps, ux[i], uy[i]);
-        const bool has_inner_box = (hxi > inner_eps + 1e-3) && (hyi > inner_eps + 1e-3);
-        const OBB2D box_in = has_inner_box
-            ? make_obb(cx[i], cy[i], hxi - inner_eps, hyi - inner_eps, ux[i], uy[i])
-            : OBB2D{};
-
-        uint8_t status = classify_obb_vs_q(
-            box_out, box_in, has_inner_box, q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
-        if (status == 2) {
-            push_hit(i, b, 2);
-            continue;
-        }
-        if (kind == 0) {
-            if (status == 1) {
-                push_hit(i, b, 1);
-            }
-            continue;
-        }
-        // kind == 1: also check IDM projected polyline (can upgrade 0->1/2 or 1->2).
-        PyObject* poly_obj = PyList_GET_ITEM(polylines_obj, i);
-        if (poly_obj == Py_None) {
-            push_hit(i, b, 1);
-            continue;
-        }
-        ScopedBuffer p_buf;
-        if (!p_buf.acquire(poly_obj)) {
-            return nullptr;
-        }
-        if (p_buf.view.ndim != 2 || p_buf.view.shape[1] != 2 ||
-            p_buf.view.itemsize != sizeof(double)) {
-            PyErr_SetString(PyExc_ValueError, "entry polyline must be contiguous float64[K, 2]");
-            return nullptr;
-        }
-        const auto* p_pts = static_cast<const double*>(p_buf.view.buf);
-        const Py_ssize_t k = p_buf.view.shape[0];
-        bool p_has_short_seg = false;
-        if (k >= 3 && entry_hw[i] > 0.0) {
-            const double p_min = std::max(1e-12, 0.011 * entry_hw[i]);
-            const double p_min2 = p_min * p_min;
-            for (Py_ssize_t j = 0; j < k - 1; ++j) {
-                const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
-                const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
-                const double plen2 = pdx * pdx + pdy * pdy;
-                if ((pdx != 0.0 || pdy != 0.0) && plen2 <= p_min2) {
-                    p_has_short_seg = true;
-                    break;
-                }
-            }
-        }
-        if (p_has_short_seg) [[unlikely]] {
-            push_hit(i, b, 1);
-            continue;
-        }
-        uint8_t p_status = classify_polyline_vs_q(
-            p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
-        if (p_status == 2 && !polyline_endcap_safe(p_pts, k, entry_hw[i])) {
-            p_status = 1;
-        }
-        if (p_status > status) {
-            status = p_status;
-        }
-        if (status > 0) {
-            push_hit(i, b, status);
-        }
-    }
-
-    if (hits.size() > 1) {
-        std::sort(hits.begin(), hits.end(), [](const CandHit& a, const CandHit& b) noexcept {
-            if (a.d_lb != b.d_lb) {
-                return a.d_lb < b.d_lb;
-            }
-            return a.idx < b.idx;
-        });
-    }
+    CorridorPrefilterState st;
+    const int rc = collect_corridor_candidates(
+        static_cast<const double*>(q_buf.view.buf), m, q_half_w, n,
+        static_cast<const double*>(aabbs_buf.view.buf),
+        static_cast<const uint8_t*>(kinds_buf.view.buf),
+        static_cast<const double*>(cx_buf.view.buf),
+        static_cast<const double*>(cy_buf.view.buf),
+        static_cast<const double*>(hx_buf.view.buf),
+        static_cast<const double*>(hy_buf.view.buf),
+        static_cast<const double*>(ux_buf.view.buf),
+        static_cast<const double*>(uy_buf.view.buf),
+        polylines_obj, static_cast<const double*>(hw_buf.view.buf),
+        self_idx, eps, false, true, st);
+    if (rc < 0) return nullptr;
+    const auto& hits = st.hits;
 
     PyObject* out = PyList_New(static_cast<Py_ssize_t>(hits.size()));
     if (!out) {
@@ -493,181 +610,27 @@ PyObject* corridor_query_nearest_geos_impl(
 
     const auto* aabbs = static_cast<const double*>(aabbs_buf.view.buf);
     const auto* kinds = static_cast<const uint8_t*>(kinds_buf.view.buf);
-    const auto* cx = static_cast<const double*>(cx_buf.view.buf);
-    const auto* cy = static_cast<const double*>(cy_buf.view.buf);
-    const auto* hx = static_cast<const double*>(hx_buf.view.buf);
-    const auto* hy = static_cast<const double*>(hy_buf.view.buf);
-    const auto* ux = static_cast<const double*>(ux_buf.view.buf);
-    const auto* uy = static_cast<const double*>(uy_buf.view.buf);
-    const auto* entry_hw = static_cast<const double*>(hw_buf.view.buf);
-
-    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
-    const double min_seg_len2 = min_seg_len * min_seg_len;
-    bool q_has_tiny_seg = false;
-    double q_minx = q_pts[0], q_maxx = q_pts[0];
-    double q_miny = q_pts[1], q_maxy = q_pts[1];
-    for (Py_ssize_t j = 1; j < m; ++j) {
-        const double x = q_pts[2 * j];
-        const double y = q_pts[2 * j + 1];
-        if (x < q_minx) q_minx = x;
-        if (x > q_maxx) q_maxx = x;
-        if (y < q_miny) q_miny = y;
-        if (y > q_maxy) q_maxy = y;
-        const double dx = x - q_pts[2 * (j - 1)];
-        const double dy = y - q_pts[2 * (j - 1) + 1];
-        const double len2 = dx * dx + dy * dy;
-        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
-            q_has_tiny_seg = true;
-        }
-    }
-    if (q_has_tiny_seg) [[unlikely]] {
-        return Py_BuildValue("(On)", g_geos.str_tie_tag, static_cast<Py_ssize_t>(0));
-    }
-    const bool q_endcap_safe = polyline_endcap_safe(q_pts, m, q_half_w);
-    const double q_pad = q_half_w + eps;
-    q_minx -= q_pad;
-    q_miny -= q_pad;
-    q_maxx += q_pad;
-    q_maxy += q_pad;
-
-    const double inner_eps = (eps > 0.01) ? eps : 0.01;
-    const double* self_aabb = (self_idx >= 0 && self_idx < n) ? (aabbs + 4 * self_idx) : nullptr;
-
-    std::vector<BlockAABB> q_blocks;
-    bool q_blocks_built = false;
-    bool q_has_nondeg = false;
-    Py_ssize_t q_first_seg = -1;
-    Py_ssize_t q_last_seg = -1;
-
-    auto ensure_q_blocks = [&]() noexcept {
-        if (!q_blocks_built) {
-            build_q_blocks(q_pts, m, q_pad, q_blocks, q_has_nondeg);
-            for (Py_ssize_t j = 0; j < m - 1; ++j) {
-                const double dx = q_pts[2 * j + 2] - q_pts[2 * j];
-                const double dy = q_pts[2 * j + 3] - q_pts[2 * j + 1];
-                const double len2 = dx * dx + dy * dy;
-                if (len2 > 1e-24) {
-                    if (q_first_seg < 0) q_first_seg = j;
-                    q_last_seg = j;
-                } else if (dx != 0.0 || dy != 0.0) {
-                    q_has_tiny_seg = true;
-                }
-            }
-            q_blocks_built = true;
-        }
-    };
-
-    std::vector<CandHit> hits;
-    hits.reserve(16);
-
-    auto push_hit = [&](Py_ssize_t idx, const double* cand_aabb, uint8_t status) noexcept {
-        if ((q_has_tiny_seg || !q_endcap_safe) && status == 2) {
-            status = 1;
-        }
-        double d_lb = 0.0;
-        if (self_aabb != nullptr) {
-            const double raw = aabb_dist(self_aabb, cand_aabb);
-            d_lb = raw > 1e-3 ? (raw - 1e-3) : 0.0;
-        }
-        hits.push_back(CandHit{d_lb, idx, status});
-    };
-
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        if (i == self_idx) {
-            continue;
-        }
-        const double* b = aabbs + 4 * i;
-        if (b[2] < q_minx || b[0] > q_maxx || b[3] < q_miny || b[1] > q_maxy) {
-            continue;
-        }
-        const uint8_t kind = kinds[i];
-        ensure_q_blocks();
-        if (q_has_tiny_seg) [[unlikely]] {
-            return Py_BuildValue("(On)", g_geos.str_tie_tag, static_cast<Py_ssize_t>(0));
-        }
-        if (kind == 2) {
-            if (!q_has_nondeg) {
-                if (q_pts[0] >= b[0] - q_pad && q_pts[0] <= b[2] + q_pad &&
-                    q_pts[1] >= b[1] - q_pad && q_pts[1] <= b[3] + q_pad) {
-                    push_hit(i, b, 1);
-                }
-            } else if (has_any_local_seg(q_pts, q_blocks, b, q_pad)) {
-                push_hit(i, b, 1);
-            }
-            continue;
-        }
-        const double hxi = hx[i];
-        const double hyi = hy[i];
-        const OBB2D box_out = make_obb(cx[i], cy[i], hxi + eps, hyi + eps, ux[i], uy[i]);
-        const bool has_inner_box = (hxi > inner_eps + 1e-3) && (hyi > inner_eps + 1e-3);
-        const OBB2D box_in = has_inner_box
-            ? make_obb(cx[i], cy[i], hxi - inner_eps, hyi - inner_eps, ux[i], uy[i])
-            : OBB2D{};
-
-        uint8_t status = classify_obb_vs_q(
-            box_out, box_in, has_inner_box, q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
-        if (status == 2) {
-            push_hit(i, b, 2);
-            continue;
-        }
-        if (kind == 0) {
-            if (status == 1) {
-                push_hit(i, b, 1);
-            }
-            continue;
-        }
-        PyObject* poly_obj = PyList_GET_ITEM(polylines_obj, i);
-        if (poly_obj == Py_None) {
-            push_hit(i, b, 1);
-            continue;
-        }
-        ScopedBuffer p_buf;
-        if (!p_buf.acquire(poly_obj)) {
-            return nullptr;
-        }
-        const auto* p_pts = static_cast<const double*>(p_buf.view.buf);
-        const Py_ssize_t k = p_buf.view.shape[0];
-        bool p_has_short_seg = false;
-        if (k >= 3 && entry_hw[i] > 0.0) {
-            const double p_min = std::max(1e-12, 0.011 * entry_hw[i]);
-            const double p_min2 = p_min * p_min;
-            for (Py_ssize_t j = 0; j < k - 1; ++j) {
-                const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
-                const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
-                const double plen2 = pdx * pdx + pdy * pdy;
-                if ((pdx != 0.0 || pdy != 0.0) && plen2 <= p_min2) {
-                    p_has_short_seg = true;
-                    break;
-                }
-            }
-        }
-        if (p_has_short_seg) [[unlikely]] {
-            push_hit(i, b, 1);
-            continue;
-        }
-        uint8_t p_status = classify_polyline_vs_q(
-            p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
-        if (p_status == 2 && !polyline_endcap_safe(p_pts, k, entry_hw[i])) {
-            p_status = 1;
-        }
-        if (p_status > status) {
-            status = p_status;
-        }
-        if (status > 0) {
-            push_hit(i, b, status);
-        }
-    }
-
+    CorridorPrefilterState st;
+    const int rc = collect_corridor_candidates(
+        q_pts, m, q_half_w, n, aabbs, kinds,
+        static_cast<const double*>(cx_buf.view.buf),
+        static_cast<const double*>(cy_buf.view.buf),
+        static_cast<const double*>(hx_buf.view.buf),
+        static_cast<const double*>(hy_buf.view.buf),
+        static_cast<const double*>(ux_buf.view.buf),
+        static_cast<const double*>(uy_buf.view.buf),
+        polylines_obj, static_cast<const double*>(hw_buf.view.buf),
+        self_idx, eps, true, false, st);
+    if (rc < 0) return nullptr;
+    if (rc == 0) return Py_BuildValue("(On)", g_geos.str_tie_tag, static_cast<Py_ssize_t>(0));
+    const double q_pad = st.q_pad;
+    const bool q_has_nondeg = st.q_has_nondeg;
+    const Py_ssize_t q_first_seg = st.q_first_seg;
+    const Py_ssize_t q_last_seg = st.q_last_seg;
+    const auto& q_blocks = st.q_blocks;
+    const auto& hits = st.hits;
     if (hits.empty()) {
         Py_RETURN_NONE;
-    }
-    if (hits.size() > 1) {
-        std::sort(hits.begin(), hits.end(), [](const CandHit& a, const CandHit& b) noexcept {
-            if (a.d_lb != b.d_lb) {
-                return a.d_lb < b.d_lb;
-            }
-            return a.idx < b.idx;
-        });
     }
 
     void* ctx = g_geos.py_init_ctx();
@@ -1123,25 +1086,8 @@ PlannerQueryRaw planner_corridor_query_raw(
         : OBB2D{};
     const double ego_aabb[4] = {ego_out.minx, ego_out.miny, ego_out.maxx, ego_out.maxy};
 
-    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
-    const double min_seg_len2 = min_seg_len * min_seg_len;
-    bool q_has_tiny_seg = false;
-    double q_minx = q_pts[0], q_maxx = q_pts[0];
-    double q_miny = q_pts[1], q_maxy = q_pts[1];
-    for (Py_ssize_t j = 1; j < m; ++j) {
-        const double x = q_pts[2 * j];
-        const double y = q_pts[2 * j + 1];
-        if (x < q_minx) q_minx = x;
-        if (x > q_maxx) q_maxx = x;
-        if (y < q_miny) q_miny = y;
-        if (y > q_maxy) q_maxy = y;
-        const double dx = x - q_pts[2 * (j - 1)];
-        const double dy = y - q_pts[2 * (j - 1) + 1];
-        const double len2 = dx * dx + dy * dy;
-        if ((dx != 0.0 || dy != 0.0) && len2 <= min_seg_len2) {
-            q_has_tiny_seg = true;
-        }
-    }
+    double q_minx = 0.0, q_maxx = 0.0, q_miny = 0.0, q_maxy = 0.0;
+    bool q_has_tiny_seg = scan_q_pts_bounds(q_pts, m, q_half_w, q_minx, q_maxx, q_miny, q_maxy);
     if (q_has_tiny_seg) [[unlikely]] {
         out.kind = PlannerQueryRaw::kTie;
         return out;
@@ -1251,14 +1197,7 @@ PlannerQueryRaw planner_corridor_query_raw(
     if (hits.empty()) {
         return out;
     }
-    if (hits.size() > 1) {
-        std::sort(hits.begin(), hits.end(), [](const CandHit& a, const CandHit& b) noexcept {
-            if (a.d_lb != b.d_lb) {
-                return a.d_lb < b.d_lb;
-            }
-            return a.idx < b.idx;
-        });
-    }
+    sort_cand_hits(hits);
 
     void* ctx = g_geos.py_init_ctx();
     void* q_poly_g = nullptr;
@@ -1931,33 +1870,12 @@ PyObject* py_upsert_open_loop_boxes_c(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
 
-    constexpr int kWriteFlags = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE;
-    ScopedBuffer bounds_buf, kinds_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, r_buf, hw_buf, seq_buf;
-    if (!bounds_buf.acquire(bounds_obj, kWriteFlags) ||
-        !kinds_buf.acquire(kinds_obj, kWriteFlags) ||
-        !cx_buf.acquire(cx_obj, kWriteFlags) ||
-        !cy_buf.acquire(cy_obj, kWriteFlags) ||
-        !hx_buf.acquire(hx_obj, kWriteFlags) ||
-        !hy_buf.acquire(hy_obj, kWriteFlags) ||
-        !ux_buf.acquire(ux_obj, kWriteFlags) ||
-        !uy_buf.acquire(uy_obj, kWriteFlags) ||
-        !r_buf.acquire(r_box_obj, kWriteFlags) ||
-        !hw_buf.acquire(entry_hw_obj, kWriteFlags) ||
-        !seq_buf.acquire(order_seq_obj, kWriteFlags)) {
+    WritableSlotBuffers sb;
+    if (!sb.acquire(bounds_obj, kinds_obj, cx_obj, cy_obj, hx_obj, hy_obj,
+                    ux_obj, uy_obj, r_box_obj, entry_hw_obj, order_seq_obj)) {
         return nullptr;
     }
-
-    auto* bounds = static_cast<double*>(bounds_buf.view.buf);
-    auto* kinds = static_cast<uint8_t*>(kinds_buf.view.buf);
-    auto* cx = static_cast<double*>(cx_buf.view.buf);
-    auto* cy = static_cast<double*>(cy_buf.view.buf);
-    auto* hx = static_cast<double*>(hx_buf.view.buf);
-    auto* hy = static_cast<double*>(hy_buf.view.buf);
-    auto* ux = static_cast<double*>(ux_buf.view.buf);
-    auto* uy = static_cast<double*>(uy_buf.view.buf);
-    auto* r_box = static_cast<double*>(r_buf.view.buf);
-    auto* entry_hw = static_cast<double*>(hw_buf.view.buf);
-    auto* order_seq = static_cast<int64_t*>(seq_buf.view.buf);
+    int64_t* order_seq = sb.order_seq;
 
     const Py_ssize_t n_tracks = PyList_GET_SIZE(tracks_list);
     PyObject* track_ids = PyList_New(n_tracks);
@@ -2020,52 +1938,8 @@ PyObject* py_upsert_open_loop_boxes_c(PyObject* /*self*/, PyObject* args) {
             }
         }
 
-        const double hx_v = 0.5 * l;
-        const double hy_v = 0.5 * w;
-        const double ahx = std::fabs(hx_v);
-        const double ahy = std::fabs(hy_v);
-        const double ux_v = is_finite_box ? std::cos(h) : std::numeric_limits<double>::quiet_NaN();
-        const double uy_v = is_finite_box ? std::sin(h) : std::numeric_limits<double>::quiet_NaN();
-        double* b = bounds + 4 * slot;
-        if (!is_finite_box) [[unlikely]] {
-            b[0] = -std::numeric_limits<double>::infinity();
-            b[1] = -std::numeric_limits<double>::infinity();
-            b[2] = std::numeric_limits<double>::infinity();
-            b[3] = std::numeric_limits<double>::infinity();
-            kinds[slot] = 2;
-        } else if (!exact_mode && std::fabs(h) > 1e6) [[unlikely]] {
-            // Huge heading in bit_exact: enclose both orthogonal and h + pi/2 sheared corners.
-            const double hp = h + kHalfPi;
-            const double chp = std::cos(hp);
-            const double shp = std::sin(hp);
-            const double ex_orth = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy;
-            const double ey_orth = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy;
-            const double ex_shear = std::fabs(ux_v) * ahx + std::fabs(chp) * ahy;
-            const double ey_shear = std::fabs(uy_v) * ahx + std::fabs(shp) * ahy;
-            const double ex_s = (ex_orth > ex_shear ? ex_orth : ex_shear) + eps;
-            const double ey_s = (ey_orth > ey_shear ? ey_orth : ey_shear) + eps;
-            b[0] = x - ex_s;
-            b[1] = y - ey_s;
-            b[2] = x + ex_s;
-            b[3] = y + ey_s;
-            kinds[slot] = 2;
-        } else {
-            const double ex = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy + eps;
-            const double ey = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy + eps;
-            b[0] = x - ex;
-            b[1] = y - ey;
-            b[2] = x + ex;
-            b[3] = y + ey;
-            kinds[slot] = 0;
-        }
-        cx[slot] = x;
-        cy[slot] = y;
-        hx[slot] = ahx;
-        hy[slot] = ahy;
-        ux[slot] = ux_v;
-        uy[slot] = uy_v;
-        r_box[slot] = std::hypot(ahx, ahy);
-        entry_hw[slot] = 0.0;
+        const double inf = std::numeric_limits<double>::infinity();
+        write_box_slot(sb, slot, x, y, h, w, l, eps, exact_mode, is_finite_box, 0, 0.0, inf, inf, -inf, -inf);
         Py_INCREF(Py_None);
         PyList_SetItem(polylines_list, slot, Py_None);
 
@@ -2144,19 +2018,11 @@ PyObject* py_upsert_idm_c(PyObject* /*self*/, PyObject* args) {
     }
     ensure_interned_strings();
 
-    constexpr int kWriteFlags = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE;
-    ScopedBuffer pts_buf, bounds_buf, kinds_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, r_buf, hw_buf;
+    ScopedBuffer pts_buf;
+    WritableSlotBuffers sb;
     if (!pts_buf.acquire(pts_obj) ||
-        !bounds_buf.acquire(bounds_obj, kWriteFlags) ||
-        !kinds_buf.acquire(kinds_obj, kWriteFlags) ||
-        !cx_buf.acquire(cx_obj, kWriteFlags) ||
-        !cy_buf.acquire(cy_obj, kWriteFlags) ||
-        !hx_buf.acquire(hx_obj, kWriteFlags) ||
-        !hy_buf.acquire(hy_obj, kWriteFlags) ||
-        !ux_buf.acquire(ux_obj, kWriteFlags) ||
-        !uy_buf.acquire(uy_obj, kWriteFlags) ||
-        !r_buf.acquire(r_box_obj, kWriteFlags) ||
-        !hw_buf.acquire(entry_hw_obj, kWriteFlags)) {
+        !sb.acquire(bounds_obj, kinds_obj, cx_obj, cy_obj, hx_obj, hy_obj,
+                    ux_obj, uy_obj, r_box_obj, entry_hw_obj, nullptr)) {
         return nullptr;
     }
 
@@ -2188,10 +2054,6 @@ PyObject* py_upsert_idm_c(PyObject* /*self*/, PyObject* args) {
         pmaxy += half_w;
     }
 
-    const double hx_v = 0.5 * l;
-    const double hy_v = 0.5 * w;
-    const double ahx = std::fabs(hx_v);
-    const double ahy = std::fabs(hy_v);
     const bool is_finite_box =
         std::isfinite(h) && std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(l);
     if (!is_finite_box) [[unlikely]] {
@@ -2201,52 +2063,7 @@ PyObject* py_upsert_idm_c(PyObject* /*self*/, PyObject* args) {
         }
         Py_DECREF(check_geom);
     }
-    const double ux_v = is_finite_box ? std::cos(h) : std::numeric_limits<double>::quiet_NaN();
-    const double uy_v = is_finite_box ? std::sin(h) : std::numeric_limits<double>::quiet_NaN();
-    double* b = static_cast<double*>(bounds_buf.view.buf) + 4 * slot;
-    uint8_t slot_kind = 1;
-    if (!is_finite_box) [[unlikely]] {
-        b[0] = -std::numeric_limits<double>::infinity();
-        b[1] = -std::numeric_limits<double>::infinity();
-        b[2] = std::numeric_limits<double>::infinity();
-        b[3] = std::numeric_limits<double>::infinity();
-        slot_kind = 2;
-    } else {
-        double ex = 0.0, ey = 0.0;
-        if (!exact_mode && std::fabs(h) > 1e6) [[unlikely]] {
-            const double hp = h + kHalfPi;
-            const double chp = std::cos(hp);
-            const double shp = std::sin(hp);
-            const double ex_orth = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy;
-            const double ey_orth = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy;
-            const double ex_shear = std::fabs(ux_v) * ahx + std::fabs(chp) * ahy;
-            const double ey_shear = std::fabs(uy_v) * ahx + std::fabs(shp) * ahy;
-            ex = ex_orth > ex_shear ? ex_orth : ex_shear;
-            ey = ey_orth > ey_shear ? ey_orth : ey_shear;
-            slot_kind = 2;
-        } else {
-            ex = std::fabs(ux_v) * ahx + std::fabs(uy_v) * ahy;
-            ey = std::fabs(uy_v) * ahx + std::fabs(ux_v) * ahy;
-        }
-        const double b_minx = x - ex;
-        const double b_miny = y - ey;
-        const double b_maxx = x + ex;
-        const double b_maxy = y + ey;
-        b[0] = (pminx < b_minx ? pminx : b_minx) - eps;
-        b[1] = (pminy < b_miny ? pminy : b_miny) - eps;
-        b[2] = (pmaxx > b_maxx ? pmaxx : b_maxx) + eps;
-        b[3] = (pmaxy > b_maxy ? pmaxy : b_maxy) + eps;
-    }
-
-    static_cast<uint8_t*>(kinds_buf.view.buf)[slot] = slot_kind;
-    static_cast<double*>(cx_buf.view.buf)[slot] = x;
-    static_cast<double*>(cy_buf.view.buf)[slot] = y;
-    static_cast<double*>(hx_buf.view.buf)[slot] = ahx;
-    static_cast<double*>(hy_buf.view.buf)[slot] = ahy;
-    static_cast<double*>(ux_buf.view.buf)[slot] = ux_v;
-    static_cast<double*>(uy_buf.view.buf)[slot] = uy_v;
-    static_cast<double*>(r_buf.view.buf)[slot] = std::hypot(ahx, ahy);
-    static_cast<double*>(hw_buf.view.buf)[slot] = half_w;
+    write_box_slot(sb, slot, x, y, h, w, l, eps, exact_mode, is_finite_box, 1, half_w, pminx, pminy, pmaxx, pmaxy);
 
     Py_INCREF(pts_obj);
     PyList_SetItem(polylines_list, slot, pts_obj);
@@ -2447,34 +2264,23 @@ PyObject* py_remove_batch_c(PyObject* /*self*/, PyObject* args) {
         return Py_BuildValue("(nn)", static_cast<Py_ssize_t>(0), static_cast<Py_ssize_t>(0));
     }
 
-    constexpr int kWriteFlags = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE;
-    ScopedBuffer bounds_buf, kinds_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, r_buf, hw_buf, seq_buf;
-    if (!bounds_buf.acquire(bounds_obj, kWriteFlags) ||
-        !kinds_buf.acquire(kinds_obj, kWriteFlags) ||
-        !cx_buf.acquire(cx_obj, kWriteFlags) ||
-        !cy_buf.acquire(cy_obj, kWriteFlags) ||
-        !hx_buf.acquire(hx_obj, kWriteFlags) ||
-        !hy_buf.acquire(hy_obj, kWriteFlags) ||
-        !ux_buf.acquire(ux_obj, kWriteFlags) ||
-        !uy_buf.acquire(uy_obj, kWriteFlags) ||
-        !r_buf.acquire(r_box_obj, kWriteFlags) ||
-        !hw_buf.acquire(entry_hw_obj, kWriteFlags) ||
-        !seq_buf.acquire(order_seq_obj, kWriteFlags)) {
+    WritableSlotBuffers sb;
+    if (!sb.acquire(bounds_obj, kinds_obj, cx_obj, cy_obj, hx_obj, hy_obj,
+                    ux_obj, uy_obj, r_box_obj, entry_hw_obj, order_seq_obj)) {
         Py_DECREF(fast_ids);
         return nullptr;
     }
-
-    auto* bounds = static_cast<double*>(bounds_buf.view.buf);
-    auto* kinds = static_cast<uint8_t*>(kinds_buf.view.buf);
-    auto* cx = static_cast<double*>(cx_buf.view.buf);
-    auto* cy = static_cast<double*>(cy_buf.view.buf);
-    auto* hx = static_cast<double*>(hx_buf.view.buf);
-    auto* hy = static_cast<double*>(hy_buf.view.buf);
-    auto* ux = static_cast<double*>(ux_buf.view.buf);
-    auto* uy = static_cast<double*>(uy_buf.view.buf);
-    auto* r_box = static_cast<double*>(r_buf.view.buf);
-    auto* entry_hw = static_cast<double*>(hw_buf.view.buf);
-    auto* order_seq = static_cast<int64_t*>(seq_buf.view.buf);
+    auto* bounds = sb.bounds;
+    auto* kinds = sb.kinds;
+    auto* cx = sb.cx;
+    auto* cy = sb.cy;
+    auto* hx = sb.hx;
+    auto* hy = sb.hy;
+    auto* ux = sb.ux;
+    auto* uy = sb.uy;
+    auto* r_box = sb.r_box;
+    auto* entry_hw = sb.entry_hw;
+    auto* order_seq = sb.order_seq;
 
     PyObject** rm_items = PySequence_Fast_ITEMS(fast_ids);
     Py_ssize_t removed = 0;

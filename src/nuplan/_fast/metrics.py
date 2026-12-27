@@ -684,7 +684,7 @@ def fast_compute_ttc_projection(
     return None
 
 
-def fast_compute_ttc_exact(
+def _compute_ttc_loop(
     ego_states: List[EgoState],
     ego_timestamps: npt.NDArray[np.int64],
     ego_velocities: npt.NDArray[np.float64],
@@ -693,24 +693,15 @@ def fast_compute_ttc_exact(
     timestamps_at_fault_collisions: List[int],
     timestamps_in_common_or_connected_route_objs: List[int],
     map_api: AbstractMap,
-    time_horizon: float,
     stopped_speed_threshold: float,
+    inter_mask: Optional[npt.NDArray[np.uint8]],
+    solve_frame_fn: Any,
 ) -> npt.NDArray[np.float64]:
-    """Continuous-time analytical swept-OBB SAT TTC across the full history (<= 1e-14 s error)."""
-    n_frames = len(ego_states)
-    out = np.full(n_frames, np.inf, dtype=np.float64)
+    out = np.full(len(ego_states), np.inf, dtype=np.float64)
     at_fault_set = set(timestamps_at_fault_collisions)
     common_set = set(timestamps_in_common_or_connected_route_objs)
-    collision_time_dict = {
-        collision.timestamp: list(collision.collisions_id_data.keys()) for collision in all_collisions
-    }
+    collision_time_dict = {c.timestamp: list(c.collisions_id_data.keys()) for c in all_collisions}
     collided_track_ids: Set[str] = set()
-
-    cpp = get_fast_sim_cpp()
-    frame_c = getattr(cpp, "compute_ttc_frame_exact_c", None) if cpp is not None else None
-    rad30 = _RAD_30
-    rad150 = _RAD_150
-
     for idx, (ego_state, ts, ego_spd, obs) in enumerate(
         zip(ego_states, ego_timestamps, ego_velocities, observations)
     ):
@@ -724,71 +715,75 @@ def fast_compute_ttc_exact(
         spd_f = float(ego_spd)
         if spd_f <= stopped_speed_threshold:
             continue
-
         ego_ra = ego_state.rear_axle
-        include_lateral = (ts_int not in common_set) or map_api.is_in_layer(
-            ego_ra, layer=SemanticMapLayer.INTERSECTION
-        )
+        if ts_int not in common_set:
+            include_lateral = True
+        elif inter_mask is not None:
+            include_lateral = bool(inter_mask[idx])
+        else:
+            include_lateral = map_api.is_in_layer(ego_ra, layer=SemanticMapLayer.INTERSECTION)
+        ttc = solve_frame_fn(ego_state, ego_ra, spd_f, include_lateral, obs.tracked_objects.tracked_objects, collided_track_ids)
+        if ttc is not None:
+            out[idx] = float(ttc)
+    return out
+
+
+def fast_compute_ttc_exact(
+    ego_states: List[EgoState],
+    ego_timestamps: npt.NDArray[np.int64],
+    ego_velocities: npt.NDArray[np.float64],
+    observations: List[Any],
+    all_collisions: List[Any],
+    timestamps_at_fault_collisions: List[int],
+    timestamps_in_common_or_connected_route_objs: List[int],
+    map_api: AbstractMap,
+    time_horizon: float,
+    stopped_speed_threshold: float,
+) -> npt.NDArray[np.float64]:
+    """Continuous-time analytical swept-OBB SAT TTC across the full history (<= 1e-14 s error)."""
+    cpp = get_fast_sim_cpp()
+    frame_c = getattr(cpp, "compute_ttc_frame_exact_c", None) if cpp is not None else None
+    rad30, rad150 = _RAD_30, _RAD_150
+
+    def _solve(ego_state: EgoState, ego_ra: Any, spd_f: float, include_lateral: bool, objs: Any, collided: Set[str]) -> Optional[float]:
         ego_box = ego_state.car_footprint.oriented_box
         ec = ego_box._center
-        objs = obs.tracked_objects.tracked_objects
-
         if frame_c is not None:
-            ttc = frame_c(
-                float(ego_ra.x),
-                float(ego_ra.y),
-                float(ego_ra.heading),
-                float(ec.x),
-                float(ec.y),
-                float(ec.heading),
-                float(ego_box._length),
-                float(ego_box._width),
-                spd_f,
-                1 if include_lateral else 0,
-                float(time_horizon),
-                collided_track_ids,
-                objs,
-                Agent,
+            return frame_c(
+                float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading),
+                float(ec.x), float(ec.y), float(ec.heading),
+                float(ego_box._length), float(ego_box._width), spd_f,
+                1 if include_lateral else 0, float(time_horizon), collided, objs, Agent,
             )
-            if ttc is not None:
-                out[idx] = float(ttc)
-            continue
-
-        # Pure-Python <= 1e-14 analytical swept-OBB SAT fallback (106-bit DD polar velocities)
         ex, ey, eh = float(ec.x), float(ec.y), float(ec.heading)
         ego_l, ego_w = float(ego_box._length), float(ego_box._width)
         ra_x, ra_y, ra_h = float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading)
         best = math.inf
         for obj in objs:
-            if obj._metadata.track_token in collided_track_ids:
+            if obj._metadata.track_token in collided:
                 continue
             tbox = obj._box
             tc = tbox._center
             ang = exact_agent_relative_angle(ra_x, ra_y, ra_h, float(tc.x), float(tc.y))
-            if math.isnan(ang):
-                keep = include_lateral
-            elif ang < rad30:
-                keep = True
-            else:
-                keep = include_lateral and not (ang > rad150)
-            if not keep:
+            if not (True if (not math.isnan(ang) and ang < rad30) else (include_lateral and (math.isnan(ang) or not (ang > rad150)))):
                 continue
             tspd = float(obj.velocity.magnitude()) if isinstance(obj, Agent) else 0.0
-            th = float(tc.heading)
             h_lim = time_horizon if best == math.inf else min(time_horizon, best)
             ttc_val = exact_swept_obb_ttc_polar(
                 ex, ey, eh, ego_l, ego_w, spd_f,
-                float(tc.x), float(tc.y), th, float(tbox._length), float(tbox._width), tspd,
-                h_lim,
+                float(tc.x), float(tc.y), float(tc.heading), float(tbox._length), float(tbox._width), tspd, h_lim,
             )
             if ttc_val is not None and ttc_val < best:
                 best = ttc_val
                 if best == 0.0:
                     break
-        if best < math.inf:
-            out[idx] = best
+        return best if best < math.inf else None
 
-    return out
+    return _compute_ttc_loop(
+        ego_states, ego_timestamps, ego_velocities, observations, all_collisions,
+        timestamps_at_fault_collisions, timestamps_in_common_or_connected_route_objs,
+        map_api, stopped_speed_threshold, None, _solve,
+    )
 
 
 def fast_compute_ttc_algo(
@@ -810,76 +805,34 @@ def fast_compute_ttc_algo(
     if frame_c is None:
         return None
     n_frames = len(ego_states)
-    out = np.full(n_frames, np.inf, dtype=np.float64)
     steps = np.ascontiguousarray(np.arange(time_step_size, time_horizon, time_step_size), dtype=np.float64)
-    at_fault_set = set(timestamps_at_fault_collisions)
-    common_set = set(timestamps_in_common_or_connected_route_objs)
-    collision_time_dict = {
-        collision.timestamp: list(collision.collisions_id_data.keys()) for collision in all_collisions
-    }
-    collided_track_ids: Set[str] = set()
+    if steps.shape[0] == 0:
+        return np.full(n_frames, np.inf, dtype=np.float64)
 
-    # Pre-batch INTERSECTION containment for all ego rear-axle poses in one C++ call!
     inter_mask: Optional[npt.NDArray[np.uint8]] = None
     batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None)
     supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
-    if (
-        batch_in_fn is not None
-        and n_frames > 0
-        and (supports_batch is None or supports_batch(SemanticMapLayer.INTERSECTION))
-    ):
-        ixs = np.empty(n_frames, dtype=np.float64)
-        iys = np.empty(n_frames, dtype=np.float64)
-        for i_f, st in enumerate(ego_states):
-            ra_f = st.rear_axle
-            ixs[i_f] = float(ra_f.x)
-            iys[i_f] = float(ra_f.y)
+    if batch_in_fn is not None and n_frames > 0 and (supports_batch is None or supports_batch(SemanticMapLayer.INTERSECTION)):
+        ixs = np.array([float(st.rear_axle.x) for st in ego_states], dtype=np.float64)
+        iys = np.array([float(st.rear_axle.y) for st in ego_states], dtype=np.float64)
         inter_mask = batch_in_fn(ixs, iys, SemanticMapLayer.INTERSECTION)
 
-    for idx, (ego_state, ts, ego_spd, obs) in enumerate(
-        zip(ego_states, ego_timestamps, ego_velocities, observations)
-    ):
-        ts_int = int(ts)
-        new_col = collision_time_dict.get(ts_int)
-        if new_col:
-            collided_track_ids.update(new_col)
-        if ts_int in at_fault_set:
-            out[idx] = 0.0
-            continue
-        spd_f = float(ego_spd)
-        if spd_f <= stopped_speed_threshold or steps.shape[0] == 0:
-            continue
-        ego_ra = ego_state.rear_axle
-        if ts_int not in common_set:
-            include_lateral = True
-        elif inter_mask is not None:
-            include_lateral = bool(inter_mask[idx])
-        else:
-            include_lateral = map_api.is_in_layer(ego_ra, layer=SemanticMapLayer.INTERSECTION)
+    def _solve(ego_state: EgoState, ego_ra: Any, spd_f: float, include_lateral: bool, objs: Any, collided: Set[str]) -> Optional[float]:
         ego_box = ego_state.car_footprint.oriented_box
         ec = ego_box._center
-        objs = obs.tracked_objects.tracked_objects
-        ttc = frame_c(
-            float(ego_ra.x),
-            float(ego_ra.y),
-            float(ego_ra.heading),
-            float(ec.x),
-            float(ec.y),
-            float(ec.heading),
-            float(ego_box._length),
-            float(ego_box._width),
-            spd_f,
-            1 if include_lateral else 0,
-            float(time_step_size),
-            float(time_horizon),
-            steps,
-            collided_track_ids,
-            objs,
-            Agent,
+        return frame_c(
+            float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading),
+            float(ec.x), float(ec.y), float(ec.heading),
+            float(ego_box._length), float(ego_box._width), spd_f,
+            1 if include_lateral else 0, float(time_step_size), float(time_horizon),
+            steps, collided, objs, Agent,
         )
-        if ttc is not None:
-            out[idx] = float(ttc)
-    return out
+
+    return _compute_ttc_loop(
+        ego_states, ego_timestamps, ego_velocities, observations, all_collisions,
+        timestamps_at_fault_collisions, timestamps_in_common_or_connected_route_objs,
+        map_api, stopped_speed_threshold, inter_mask, _solve,
+    )
 
 
 _CONCAT_DTYPE_CACHE: Dict[Tuple[Tuple[type, ...], bool], Any] = {}

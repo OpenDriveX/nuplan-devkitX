@@ -774,21 +774,16 @@ class SimulationTile:
 
         for layer_name, color in polygon_layer_names:
             map_polygon = MapPoint(point_2d=[])
-            # Render RoadBlock
             if layer_name == SemanticMapLayer.ROADBLOCK:
-                layer = vector_map[SemanticMapLayer.LANE] + vector_map[SemanticMapLayer.LANE_CONNECTOR]
-                for map_obj in layer:
-                    roadblock_id = map_obj.get_roadblock_id()
-                    if roadblock_id in roadblock_ids:
-                        coords = map_obj.polygon.exterior.coords
-                        points = [Point2D(x=x, y=y) for x, y in coords]
-                        map_polygon.point_2d.append(points)
+                objs = [
+                    o
+                    for o in (vector_map[SemanticMapLayer.LANE] + vector_map[SemanticMapLayer.LANE_CONNECTOR])
+                    if o.get_roadblock_id() in roadblock_ids
+                ]
             else:
-                layer = vector_map[layer_name]
-                for map_obj in layer:
-                    coords = map_obj.polygon.exterior.coords
-                    points = [Point2D(x=x, y=y) for x, y in coords]
-                    map_polygon.point_2d.append(points)
+                objs = vector_map[layer_name]
+            for map_obj in objs:
+                map_polygon.point_2d.append([Point2D(x=x, y=y) for x, y in map_obj.polygon.exterior.coords])
 
             polygon_source = ColumnDataSource(
                 dict(
@@ -893,34 +888,18 @@ class SimulationTile:
                 doc=self._doc,
             )
 
-        # Update ego state plot.
         main_figure.ego_state_plot.update_plot(
             main_figure=main_figure.figure,
             frame_index=frame_index,
             radius=self._radius,
             doc=self._doc,
         )
-
-        # Update ego pose trajectory state plot.
-        main_figure.ego_state_trajectory_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
-
-        # Update agent state plot.
-        main_figure.agent_state_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
-
-        # Update agent heading plot.
-        main_figure.agent_state_heading_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
+        for plot in (
+            main_figure.ego_state_trajectory_plot,
+            main_figure.agent_state_plot,
+            main_figure.agent_state_heading_plot,
+        ):
+            plot.update_plot(main_figure=main_figure.figure, frame_index=frame_index, doc=self._doc)
 
         def update_decorations() -> None:
             main_figure.figure.title.text = main_figure.figure_title_name_with_timestamp(frame_index=frame_index)

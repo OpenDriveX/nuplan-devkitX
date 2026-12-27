@@ -1814,6 +1814,57 @@ bool layer_nearest_point_raw(
     return true;
 }
 
+static void collect_containing_sorted(
+    void* ctx, GeosLayerIndex* idx, double x, double y,
+    std::vector<Py_ssize_t>& cands, std::vector<Py_ssize_t>& out) {
+    out.clear();
+    if (idx->n_valid == 0 || !std::isfinite(x) || !std::isfinite(y)) return;
+    layer_collect_point_candidates(ctx, idx, x, y, cands);
+    if (cands.size() > 1 && !idx->bvh_nodes.empty()) std::sort(cands.begin(), cands.end());
+    for (Py_ssize_t ci : cands) {
+        if (layer_geom_contains_xy(ctx, idx, ci, x, y)) out.push_back(ci);
+    }
+}
+
+static PyObject* py_int_list_from_vec(const std::vector<Py_ssize_t>& items) {
+    PyObject* res = PyList_New(static_cast<Py_ssize_t>(items.size()));
+    if (!res) return nullptr;
+    for (size_t j = 0; j < items.size(); ++j) {
+        PyObject* py_i = PyLong_FromSsize_t(items[j]);
+        if (!py_i) { Py_DECREF(res); return nullptr; }
+        PyList_SET_ITEM(res, static_cast<Py_ssize_t>(j), py_i);
+    }
+    return res;
+}
+
+static GeosLayerIndex* parse_xy_batch_args(
+    PyObject* args, bool has_out, Py_ssize_t expected_out_itemsize,
+    ScopedBuffer& xs_buf, ScopedBuffer& ys_buf, Py_buffer* out_view, Py_ssize_t& out_m) {
+    PyObject *cap = nullptr, *xs_obj = nullptr, *ys_obj = nullptr, *out_obj = nullptr;
+    const bool parsed = has_out
+        ? (PyArg_ParseTuple(args, "OOOO", &cap, &xs_obj, &ys_obj, &out_obj) != 0)
+        : (PyArg_ParseTuple(args, "OOO", &cap, &xs_obj, &ys_obj) != 0);
+    if (!parsed) return nullptr;
+    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
+    if (!idx) return nullptr;
+    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) return nullptr;
+    out_m = xs_buf.view.shape[0];
+    if (ys_buf.view.shape[0] != out_m) {
+        PyErr_SetString(PyExc_ValueError, "xs, ys length mismatch");
+        return nullptr;
+    }
+    if (has_out) {
+        if (PyObject_GetBuffer(out_obj, out_view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) return nullptr;
+        if (out_view->shape[0] != out_m ||
+            (expected_out_itemsize > 0 && out_view->itemsize != expected_out_itemsize)) {
+            PyBuffer_Release(out_view);
+            PyErr_SetString(PyExc_ValueError, "xs, ys, out length mismatch");
+            return nullptr;
+        }
+    }
+    return idx;
+}
+
 }  // namespace
 
 PyObject* py_geos_layer_index_create_c(PyObject* /*self*/, PyObject* args) {
@@ -1947,38 +1998,13 @@ PyObject* py_geos_layer_contains_xy_c(PyObject* /*self*/, PyObject* args) {
 PyObject* py_geos_layer_containing_indices_xy_c(PyObject* /*self*/, PyObject* args) {
     PyObject* cap = nullptr;
     double x = 0.0, y = 0.0;
-    if (!PyArg_ParseTuple(args, "Odd", &cap, &x, &y)) {
-        return nullptr;
-    }
+    if (!PyArg_ParseTuple(args, "Odd", &cap, &x, &y)) return nullptr;
     auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
     if (!idx) return nullptr;
-    PyObject* res = PyList_New(0);
-    if (!res) return nullptr;
-    if (idx->n_valid == 0 || !std::isfinite(x) || !std::isfinite(y)) {
-        return res;
-    }
-    void* ctx = g_geos.py_init_ctx();
-    thread_local std::vector<Py_ssize_t> cands;
-    layer_collect_point_candidates(ctx, idx, x, y, cands);
-    if (cands.size() > 1 && !idx->bvh_nodes.empty()) {
-        std::sort(cands.begin(), cands.end());
-    }
-    for (Py_ssize_t ci : cands) {
-        if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
-            PyObject* py_i = PyLong_FromSsize_t(ci);
-            if (!py_i) {
-                Py_DECREF(res);
-                return nullptr;
-            }
-            if (PyList_Append(res, py_i) != 0) {
-                Py_DECREF(py_i);
-                Py_DECREF(res);
-                return nullptr;
-            }
-            Py_DECREF(py_i);
-        }
-    }
-    return res;
+    void* ctx = (idx->n_valid > 0) ? g_geos.py_init_ctx() : nullptr;
+    thread_local std::vector<Py_ssize_t> cands, hits;
+    collect_containing_sorted(ctx, idx, x, y, cands, hits);
+    return py_int_list_from_vec(hits);
 }
 
 PyObject* py_geos_layer_nearest_xy_c(PyObject* /*self*/, PyObject* args) {
@@ -1999,29 +2025,11 @@ PyObject* py_geos_layer_nearest_xy_c(PyObject* /*self*/, PyObject* args) {
 }
 
 PyObject* py_geos_layer_distances_xy_batch_c(PyObject* /*self*/, PyObject* args) {
-    PyObject* cap = nullptr;
-    PyObject* xs_obj = nullptr;
-    PyObject* ys_obj = nullptr;
-    PyObject* out_obj = nullptr;
-    if (!PyArg_ParseTuple(args, "OOOO", &cap, &xs_obj, &ys_obj, &out_obj)) {
-        return nullptr;
-    }
-    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
-    if (!idx) return nullptr;
     ScopedBuffer xs_buf, ys_buf;
     Py_buffer out_view{};
-    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) {
-        return nullptr;
-    }
-    if (PyObject_GetBuffer(out_obj, &out_view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) {
-        return nullptr;
-    }
-    const Py_ssize_t m = xs_buf.view.shape[0];
-    if (ys_buf.view.shape[0] != m || out_view.shape[0] != m) {
-        PyBuffer_Release(&out_view);
-        PyErr_SetString(PyExc_ValueError, "xs, ys, out length mismatch");
-        return nullptr;
-    }
+    Py_ssize_t m = 0;
+    auto* idx = parse_xy_batch_args(args, true, 0, xs_buf, ys_buf, &out_view, m);
+    if (!idx) return nullptr;
     const auto* xs = static_cast<const double*>(xs_buf.view.buf);
     const auto* ys = static_cast<const double*>(ys_buf.view.buf);
     auto* out = static_cast<double*>(out_view.buf);
@@ -2029,40 +2037,20 @@ PyObject* py_geos_layer_distances_xy_batch_c(PyObject* /*self*/, PyObject* args)
     for (Py_ssize_t k = 0; k < m; ++k) {
         Py_ssize_t bi = -1;
         double bd = std::numeric_limits<double>::quiet_NaN();
-        if (layer_nearest_point_raw(ctx, idx, xs[k], ys[k], bi, bd)) {
-            out[k] = bd;
-        } else {
-            out[k] = std::numeric_limits<double>::quiet_NaN();
-        }
+        out[k] = layer_nearest_point_raw(ctx, idx, xs[k], ys[k], bi, bd)
+            ? bd
+            : std::numeric_limits<double>::quiet_NaN();
     }
     PyBuffer_Release(&out_view);
     Py_RETURN_NONE;
 }
 
 PyObject* py_geos_layer_contains_xy_batch_c(PyObject* /*self*/, PyObject* args) {
-    PyObject* cap = nullptr;
-    PyObject* xs_obj = nullptr;
-    PyObject* ys_obj = nullptr;
-    PyObject* out_obj = nullptr;
-    if (!PyArg_ParseTuple(args, "OOOO", &cap, &xs_obj, &ys_obj, &out_obj)) {
-        return nullptr;
-    }
-    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
-    if (!idx) return nullptr;
     ScopedBuffer xs_buf, ys_buf;
     Py_buffer out_view{};
-    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) {
-        return nullptr;
-    }
-    if (PyObject_GetBuffer(out_obj, &out_view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) {
-        return nullptr;
-    }
-    const Py_ssize_t m = xs_buf.view.shape[0];
-    if (ys_buf.view.shape[0] != m || out_view.shape[0] != m || out_view.itemsize != 1) {
-        PyBuffer_Release(&out_view);
-        PyErr_SetString(PyExc_ValueError, "xs, ys, out uint8 length mismatch");
-        return nullptr;
-    }
+    Py_ssize_t m = 0;
+    auto* idx = parse_xy_batch_args(args, true, 1, xs_buf, ys_buf, &out_view, m);
+    if (!idx) return nullptr;
     const auto* xs = static_cast<const double*>(xs_buf.view.buf);
     const auto* ys = static_cast<const double*>(ys_buf.view.buf);
     auto* out = static_cast<uint8_t*>(out_view.buf);
@@ -2094,57 +2082,20 @@ PyObject* py_geos_layer_contains_xy_batch_c(PyObject* /*self*/, PyObject* args) 
 }
 
 PyObject* py_geos_layer_containing_indices_xy_batch_c(PyObject* /*self*/, PyObject* args) {
-    PyObject* cap = nullptr;
-    PyObject* xs_obj = nullptr;
-    PyObject* ys_obj = nullptr;
-    if (!PyArg_ParseTuple(args, "OOO", &cap, &xs_obj, &ys_obj)) {
-        return nullptr;
-    }
-    auto* idx = static_cast<GeosLayerIndex*>(PyCapsule_GetPointer(cap, kGeosLayerIndexCapsuleName));
-    if (!idx) return nullptr;
     ScopedBuffer xs_buf, ys_buf;
-    if (!xs_buf.acquire(xs_obj) || !ys_buf.acquire(ys_obj)) {
-        return nullptr;
-    }
-    const Py_ssize_t m = xs_buf.view.shape[0];
-    if (ys_buf.view.shape[0] != m) {
-        PyErr_SetString(PyExc_ValueError, "xs, ys length mismatch");
-        return nullptr;
-    }
+    Py_ssize_t m = 0;
+    auto* idx = parse_xy_batch_args(args, false, 0, xs_buf, ys_buf, nullptr, m);
+    if (!idx) return nullptr;
     PyObject* out_list = PyList_New(m);
     if (!out_list) return nullptr;
     void* ctx = (idx->n_valid > 0) ? g_geos.py_init_ctx() : nullptr;
-    thread_local std::vector<Py_ssize_t> cands;
-    thread_local std::vector<Py_ssize_t> hits;
+    thread_local std::vector<Py_ssize_t> cands, hits;
+    const auto* xs = static_cast<const double*>(xs_buf.view.buf);
+    const auto* ys = static_cast<const double*>(ys_buf.view.buf);
     for (Py_ssize_t k = 0; k < m; ++k) {
-        hits.clear();
-        const double x = static_cast<const double*>(xs_buf.view.buf)[k];
-        const double y = static_cast<const double*>(ys_buf.view.buf)[k];
-        if (idx->n_valid > 0 && std::isfinite(x) && std::isfinite(y)) {
-            layer_collect_point_candidates(ctx, idx, x, y, cands);
-            if (cands.size() > 1 && !idx->bvh_nodes.empty()) {
-                std::sort(cands.begin(), cands.end());
-            }
-            for (Py_ssize_t ci : cands) {
-                if (layer_geom_contains_xy(ctx, idx, ci, x, y)) {
-                    hits.push_back(ci);
-                }
-            }
-        }
-        PyObject* sub = PyList_New(static_cast<Py_ssize_t>(hits.size()));
-        if (!sub) {
-            Py_DECREF(out_list);
-            return nullptr;
-        }
-        for (size_t j = 0; j < hits.size(); ++j) {
-            PyObject* py_i = PyLong_FromSsize_t(hits[j]);
-            if (!py_i) {
-                Py_DECREF(sub);
-                Py_DECREF(out_list);
-                return nullptr;
-            }
-            PyList_SET_ITEM(sub, static_cast<Py_ssize_t>(j), py_i);
-        }
+        collect_containing_sorted(ctx, idx, xs[k], ys[k], cands, hits);
+        PyObject* sub = py_int_list_from_vec(hits);
+        if (!sub) { Py_DECREF(out_list); return nullptr; }
         PyList_SET_ITEM(out_list, k, sub);
     }
     return out_list;

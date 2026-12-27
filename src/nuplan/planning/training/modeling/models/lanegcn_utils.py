@@ -1,5 +1,5 @@
 from math import gcd
-from typing import Dict, List
+from typing import Any, Dict
 
 import torch
 import torch.nn as nn
@@ -117,10 +117,64 @@ class GraphAttention(nn.Module):
         return dst_node_output_features
 
 
+def _run_graph_attention_stack(
+    layers: nn.ModuleList,
+    src_feat: torch.Tensor,
+    src_pos: torch.Tensor,
+    dst_feat: torch.Tensor,
+    dst_pos: torch.Tensor,
+) -> torch.Tensor:
+    for layer in layers:
+        dst_feat = layer(src_feat, src_pos, dst_feat, dst_pos)
+    return dst_feat
+
+
+def _build_fusion_net(
+    feat_len: int,
+    scales: range,
+    num_blocks: int,
+    num_groups: int,
+    norm_key: str,
+    proj_key: str,
+) -> nn.ModuleDict:
+    keys = ["center", norm_key, proj_key, *(f"{p}{s}" for s in scales for p in ("pre", "suc"))]
+    net: Dict[str, nn.ModuleList] = {}
+    for key in keys:
+        if key == norm_key:
+            mods = [nn.GroupNorm(gcd(num_groups, feat_len), feat_len) for _ in range(num_blocks)]
+        elif key == proj_key:
+            mods = [LinearWithGroupNorm(feat_len, feat_len, num_groups=num_groups, activation=False) for _ in range(num_blocks)]
+        else:
+            mods = [nn.Linear(feat_len, feat_len, bias=False) for _ in range(num_blocks)]
+        net[key] = nn.ModuleList(mods)
+    return nn.ModuleDict(net)
+
+
+def _run_fusion_blocks(
+    fusion_net: nn.ModuleDict,
+    x: torch.Tensor,
+    scales: range,
+    norm_key: str,
+    proj_key: str,
+    relu: nn.Module,
+    get_edges: Any,
+) -> torch.Tensor:
+    residual = x
+    for idx in range(len(fusion_net["center"])):
+        temp = fusion_net["center"][idx](x)
+        for s in scales:
+            for prefix in ("pre", "suc"):
+                src_idx, dst_idx = get_edges(prefix, s)
+                temp.index_add_(0, dst_idx, fusion_net[f"{prefix}{s}"][idx](x[src_idx]))
+        x = relu(fusion_net[norm_key][idx](temp))
+        x = fusion_net[proj_key][idx](x)
+        x = relu(x + residual)
+        residual = x
+    return x
+
+
 class Actor2LaneAttention(nn.Module):
-    """
-    Actor-to-Lane attention module.
-    """
+    """Actor-to-Lane attention module."""
 
     def __init__(
         self,
@@ -130,28 +184,13 @@ class Actor2LaneAttention(nn.Module):
         dist_threshold_m: float,
         num_groups: int = 1,
     ) -> None:
-        """
-        :param actor_feature_len: Actor feature length.
-        :param lane_feature_len: Lane feature length.
-        :param num_attention_layers: Number of times to repeatedly apply the attention layer.
-        :param dist_threshold_m: Distance threshold in meters. We only aggregate map-to-actor node information if the
-                                 actor nodes are within this distance threshold from the lane nodes. The value used
-                                 in the LaneGCN paper is 100 meters.
-        :param num_groups: Number of groups in groupnorm layer.
-        """
         super().__init__()
-
-        # TODO: use VectorMap to replace the 6 below
-        extra_lane_feature_dim = 6
         self.lane_meta = LinearWithGroupNorm(
-            lane_feature_len + extra_lane_feature_dim, lane_feature_len, num_groups=num_groups, activation=False
+            lane_feature_len + 6, lane_feature_len, num_groups=num_groups, activation=False
         )
-
-        attention_layers = [
+        self.attention_layers = nn.ModuleList(
             GraphAttention(actor_feature_len, lane_feature_len, dist_threshold_m) for _ in range(num_attention_layers)
-        ]
-
-        self.attention_layers = nn.ModuleList(attention_layers)
+        )
 
     def forward(
         self,
@@ -161,58 +200,22 @@ class Actor2LaneAttention(nn.Module):
         lane_meta: torch.Tensor,
         lane_centers: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Perform Actor-to-Lane attention.
-
-        :param actor_features: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features.
-        :param actor_centers: <torch.FloatTensor: num_actors, 2>. (x, y) positions of the actors.
-        :param lane_features: <torch.FloatTensor: num_lanes, lane_feature_len>. Lane features.
-            Features corresponding to map nodes.
-        :param lane_meta: <torch.FloatTensor: num_lanes, meta_feature_len>. Lane meta feature (TL,
-            goal)
-        :param lane_centers: <torch.FloatTensor: num_lanes, 2>. (x, y) positions of the lanes.
-        :return: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features after
-            aggregating the lane features.
-        """
-        lane_features = torch.cat((lane_features, lane_meta), dim=1)
-        lane_features = self.lane_meta(lane_features)
-
-        for attention_layer in self.attention_layers:
-            lane_features = attention_layer(
-                actor_features,
-                actor_centers,
-                lane_features,
-                lane_centers,
-            )
-
-        return lane_features
+        lane_features = self.lane_meta(torch.cat((lane_features, lane_meta), dim=1))
+        return _run_graph_attention_stack(
+            self.attention_layers, actor_features, actor_centers, lane_features, lane_centers
+        )
 
 
 class Lane2ActorAttention(nn.Module):
-    """
-    Lane-to-Actor attention module.
-    """
+    """Lane-to-Actor attention module."""
 
     def __init__(
         self, lane_feature_len: int, actor_feature_len: int, num_attention_layers: int, dist_threshold_m: float
     ) -> None:
-        """
-        :param lane_feature_len: Lane feature length.
-        :param actor_feature_len: Actor feature length.
-        :param num_attention_layers: Number of times to repeatedly apply the attention layer.
-        :param dist_threshold_m:
-            Distance threshold in meters.
-            We only aggregate map-to-actor node
-            information if the actor nodes are within this distance threshold from the lane nodes.
-            The value used in the LaneGCN paper is 100 meters.
-        """
         super().__init__()
-
-        attention_layers = [
+        self.attention_layers = nn.ModuleList(
             GraphAttention(lane_feature_len, actor_feature_len, dist_threshold_m) for _ in range(num_attention_layers)
-        ]
-
-        self.attention_layers = nn.ModuleList(attention_layers)
+        )
 
     def forward(
         self,
@@ -221,82 +224,28 @@ class Lane2ActorAttention(nn.Module):
         actor_features: torch.Tensor,
         actor_centers: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Perform Lane-to-Actor attention.
-
-        :param actor_features: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features.
-        :param actor_centers: <torch.FloatTensor: num_actors, 2>. (x, y) positions of the actors.
-        :param lane_features: <torch.FloatTensor: num_lanes, lane_feature_len>. Lane features.
-            Features corresponding to map nodes.
-        :param lane_centers: <torch.FloatTensor: num_lanes, 2>. (x, y) positions of the lanes.
-        :return: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features after
-            aggregating the lane features.
-        """
-        for attention_layer in self.attention_layers:
-            actor_features = attention_layer(
-                lane_features,
-                lane_centers,
-                actor_features,
-                actor_centers,
-            )
-
-        return actor_features
+        return _run_graph_attention_stack(
+            self.attention_layers, lane_features, lane_centers, actor_features, actor_centers
+        )
 
 
 class Actor2ActorAttention(nn.Module):
-    """
-    Actor-to-Actor attention module.
-    """
+    """Actor-to-Actor attention module."""
 
     def __init__(self, actor_feature_len: int, num_attention_layers: int, dist_threshold_m: float) -> None:
-        """
-        :param actor_feature_len: Actor feature length.
-        :param num_attention_layers: Number of times to repeatedly apply the attention layer.
-        :param dist_threshold_m:
-            Distance threshold in meters.
-            We only aggregate actor-to-actor node
-            information if the actor nodes are within this distance threshold from the other actor nodes.
-            The value used in the LaneGCN paper is 30 meters.
-        """
         super().__init__()
-
-        attention_layers = [
+        self.attention_layers = nn.ModuleList(
             GraphAttention(actor_feature_len, actor_feature_len, dist_threshold_m) for _ in range(num_attention_layers)
-        ]
+        )
 
-        self.attention_layers = nn.ModuleList(attention_layers)
-
-    def forward(
-        self,
-        actor_features: torch.Tensor,
-        actor_centers: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Perform Actor-to-Actor attention.
-
-        :param actor_features: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features.
-        :param actor_centers: <torch.FloatTensor: num_actors, 2>. (x, y) positions of the actors.
-        :return: <torch.FloatTensor: num_actors, actor_feature_len>. Actor features after aggregating the lane features.
-        """
-        for attention_layer in self.attention_layers:
-            actor_features = attention_layer(
-                actor_features,
-                actor_centers,
-                actor_features,
-                actor_centers,
-            )
-
-        return actor_features
+    def forward(self, actor_features: torch.Tensor, actor_centers: torch.Tensor) -> torch.Tensor:
+        return _run_graph_attention_stack(
+            self.attention_layers, actor_features, actor_centers, actor_features, actor_centers
+        )
 
 
 class LaneNet(nn.Module):
-    """
-    Lane feature extractor with either lane graph convolution
-    Based on the dilated LaneConv, LaneNet builds a multi-scale LaneConv operator to extract
-    lane information. It is composed of LaneConv residual blocks, which are the stack of a LaneConv
-    and a linear layer, as well as a shortcut. Layer normalization and ReLU are used after each
-    LaneConv and linear layer.
-    """
+    """Lane feature extractor with multi-scale LaneConv residual blocks."""
 
     def __init__(
         self,
@@ -307,21 +256,7 @@ class LaneNet(nn.Module):
         is_map_feat: bool,
         num_groups: int = 1,
     ) -> None:
-        """
-        Constructs LaneGraphCNN layer for LaneGCN. It consists of several modules that performs
-        multi-scale graph convolution based on lane connections. Essentially allow lane feature to
-        capture the long range lane topology and information.
-        :param lane_input_len: Raw feature size of lane vector representation (e.g. 2 if using
-            average of x,y coordinates of lane end points)
-        :param lane_feature_len: Feature size of lane nodes.
-        :param num_scales: Number of scales to extend the predecessor and successor lane nodes.
-        :param num_residual_blocks: Number of residual blocks for the GCN (LaneGCN uses 4).
-        :param is_map_feat: if set to True, output max pooling over the lane features so it can
-            be used as a map feature, otherwise output lane features as is.
-        :param num_groups: Number of groups in groupnorm layer.
-        """
         super().__init__()
-
         self.is_map_feat = is_map_feat
         self.num_scales = num_scales
         self.num_residual_blocks = num_residual_blocks
@@ -331,103 +266,28 @@ class LaneNet(nn.Module):
             nn.ReLU(inplace=True),
             LinearWithGroupNorm(lane_feature_len, lane_feature_len, num_groups=num_groups, activation=False),
         )
-
         self._seg = nn.Sequential(
             nn.Linear(lane_input_len, lane_feature_len),
             nn.ReLU(inplace=True),
             LinearWithGroupNorm(lane_feature_len, lane_feature_len, num_groups=num_groups, activation=False),
         )
-
         self._relu = nn.ReLU(inplace=True)
-
-        fusion_components = ['center', 'group_norm', 'linear_w_group_norm']
-        for scale in range(1, num_scales + 1):
-            fusion_components.append(f"pre{scale}")
-            fusion_components.append(f"suc{scale}")
-
-        fusion_net: Dict[str, List[nn.module]] = dict()
-        for key in fusion_components:
-            fusion_net[key] = []
-
-        for _ in range(num_residual_blocks):  # number of residual blocks - set to 4 in LaneGCN
-            for key in fusion_net:
-                if key in ['group_norm']:
-                    fusion_net[key].append(nn.GroupNorm(gcd(num_groups, lane_feature_len), lane_feature_len))
-                elif key in ['linear_w_group_norm']:
-                    fusion_net[key].append(
-                        LinearWithGroupNorm(lane_feature_len, lane_feature_len, num_groups=num_groups, activation=False)
-                    )
-                else:
-                    fusion_net[key].append(nn.Linear(lane_feature_len, lane_feature_len, bias=False))
-
-        for key in fusion_net:
-            fusion_net[key] = nn.ModuleList(fusion_net[key])
-
-        self.fusion_net = nn.ModuleDict(fusion_net)
+        self.fusion_net = _build_fusion_net(
+            lane_feature_len, range(1, num_scales + 1), num_residual_blocks, num_groups, "group_norm", "linear_w_group_norm"
+        )
 
     def forward(self, coords: torch.Tensor, conns: torch.Tensor) -> torch.FloatTensor:
-        """
-        :param coords:<torch.FloatTensor: num_lanes, 2, 2>. Coordindates of the start and
-                    end point of each lane segment.
-        :param conns:<torch.LongTensor: num_scale, num_connections, 2>. Indices of the predecessor
-                    and successor segment pair with different scale/hop.
-        :return:
-            lane_features: <torch.FloatTensor: num lane segments across all batches,
-               map feature size>. Features corresponding to lane nodes, updated with
-               information from adjacent lane nodes.
-        """
-        lane_centers = coords.mean(axis=1)  # average between start and end point of lane
-        lane_diff = coords[:, 1] - coords[:, 0]
-
-        lane_features = self.input(lane_centers)
-        lane_features += self._seg(lane_diff)
-        lane_features = self._relu(lane_features)  # Generating x_i for all lane nodes
-
-        # fusion_net map
-        residual = lane_features
-        for idx in range(self.num_residual_blocks):  # stack of N multi-scale residual blocks
-            temp_features = self.fusion_net['center'][idx](lane_features)
-            for key in self.fusion_net:
-                # predecessor nodes
-                if key.startswith('pre'):
-                    scale = int(key[3:])
-                    # 3 is used to extract the corresponding module. i.e. 1 in 'pre_1'
-                    connections = conns[scale]
-                    src_node_idx = connections[:, 1]
-                    dst_node_idx = connections[:, 0]
-                    temp_features.index_add_(
-                        0,
-                        dst_node_idx,
-                        self.fusion_net[key][idx](lane_features[src_node_idx]),
-                    )
-
-                if key.startswith('suc'):  # successor nodes
-                    scale = int(key[3:])
-                    # 3 is used to extract the corresponding module. i.e. 1 in 'suc_1'
-                    connections = conns[scale]
-                    src_node_idx = connections[:, 0]
-                    dst_node_idx = connections[:, 1]
-                    temp_features.index_add_(
-                        0,
-                        dst_node_idx,
-                        self.fusion_net[key][idx](lane_features[src_node_idx]),
-                    )
-
-            lane_features = self.fusion_net['group_norm'][idx](temp_features)
-            lane_features = self._relu(lane_features)
-
-            lane_features = self.fusion_net['linear_w_group_norm'][idx](lane_features)
-
-            # Layer normalization and ReLU are used after each LaneConv and linear layer.
-            lane_features += residual
-            lane_features = self._relu(lane_features)
-
-            residual = lane_features
-
-        if self.is_map_feat:
-            return torch.max(lane_features, 0, keepdim=True)[0]
-        else:
-            return lane_features
+        lane_features = self._relu(self.input(coords.mean(axis=1)) + self._seg(coords[:, 1] - coords[:, 0]))
+        lane_features = _run_fusion_blocks(
+            self.fusion_net,
+            lane_features,
+            range(1, self.num_scales + 1),
+            "group_norm",
+            "linear_w_group_norm",
+            self._relu,
+            lambda p, s: (conns[s][:, 1], conns[s][:, 0]) if p == "pre" else (conns[s][:, 0], conns[s][:, 1]),
+        )
+        return torch.max(lane_features, 0, keepdim=True)[0] if self.is_map_feat else lane_features
 
 
 class Lane2Lane(nn.Module):
@@ -440,90 +300,29 @@ class Lane2Lane(nn.Module):
         num_res_blocks: int,
         num_groups: int = 1,
     ) -> None:
-        """
-        Constructs Fusion Net among lane nodes.
-        :param lane_feature_len: Feature size of lane nodes.
-        :param num_scales: Number of scales to extend the predecessor and successor lane nodes.
-        :param num_res_blocks: Number of residual blocks for the GCN (LaneGCN uses 4).
-        :param num_groups: Number of groups in groupnorm layer.
-        """
         super().__init__()
-
-        fusion_components = ['center', 'normalize', 'center2']
-        for scale in range(num_scales):
-            fusion_components.append(f"pre{scale}")
-            fusion_components.append(f"suc{scale}")
-
-        fusion_net: Dict[str, nn.ModuleList] = dict()
-        for key in fusion_components:
-            fusion_net[key] = []
-
-        for _ in range(num_res_blocks):
-            for key in fusion_net:
-                if key in ['normalize']:
-                    fusion_net[key].append(nn.GroupNorm(gcd(num_groups, lane_feature_len), lane_feature_len))
-                elif key in ['center2']:
-                    fusion_net[key].append(
-                        LinearWithGroupNorm(lane_feature_len, lane_feature_len, num_groups=num_groups, activation=False)
-                    )
-                else:
-                    fusion_net[key].append(nn.Linear(lane_feature_len, lane_feature_len, bias=False))
-
-        for key in fusion_net:
-            fusion_net[key] = nn.ModuleList(fusion_net[key])
-
-        self.fusion_net = nn.ModuleDict(fusion_net)
+        self._num_scales = num_scales
+        self.fusion_net = _build_fusion_net(
+            lane_feature_len, range(num_scales), num_res_blocks, num_groups, "normalize", "center2"
+        )
         self._relu = nn.ReLU(inplace=True)
 
     def forward(
         self, lane_features: torch.FloatTensor, lane_graph: Dict[str, Dict[str, torch.Tensor]]
     ) -> torch.FloatTensor:
-        """
-        Propagate the model.
-        :param lane_features: <torch.FloatTensor: num lane nodes across all batches,
-            lane node feature size>. Features corresponding to lane nodes.
-        :param lane_graph: <Dict[str, List[torch.Tensor]]: Extracted lane graph from MapNet()>
-            n_hop_pre: List of n_hop pre neighbor node index, torch.Tensor: num of lane nodes
-            suc: List of cooresponding successor nodes, torch.Tensor: num of lane nodes
-            n_hop_suc: List of n_hop suc neighbor node index, torch.Tensor: num of lane nodes
-            pre: List of cooresponding precessor nodes, torch.Tensor: num of lane nodes
-        :return: lane_features: <torch.FloatTensor: num lane segments across all batches,
-                                map feature size>.
-            Features corresponding to lane nodes, updated with information from adjacent
-                lane nodes.
-        """
-        res = lane_features
-
-        for idx in range(len(self.fusion_net['center'])):
-            temp = self.fusion_net['center'][idx](lane_features)
-
-            for key in self.fusion_net:
-                if key.startswith('pre'):
-                    k2 = int(key[3:])
-                    temp.index_add_(
-                        0,
-                        lane_graph['suc'][str(k2)],
-                        self.fusion_net[key][idx](lane_features[lane_graph['n_hop_pre'][str(k2)]]),
-                    )
-
-                if key.startswith('suc'):
-                    k2 = int(key[3:])
-                    temp.index_add_(
-                        0,
-                        lane_graph['pre'][str(k2)],
-                        self.fusion_net[key][idx](lane_features[lane_graph['n_hop_suc'][str(k2)]]),
-                    )
-
-            lane_features = self.fusion_net['normalize'][idx](temp)
-            lane_features = self._relu(lane_features)
-
-            lane_features = self.fusion_net['center2'][idx](lane_features)
-            lane_features += res
-            lane_features = self._relu(lane_features)
-
-            res = lane_features
-
-        return lane_features
+        return _run_fusion_blocks(
+            self.fusion_net,
+            lane_features,
+            range(self._num_scales),
+            "normalize",
+            "center2",
+            self._relu,
+            lambda p, k: (
+                (lane_graph["n_hop_pre"][str(k)], lane_graph["suc"][str(k)])
+                if p == "pre"
+                else (lane_graph["n_hop_suc"][str(k)], lane_graph["pre"][str(k)])
+            ),
+        )
 
 
 class LinearWithGroupNorm(nn.Module):

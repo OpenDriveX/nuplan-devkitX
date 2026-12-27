@@ -111,6 +111,25 @@ def _pack_ego_states_f64(ego_states: Sequence[EgoState], cpp: Optional[Any] = No
     return ego_f64, ts_i64
 
 
+def _resolve_map_cpp_inputs(
+    map_api: Any,
+    route_roadblock_ids: Optional[Sequence[Any]],
+    traffic_light_data: Sequence[Any],
+    req_attr: str,
+) -> Optional[Tuple[Any, str, List[int], List[int], List[int]]]:
+    cpp = _cpp_features_enabled()
+    if cpp is None or not hasattr(cpp, req_attr):
+        return None
+    gpkg_path = resolve_native_gpkg_path(map_api)
+    if gpkg_path is None:
+        return None
+    route_fids = _parse_int_fids(route_roadblock_ids)
+    parsed_tl = _parse_tl_data(traffic_light_data)
+    if route_fids is None or parsed_tl is None:
+        return None
+    return cpp, gpkg_path, route_fids, parsed_tl[0], parsed_tl[1]
+
+
 # ---------------------------------------------------------------------------
 # 1. VectorSetMapFeatureBuilder C++20 fast path
 # ---------------------------------------------------------------------------
@@ -121,25 +140,14 @@ def fast_build_vector_set_map(
     route_roadblock_ids: Optional[Sequence[Any]],
     traffic_light_data: Sequence[Any],
 ) -> Optional[Any]:
-    cpp = _cpp_features_enabled()
-    if cpp is None:
-        return None
     interp = str(builder.interpolation_method)
-    if interp not in ("linear", "area"):
-        return None
     feats = list(builder.map_features)
-    if any(fn not in _SUPPORTED_VSM_FEATURES for fn in feats):
+    if interp not in ("linear", "area") or any(fn not in _SUPPORTED_VSM_FEATURES for fn in feats):
         return None
-    gpkg_path = resolve_native_gpkg_path(map_api)
-    if gpkg_path is None:
+    resolved = _resolve_map_cpp_inputs(map_api, route_roadblock_ids, traffic_light_data, "extract_vector_set_map_c")
+    if resolved is None:
         return None
-    route_fids = _parse_int_fids(route_roadblock_ids)
-    if route_fids is None:
-        return None
-    parsed_tl = _parse_tl_data(traffic_light_data)
-    if parsed_tl is None:
-        return None
-    tl_fids, tl_statuses = parsed_tl
+    cpp, gpkg_path, route_fids, tl_fids, tl_statuses = resolved
 
     res = cpp.extract_vector_set_map_c(
         gpkg_path,
@@ -180,9 +188,6 @@ def fast_build_vector_map(
     route_roadblock_ids: Optional[Sequence[Any]],
     traffic_light_data: Sequence[Any],
 ) -> Optional[Any]:
-    cpp = _cpp_features_enabled()
-    if cpp is None or not hasattr(cpp, "extract_vector_map_c"):
-        return None
     raw_scales = builder._connection_scales
     if raw_scales is not None:
         scales = list(raw_scales)
@@ -190,16 +195,10 @@ def fast_build_vector_map(
             return None
     else:
         scales = []
-    gpkg_path = resolve_native_gpkg_path(map_api)
-    if gpkg_path is None:
+    resolved = _resolve_map_cpp_inputs(map_api, route_roadblock_ids, traffic_light_data, "extract_vector_map_c")
+    if resolved is None:
         return None
-    route_fids = _parse_int_fids(route_roadblock_ids)
-    if route_fids is None:
-        return None
-    parsed_tl = _parse_tl_data(traffic_light_data)
-    if parsed_tl is None:
-        return None
-    tl_fids, tl_statuses = parsed_tl
+    cpp, gpkg_path, route_fids, tl_fids, tl_statuses = resolved
 
     res = cpp.extract_vector_map_c(
         gpkg_path,
@@ -357,6 +356,43 @@ def _extract_agents_core_from_obs_list(
     )
 
 
+def _finish_agents_feature(
+    builder: Any,
+    cpp: Any,
+    sampled_ego: Sequence[EgoState],
+    timestamps_i64: Optional[np.ndarray],
+    sampled_obs: Sequence[Any],
+    *,
+    generic_mode: bool,
+    zero_copy: bool,
+) -> Optional[Any]:
+    want_enums = [TrackedObjectType[name] for name in builder.agent_features] if generic_mode else [builder.object_type]
+    res = _extract_agents_core_from_obs_list(
+        cpp, sampled_ego, timestamps_i64, sampled_obs, want_enums, generic_mode=generic_mode  # type: ignore[arg-type]
+    )
+    if res is None:
+        return None
+    ego_arr, agents_list = res
+    if generic_mode:
+        from nuplan.planning.training.preprocessing.features.generic_agents import GenericAgents
+
+        agents_dict = {name: [arr] for name, arr in zip(builder.agent_features, agents_list)}
+        if zero_copy and "EGO" not in agents_dict:
+            obj = object.__new__(GenericAgents)
+            obj.ego = [ego_arr]
+            obj.agents = agents_dict
+            return obj
+        return GenericAgents(ego=[ego_arr], agents=agents_dict)
+    from nuplan.planning.training.preprocessing.features.agents import Agents
+
+    if zero_copy:
+        obj_a = object.__new__(Agents)
+        obj_a.ego = [ego_arr]
+        obj_a.agents = [agents_list[0]]
+        return obj_a
+    return Agents(ego=[ego_arr], agents=[agents_list[0]])
+
+
 def fast_build_agents_from_simulation(
     builder: Any,
     current_input: Any,
@@ -379,8 +415,6 @@ def fast_build_agents_from_simulation(
     if not sample_interval:
         return None
 
-    present_ego_state = ego_buf[-1]
-    present_observation = obs_buf[-1]
     n_past = len(obs_buf) - 1
     si_key = (builder.num_past_poses, builder.past_time_horizon, sample_interval)
     si_cache = getattr(builder, "_fast_sample_indices_cache", None)
@@ -394,38 +428,9 @@ def fast_build_agents_from_simulation(
         builder._fast_sample_indices_cache = (si_key, pos_indices)
     if n_past <= 0 or (pos_indices and max(pos_indices) > n_past):
         return None
-    sampled_obs = [obs_buf[n_past - idx] for idx in pos_indices]
-    sampled_ego = [ego_buf[n_past - idx] for idx in pos_indices]
-    sampled_obs.append(present_observation)
-    sampled_ego.append(present_ego_state)
-
-    if generic_mode:
-        want_enums = [TrackedObjectType[name] for name in builder.agent_features]
-    else:
-        want_enums = [builder.object_type]
-
-    res = _extract_agents_core_from_obs_list(
-        cpp, sampled_ego, None, sampled_obs, want_enums, generic_mode=generic_mode  # type: ignore[arg-type]
-    )
-    if res is None:
-        return None
-    ego_arr, agents_list = res
-    if generic_mode:
-        from nuplan.planning.training.preprocessing.features.generic_agents import GenericAgents
-
-        agents_dict = {name: [arr] for name, arr in zip(builder.agent_features, agents_list)}
-        if "EGO" not in agents_dict:
-            obj = object.__new__(GenericAgents)
-            obj.ego = [ego_arr]
-            obj.agents = agents_dict
-            return obj
-        return GenericAgents(ego=[ego_arr], agents=agents_dict)
-    from nuplan.planning.training.preprocessing.features.agents import Agents
-
-    obj_a = object.__new__(Agents)
-    obj_a.ego = [ego_arr]
-    obj_a.agents = [agents_list[0]]
-    return obj_a
+    sampled_obs = [obs_buf[n_past - idx] for idx in pos_indices] + [obs_buf[-1]]
+    sampled_ego = [ego_buf[n_past - idx] for idx in pos_indices] + [ego_buf[-1]]
+    return _finish_agents_feature(builder, cpp, sampled_ego, None, sampled_obs, generic_mode=generic_mode, zero_copy=True)
 
 
 def fast_build_agents_from_scenario(
@@ -438,49 +443,27 @@ def fast_build_agents_from_scenario(
     if cpp is None:
         return None
 
-    anchor_ego = scenario.initial_ego_state
-    past_ego = list(
+    sampled_ego = list(
         scenario.get_ego_past_trajectory(
             iteration=0, num_samples=builder.num_past_poses, time_horizon=builder.past_time_horizon
         )
-    )
-    sampled_ego = past_ego + [anchor_ego]
+    ) + [scenario.initial_ego_state]
     past_ts = list(
         scenario.get_past_timestamps(
             iteration=0, num_samples=builder.num_past_poses, time_horizon=builder.past_time_horizon
         )
     ) + [scenario.start_time]
     ts_i64 = np.asarray([t.time_us for t in past_ts], dtype=np.int64)
-
-    present_obs = scenario.initial_tracked_objects
-    past_obs = list(
+    sampled_obs = list(
         scenario.get_past_tracked_objects(
             iteration=0, time_horizon=builder.past_time_horizon, num_samples=builder.num_past_poses
         )
-    )
-    sampled_obs = past_obs + [present_obs]
+    ) + [scenario.initial_tracked_objects]
     if len(sampled_ego) != len(sampled_obs) or len(sampled_obs) <= 2:
         return None
-
-    if generic_mode:
-        want_enums = [TrackedObjectType[name] for name in builder.agent_features]
-    else:
-        want_enums = [builder.object_type]
-
-    res = _extract_agents_core_from_obs_list(
-        cpp, sampled_ego, ts_i64, sampled_obs, want_enums, generic_mode=generic_mode
+    return _finish_agents_feature(
+        builder, cpp, sampled_ego, ts_i64, sampled_obs, generic_mode=generic_mode, zero_copy=False
     )
-    if res is None:
-        return None
-    ego_arr, agents_list = res
-    if generic_mode:
-        from nuplan.planning.training.preprocessing.features.generic_agents import GenericAgents
-
-        agents_dict = {name: [arr] for name, arr in zip(builder.agent_features, agents_list)}
-        return GenericAgents(ego=[ego_arr], agents=agents_dict)
-    from nuplan.planning.training.preprocessing.features.agents import Agents
-
-    return Agents(ego=[ego_arr], agents=[agents_list[0]])
 
 
 # ---------------------------------------------------------------------------

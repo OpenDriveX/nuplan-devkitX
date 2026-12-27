@@ -488,35 +488,6 @@ static inline void idm_solve_euler_raw(
     out_v = std::max(v0 + dt * a_clamped, 0.0);
 }
 
-// Compute exact conservative GEOS miter multiplier for a polyline (default GEOS mitre_limit = 5.0).
-static inline double compute_polyline_miter_mult(const double* pts, Py_ssize_t m) noexcept {
-    if (m <= 2) return 1.0;
-    double max_mult = 1.0;
-    double prev_ux = 0.0, prev_uy = 0.0;
-    bool has_prev = false;
-    for (Py_ssize_t j = 0; j < m - 1; ++j) {
-        const double dx = pts[2 * j + 2] - pts[2 * j];
-        const double dy = pts[2 * j + 3] - pts[2 * j + 1];
-        const double len = std::hypot(dx, dy);
-        if (len <= 1e-12) continue;
-        const double ux = dx / len;
-        const double uy = dy / len;
-        if (has_prev) {
-            const double cos_a = std::clamp(prev_ux * ux + prev_uy * uy, -1.0, 1.0);
-            const double half_cos2 = 0.5 * (1.0 + cos_a);
-            const double mult = (half_cos2 > 1e-6) ? (1.0 / std::sqrt(half_cos2)) : 5.0;
-            if (mult > max_mult) {
-                max_mult = mult;
-                if (max_mult >= 5.0) return 5.0;
-            }
-        }
-        prev_ux = ux;
-        prev_uy = uy;
-        has_prev = true;
-    }
-    return (max_mult > 5.0) ? 5.0 : max_mult;
-}
-
 // De Boor bit-exact slice_path_up_to into absolute coords (matching fast_path_trim_up_to_xy).
 static inline void slice_path_up_to_deboor_abs_tl(
     const double* prog,
@@ -609,162 +580,7 @@ static inline bool fill_box_corners_algo(
     return true;
 }
 
-// Exact GEOS Distance::pointToSegment / LineSegment::closestPoint + Coordinate::distance (std::sqrt!).
-static inline double geos_pt_seg_dist_exact(
-    double px, double py, double ax, double ay, double bx, double by, double& out_r) noexcept {
-    if (ax == bx && ay == by) {
-        out_r = 0.0;
-        const double dx = px - ax, dy = py - ay;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    const double abx = bx - ax, aby = by - ay;
-    const double len2 = abx * abx + aby * aby;
-    const double r = ((px - ax) * abx + (py - ay) * aby) / len2;
-    if (r <= 0.0) {
-        out_r = 0.0;
-        const double dx = px - ax, dy = py - ay;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    if (r >= 1.0) {
-        out_r = 1.0;
-        const double dx = px - bx, dy = py - by;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    out_r = r;
-    const double qx = ax + r * abx;
-    const double qy = ay + r * aby;
-    const double dx = px - qx, dy = py - qy;
-    return std::sqrt(dx * dx + dy * dy);
-}
-
-// Exact GEOS distance between two disjoint 4-vertex boxes (0-ULP vs GEOSNearestPoints + GEOSDistance).
-static inline double geos_box_box_dist_exact(const double a[8], const double b[8]) noexcept {
-    double best = std::numeric_limits<double>::infinity();
-    double r = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        const double px = a[2 * i], py = a[2 * i + 1];
-        for (int j = 0; j < 4; ++j) {
-            const int jn = (j + 1) & 3;
-            const double d = geos_pt_seg_dist_exact(px, py, b[2 * j], b[2 * j + 1], b[2 * jn], b[2 * jn + 1], r);
-            if (d < best) best = d;
-        }
-    }
-    for (int j = 0; j < 4; ++j) {
-        const double px = b[2 * j], py = b[2 * j + 1];
-        for (int i = 0; i < 4; ++i) {
-            const int in = (i + 1) & 3;
-            const double d = geos_pt_seg_dist_exact(px, py, a[2 * i], a[2 * i + 1], a[2 * in], a[2 * in + 1], r);
-            if (d < best) best = d;
-        }
-    }
-    return best;
-}
-
-// Exact GEOS squared distance for point-to-segment (same formula as geos_pt_seg_dist_exact without sqrt).
-static inline double geos_pt_seg_dist2_exact(
-    double px, double py, double ax, double ay, double bx, double by) noexcept {
-    if (ax == bx && ay == by) {
-        const double dx = px - ax, dy = py - ay;
-        return dx * dx + dy * dy;
-    }
-    const double abx = bx - ax, aby = by - ay;
-    const double len2 = abx * abx + aby * aby;
-    const double r = ((px - ax) * abx + (py - ay) * aby) / len2;
-    if (r <= 0.0) {
-        const double dx = px - ax, dy = py - ay;
-        return dx * dx + dy * dy;
-    }
-    if (r >= 1.0) {
-        const double dx = px - bx, dy = py - by;
-        return dx * dx + dy * dy;
-    }
-    const double qx = ax + r * abx;
-    const double qy = ay + r * aby;
-    const double dx = px - qx, dy = py - qy;
-    return dx * dx + dy * dy;
-}
-
-// Exact GEOS distance between a disjoint 4-vertex box and an ExactGeomSet (0-ULP vs GEOSNearestPoints).
-static inline double geos_box_geomset_dist_exact(
-    const double a[8], const ExactGeomSet& gs, double best_ub = std::numeric_limits<double>::infinity()) noexcept {
-    double best_d2 = std::isfinite(best_ub) ? (best_ub * best_ub) : std::numeric_limits<double>::infinity();
-    const double ab[4] = {
-        std::min({a[0], a[2], a[4], a[6]}),
-        std::min({a[1], a[3], a[5], a[7]}),
-        std::max({a[0], a[2], a[4], a[6]}),
-        std::max({a[1], a[3], a[5], a[7]}),
-    };
-    auto test_vertex_vs_box = [&](double px, double py) noexcept {
-        for (int i = 0; i < 4; ++i) {
-            const int in = (i + 1) & 3;
-            const double d2 = geos_pt_seg_dist2_exact(px, py, a[2 * i], a[2 * i + 1], a[2 * in], a[2 * in + 1]);
-            if (d2 < best_d2) best_d2 = d2;
-        }
-    };
-    auto test_seg = [&](double x0, double y0, double x1, double y1) noexcept {
-        for (int i = 0; i < 4; ++i) {
-            const double d2 = geos_pt_seg_dist2_exact(a[2 * i], a[2 * i + 1], x0, y0, x1, y1);
-            if (d2 < best_d2) best_d2 = d2;
-        }
-        test_vertex_vs_box(x0, y0);
-    };
-    auto test_ring = [&](const RingXY& ring, bool closed) noexcept {
-        const size_t n = ring.xy.size() / 2;
-        if (n == 0) return;
-        if (ring.has_bounds && std::isfinite(best_d2)) {
-            const double rb[4] = {ring.minx, ring.miny, ring.maxx, ring.maxy};
-            const double lb = aabb_dist(ab, rb);
-            if (lb * lb >= best_d2) return;
-        }
-        if (n == 1) {
-            test_vertex_vs_box(ring.xy[0], ring.xy[1]);
-            return;
-        }
-        const double* xy = ring.xy.data();
-        if (!ring.blocks.empty()) {
-            for (const auto& blk : ring.blocks) {
-                if (std::isfinite(best_d2)) {
-                    const double bb[4] = {blk.minx, blk.miny, blk.maxx, blk.maxy};
-                    const double lb = aabb_dist(ab, bb);
-                    if (lb * lb >= best_d2) continue;
-                }
-                for (size_t i = blk.start; i < blk.end; ++i) {
-                    const size_t j = (i + 1) % n;
-                    test_seg(xy[2 * i], xy[2 * i + 1], xy[2 * j], xy[2 * j + 1]);
-                }
-            }
-            if (!closed) {
-                test_vertex_vs_box(xy[2 * (n - 1)], xy[2 * (n - 1) + 1]);
-            }
-        } else {
-            const size_t n_seg = closed ? n : (n - 1);
-            for (size_t i = 0; i < n_seg; ++i) {
-                const size_t j = (i + 1) % n;
-                test_seg(xy[2 * i], xy[2 * i + 1], xy[2 * j], xy[2 * j + 1]);
-            }
-            if (!closed) {
-                test_vertex_vs_box(xy[2 * (n - 1)], xy[2 * (n - 1) + 1]);
-            }
-        }
-    };
-    for (const auto& poly : gs.polygons) {
-        test_ring(poly.exterior, true);
-        for (const auto& hole : poly.holes) {
-            test_ring(hole, true);
-        }
-    }
-    for (const auto& ls : gs.linestrings) {
-        test_ring(ls, false);
-    }
-    for (const auto& pt : gs.points) {
-        test_vertex_vs_box(pt.first, pt.second);
-    }
-    return std::isfinite(best_d2) ? std::sqrt(best_d2) : best_ub;
-}
-
-// Pure-C++ 0-ULP exact GEOS distance between two disjoint IDM projected footprints when the
-// closest point is strictly isolated to self's front flat-cap edge vs cand's rear cap / box.
-// Returns false on any ambiguity so the caller transparently falls back to full GEOS.
+// Pure-C++ 0-ULP exact GEOS distance between two disjoint IDM projected footprints via shared core.
 static inline bool try_fast_geos_corridor_dist_exact(
     const CachedSlotCorridor& self_sc,
     const OBB2D& self_box,
@@ -772,208 +588,17 @@ static inline bool try_fast_geos_corridor_dist_exact(
     const CachedSlotCorridor& cand_sc,
     const double* cand_aabb,
     double& out_dist) noexcept {
+    (void)self_aabb;
     if (!self_sc.has_fp_spec || !cand_sc.has_fp_spec) return false;
-    const size_t sn = self_sc.fp_abs_pts.size() / 2;
-    const size_t cn = cand_sc.fp_abs_pts.size() / 2;
-    if (sn < 2 || cn < 2) return false;
-    const double shw = 0.5 * self_sc.fp_w;
-    const double chw = 0.5 * cand_sc.fp_w;
-    if (!(shw > 0.0) || !(chw > 0.0)) return false;
-
-    // 1. Last non-degenerate segment of self -> exact GEOS OffsetSegmentGenerator end-cap edge e0 = (e0a, e0b)
-    const double* spts = self_sc.fp_abs_pts.data();
-    size_t s_seg = sn - 2;
-    double sax = 0.0, say = 0.0, sbx = 0.0, sby = 0.0, sL = 0.0;
-    while (true) {
-        sax = spts[2 * s_seg];     say = spts[2 * s_seg + 1];
-        sbx = spts[2 * s_seg + 2]; sby = spts[2 * s_seg + 3];
-        const double dx = sbx - sax, dy = sby - say;
-        sL = std::sqrt(dx * dx + dy * dy);
-        if (sL > 1e-9) break;
-        if (s_seg == 0) return false;
-        --s_seg;
-    }
-    const double sux = shw * (sbx - sax) / sL;
-    const double suy = shw * (sby - say) / sL;
-    const double e0ax = sbx - suy, e0ay = sby + sux;
-    const double e0bx = sbx + suy, e0by = sby - sux;
-    const double s0ax = sax - suy, s0ay = say + sux;
-    const double s0bx = sax + suy, s0by = say - sux;
-    const double e0_aabb[4] = {
-        std::min(e0ax, e0bx), std::min(e0ay, e0by),
-        std::max(e0ax, e0bx), std::max(e0ay, e0by)
-    };
-
-    // 2. First non-degenerate segment of cand -> exact GEOS start-cap edge e1 = (e1a, e1b) + box_cand corners
-    const double* cpts = cand_sc.fp_abs_pts.data();
-    size_t c_seg = 0;
-    double cax = 0.0, cay = 0.0, cbx = 0.0, cby = 0.0, cL = 0.0;
-    while (true) {
-        cax = cpts[2 * c_seg];     cay = cpts[2 * c_seg + 1];
-        cbx = cpts[2 * c_seg + 2]; cby = cpts[2 * c_seg + 3];
-        const double dx = cbx - cax, dy = cby - cay;
-        cL = std::sqrt(dx * dx + dy * dy);
-        if (cL > 1e-9) break;
-        if (c_seg + 2 >= cn) return false;
-        ++c_seg;
-    }
-    const double cux = chw * (cbx - cax) / cL;
-    const double cuy = chw * (cby - cay) / cL;
-    const double e1ax = cax - cuy, e1ay = cay + cux;
-    const double e1bx = cax + cuy, e1by = cay - cux;
-    const double c1ax = cbx - cuy, c1ay = cby + cux;
-    const double c1bx = cbx + cuy, c1by = cby - cux;
-
     double bc[8];
     if (!fill_box_corners_algo(cand_sc.fp_px, cand_sc.fp_py, cand_sc.fp_ph, cand_sc.fp_w, cand_sc.fp_l, bc)) {
         return false;
     }
-
-    // 3. Exact GEOS distance between e0 and {e1, bc edges}
-    double best_d = std::numeric_limits<double>::infinity();
-    bool best_on_cand_int = false;
-    const double cand_edges[5][4] = {
-        {e1ax, e1ay, e1bx, e1by},
-        {bc[0], bc[1], bc[2], bc[3]},
-        {bc[2], bc[3], bc[4], bc[5]},
-        {bc[4], bc[5], bc[6], bc[7]},
-        {bc[6], bc[7], bc[0], bc[1]},
-    };
-    double r = 0.0;
-    for (int e = 0; e < 5; ++e) {
-        const double ax = cand_edges[e][0], ay = cand_edges[e][1];
-        const double bx = cand_edges[e][2], by = cand_edges[e][3];
-        double d = geos_pt_seg_dist_exact(e0ax, e0ay, ax, ay, bx, by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
-        d = geos_pt_seg_dist_exact(e0bx, e0by, ax, ay, bx, by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
-        d = geos_pt_seg_dist_exact(ax, ay, e0ax, e0ay, e0bx, e0by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = false; }
-        d = geos_pt_seg_dist_exact(bx, by, e0ax, e0ay, e0bx, e0by, r);
-        if (d < best_d) { best_d = d; best_on_cand_int = false; }
-    }
-    if (!(best_d > 1e-3) || !std::isfinite(best_d) || best_on_cand_int) {
-        return false;
-    }
-
-    // 4. Prove strict isolation so NO other segment, box, or miter join can be within guard = best_d + 1e-3!
-    const double guard = best_d + 1e-3;
-    const double sbox_aabb[4] = {self_box.minx, self_box.miny, self_box.maxx, self_box.maxy};
-    if (aabb_dist(sbox_aabb, cand_aabb) <= guard) {
-        return false;
-    }
-    const OBB2D cand_env_obb = make_obb(
-        0.5 * (cand_aabb[0] + cand_aabb[2]), 0.5 * (cand_aabb[1] + cand_aabb[3]),
-        0.5 * (cand_aabb[2] - cand_aabb[0]), 0.5 * (cand_aabb[3] - cand_aabb[1]),
-        1.0, 0.0);
-    const double s_ux_u = (sbx - sax) / sL;
-    const double s_uy_u = (sby - say) / sL;
-    // Tight miter OBB at P_a (start of self's last segment): extends along u_cur by only shw * tan(theta/2) + 1e-3!
-    if (s_seg > 0) {
-        double prev_ux = s_ux_u, prev_uy = s_uy_u;
-        for (size_t k = s_seg; k > 0; --k) {
-            const double pdx = spts[2 * k] - spts[2 * (k - 1)];
-            const double pdy = spts[2 * k + 1] - spts[2 * (k - 1) + 1];
-            const double pL = std::sqrt(pdx * pdx + pdy * pdy);
-            if (pL > 1e-9) { prev_ux = pdx / pL; prev_uy = pdy / pL; break; }
-        }
-        const double cos_a = std::clamp(prev_ux * s_ux_u + prev_uy * s_uy_u, -1.0, 1.0);
-        if (cos_a <= 0.1) return false;
-        const double tan_half = std::sqrt((1.0 - cos_a) / (1.0 + cos_a));
-        const double miter_j = 1.0 / std::sqrt(0.5 * (1.0 + cos_a));
-        const OBB2D pa_obb = make_obb(sax, say, shw * tan_half + 1e-3, shw * miter_j + 1e-3, s_ux_u, s_uy_u);
-        if (obb_exact_dist_obb(pa_obb, cand_env_obb) <= guard) {
-            return false;
-        }
-    }
-    // All earlier segments of self_sc must be strictly farther than guard (tight miter-padded OBBs)
-    if (self_sc.has_corr && self_sc.corr.seg_obbs.size() > 1) {
-        const double miter_s = compute_polyline_miter_mult(spts, static_cast<Py_ssize_t>(sn));
-        const double pad_s = shw * (miter_s - 1.0) + 1e-3;
-        const double sox = self_sc.corr.ox, soy = self_sc.corr.oy;
-        const size_t n_so = self_sc.corr.seg_obbs.size();
-        for (size_t j = 0; j + 1 < n_so; ++j) {
-            const auto& so = self_sc.corr.seg_obbs[j];
-            const double sa[4] = {
-                so.minx + sox - pad_s, so.miny + soy - pad_s,
-                so.maxx + sox + pad_s, so.maxy + soy + pad_s
-            };
-            if (aabb_dist(sa, cand_aabb) <= guard) {
-                const OBB2D so_abs = make_obb(so.cx + sox, so.cy + soy, so.hx + pad_s, so.hy + pad_s, so.ux, so.uy);
-                if (obb_exact_dist_obb(so_abs, cand_env_obb) <= guard) return false;
-            }
-        }
-    }
-    // Check self's last segment side edges cannot beat e0 at any interior point
-    const double s_sides[2][4] = {
-        {s0ax, s0ay, e0ax, e0ay},
-        {s0bx, s0by, e0bx, e0by},
-    };
-    for (int s = 0; s < 2; ++s) {
-        for (int e = 0; e < 5; ++e) {
-            const double ax = cand_edges[e][0], ay = cand_edges[e][1];
-            const double bx = cand_edges[e][2], by = cand_edges[e][3];
-            double d = geos_pt_seg_dist_exact(ax, ay, s_sides[s][0], s_sides[s][1], s_sides[s][2], s_sides[s][3], r);
-            if (d <= best_d + 1e-6 && r < 1.0 - 1e-9) return false;
-            d = geos_pt_seg_dist_exact(bx, by, s_sides[s][0], s_sides[s][1], s_sides[s][2], s_sides[s][3], r);
-            if (d <= best_d + 1e-6 && r < 1.0 - 1e-9) return false;
-        }
-    }
-
-    const OBB2D e0_obb = make_obb(sbx, sby, 1e-6, shw, s_ux_u, s_uy_u);
-    const double c_ux_u = (cbx - cax) / cL;
-    const double c_uy_u = (cby - cay) / cL;
-    // Tight miter OBB at Q_b (end of cand's first segment)
-    if (c_seg + 2 < cn) {
-        double next_ux = c_ux_u, next_uy = c_uy_u;
-        for (size_t k = c_seg + 1; k + 1 < cn; ++k) {
-            const double ndx = cpts[2 * (k + 1)] - cpts[2 * k];
-            const double ndy = cpts[2 * (k + 1) + 1] - cpts[2 * k + 1];
-            const double nL = std::sqrt(ndx * ndx + ndy * ndy);
-            if (nL > 1e-9) { next_ux = ndx / nL; next_uy = ndy / nL; break; }
-        }
-        const double cos_a = std::clamp(c_ux_u * next_ux + c_uy_u * next_uy, -1.0, 1.0);
-        if (cos_a <= 0.1) return false;
-        const double tan_half = std::sqrt((1.0 - cos_a) / (1.0 + cos_a));
-        const double miter_j = 1.0 / std::sqrt(0.5 * (1.0 + cos_a));
-        const OBB2D qb_obb = make_obb(cbx, cby, chw * tan_half + 1e-3, chw * miter_j + 1e-3, c_ux_u, c_uy_u);
-        if (obb_exact_dist_obb(qb_obb, e0_obb) <= guard) {
-            return false;
-        }
-    }
-    // All later segments of cand_sc must be strictly farther than guard
-    if (cand_sc.has_corr && cand_sc.corr.seg_obbs.size() > 1) {
-        const double miter_c = compute_polyline_miter_mult(cpts, static_cast<Py_ssize_t>(cn));
-        const double pad_c = chw * (miter_c - 1.0) + 1e-3;
-        const double cox = cand_sc.corr.ox, coy = cand_sc.corr.oy;
-        const size_t n_co = cand_sc.corr.seg_obbs.size();
-        for (size_t j = 1; j < n_co; ++j) {
-            const auto& so = cand_sc.corr.seg_obbs[j];
-            const double ca[4] = {
-                so.minx + cox - pad_c, so.miny + coy - pad_c,
-                so.maxx + cox + pad_c, so.maxy + coy + pad_c
-            };
-            if (aabb_dist(ca, e0_aabb) <= guard) {
-                const OBB2D so_abs = make_obb(so.cx + cox, so.cy + coy, so.hx + pad_c, so.hy + pad_c, so.ux, so.uy);
-                if (obb_exact_dist_obb(so_abs, e0_obb) <= guard) return false;
-            }
-        }
-    }
-    // Check cand's first segment side edges cannot beat {e1, bc} at any interior point
-    const double c_sides[2][4] = {
-        {e1ax, e1ay, c1ax, c1ay},
-        {e1bx, e1by, c1bx, c1by},
-    };
-    for (int s = 0; s < 2; ++s) {
-        double d = geos_pt_seg_dist_exact(e0ax, e0ay, c_sides[s][0], c_sides[s][1], c_sides[s][2], c_sides[s][3], r);
-        if (d <= best_d + 1e-6 && r > 1e-9) return false;
-        d = geos_pt_seg_dist_exact(e0bx, e0by, c_sides[s][0], c_sides[s][1], c_sides[s][2], c_sides[s][3], r);
-        if (d <= best_d + 1e-6 && r > 1e-9) return false;
-    }
-
-    (void)self_aabb;
-    out_dist = best_d;
-    return true;
+    return try_fast_geos_corridor_dist_core(
+        self_sc.fp_abs_pts.data(), self_sc.fp_abs_pts.size() / 2, 0.5 * self_sc.fp_w,
+        self_box, self_sc.has_corr ? &self_sc.corr : nullptr,
+        cand_sc.fp_abs_pts.data(), cand_sc.fp_abs_pts.size() / 2, 0.5 * cand_sc.fp_w,
+        bc, cand_aabb, cand_sc.has_corr ? &cand_sc.corr : nullptr, out_dist);
 }
 
 // Lightweight 4-corner AABB polygon for GEOS STRtree envelope queries (100 ns vs 44,000 ns buffer+union).
@@ -1428,7 +1053,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             auto ensure_q_abs = [&]() noexcept {
                 if (!has_q_abs) {
                     slice_path_up_to_deboor_abs_tl(prog, xy, pn, bp_q, tl_q_abs, qm);
-                    miter_mult = compute_polyline_miter_mult(tl_q_abs.data(), qm);
+                    miter_mult = compute_polyline_miter_mult(tl_q_abs.data(), static_cast<size_t>(qm));
                     has_q_abs = true;
                 }
             };
@@ -3023,7 +2648,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                     auto ensure_q_abs_p = [&]() noexcept {
                         if (!has_q_abs_p) {
                             slice_path_range_deboor_abs_tl(prog, xy, pn, sp, ep, tl_q_abs_p, qm_p);
-                            const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), qm_p);
+                            const double miter_p = compute_polyline_miter_mult(tl_q_abs_p.data(), static_cast<size_t>(qm_p));
                             seg_pad_p = q_hw * (miter_p - 1.0) + 1e-4;
                             has_q_abs_p = true;
                         }

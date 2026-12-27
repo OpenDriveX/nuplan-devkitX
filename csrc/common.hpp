@@ -1423,4 +1423,65 @@ inline bool de_boor_interp_pose_raw(
 }
 
 
+struct KinematicBicycleAlgoOut {
+    double cx, cy, ra_rt_x, ra_rt_y, next_h;
+    double next_vx, upd_ax, next_ang_v, ang_a, nsa, upd_sr;
+};
+
+[[nodiscard]] inline bool kinematic_bicycle_step_algo_raw(
+    double ra_x, double ra_y, double h, double vx, double accel,
+    double sa, double prev_ang_v, double ideal_ax, double ideal_sr,
+    double dt, double accel_tc, double steer_tc, double max_sa, double wb, double r,
+    KinematicBicycleAlgoOut& out) noexcept {
+    const double ideal_sa = dt * ideal_sr + sa;
+    const double upd_ax = dt / (dt + accel_tc) * (ideal_ax - accel) + accel;
+    const double upd_sa = dt / (dt + steer_tc) * (ideal_sa - sa) + sa;
+    const double upd_sr = (upd_sa - sa) / dt;
+
+    const double ch_cur = std::cos(h), sh_cur = std::sin(h);
+    double x_dot = vx * ch_cur, y_dot = vx * sh_cur;
+    const double tan_sa = (sa == 0.0 && wb != 0.0) ? sa : std::tan(sa);
+    const double yaw_dot = vx * tan_sa / wb;
+    if (yaw_dot == 0.0) {
+        x_dot = (x_dot + r) + (-r);
+        y_dot = (y_dot + 0.0) + (-0.0);
+    } else {
+        const double yd_c = std::cos(yaw_dot), yd_s = std::sin(yaw_dot);
+        x_dot = (x_dot + r * yd_c) + (-r) * yd_c;
+        y_dot = (y_dot + r * yd_s) + (-r) * yd_s;
+    }
+
+    const double next_x = ra_x + x_dot * dt;
+    const double next_y = ra_y + y_dot * dt;
+    const double nh_raw = h + yaw_dot * dt;
+    if (!std::isfinite(nh_raw)) [[unlikely]] return false;
+
+    double mod_val = std::fmod(nh_raw - (-kPi), kTwoPi);
+    if (mod_val != 0.0) {
+        if ((mod_val < 0.0) != (kTwoPi < 0.0)) mod_val += kTwoPi;
+    } else {
+        mod_val = std::copysign(0.0, kTwoPi);
+    }
+    const double next_h = mod_val + (-kPi);
+
+    const double next_vx = vx + upd_ax * dt;
+    double nsa = sa + upd_sr * dt;
+    if (std::isnan(max_sa)) {
+        nsa = max_sa;
+    } else {
+        if (nsa < -max_sa) nsa = -max_sa;
+        if (nsa > max_sa) nsa = max_sa;
+    }
+    const double tan_nsa = (nsa == 0.0 && wb != 0.0) ? nsa : std::tan(nsa);
+    const double next_ang_v = next_vx * tan_nsa / wb;
+    const double ang_a = (next_ang_v - prev_ang_v) / dt;
+
+    const double ch = std::cos(next_h), sh = std::sin(next_h);
+    const double cx = next_x + r * ch, cy = next_y + r * sh;
+    out = KinematicBicycleAlgoOut{
+        cx, cy, cx + (-r) * ch, cy + (-r) * sh, next_h,
+        next_vx, upd_ax, next_ang_v, ang_a, nsa, upd_sr};
+    return true;
+}
+
 }  // namespace nuplan_fast

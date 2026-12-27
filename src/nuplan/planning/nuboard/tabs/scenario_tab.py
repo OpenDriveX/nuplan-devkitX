@@ -90,6 +90,21 @@ scenario_metric_score_dict_type = Dict[str, Dict[str, List[ScenarioMetricScoreDa
 scenario_ego_expert_state_figure_type = Dict[str, Dict[str, List[float]]]
 
 
+_EGO_EXPERT_STATE_EXTRACTORS = {
+    'x [m]': lambda s: s.car_footprint.center.x,
+    'y [m]': lambda s: s.car_footprint.center.y,
+    'velocity_x [m/s]': lambda s: s.dynamic_car_state.rear_axle_velocity_2d.x,
+    'velocity_y [m/s]': lambda s: s.dynamic_car_state.rear_axle_velocity_2d.y,
+    'speed [m/s]': lambda s: s.dynamic_car_state.speed,
+    'acceleration_x [m/s^2]': lambda s: s.dynamic_car_state.rear_axle_acceleration_2d.x,
+    'acceleration_y [m/s^2]': lambda s: s.dynamic_car_state.rear_axle_acceleration_2d.y,
+    'acceleration [m/s^2]': lambda s: s.dynamic_car_state.acceleration,
+    'heading [rad]': lambda s: s.car_footprint.center.heading,
+    'steering_angle [rad]': lambda s: s.dynamic_car_state.tire_steering_rate,
+    'yaw_rate [rad/s]': lambda s: s.dynamic_car_state.angular_velocity,
+}
+
+
 class ScenarioTab(BaseTab):
     """Scenario tab in nuboard."""
 
@@ -117,26 +132,33 @@ class ScenarioTab(BaseTab):
         self._scenario_builder = scenario_builder
 
         # UI.
+        def _make_select(name: str, css_class: str, cb: Any) -> Select:
+            sel = Select(name=name, css_classes=[css_class], stylesheets=[NUBOARD_STYLESHEETS["modal_input"]])
+            sel.on_change("value", cb)
+            return sel
+
+        def _make_section(msg: str, css_class: str, stylesheet_key: str, layout_name: str) -> Any:
+            div = Div(
+                text=msg,
+                css_classes=['scenario-default-div'],
+                stylesheets=[NUBOARD_STYLESHEETS["default_div"]],
+                margin=default_div_style['margin'],
+                width=default_div_style['width'],
+            )
+            col = column(div, css_classes=[css_class], stylesheets=[NUBOARD_STYLESHEETS[stylesheet_key]], name=layout_name)
+            return div, col
+
         self._scenario_title_div = Div(**ScenarioTabTitleDivConfig.get_config())
-        self._scalar_scenario_type_select = Select(
-            name="scenario_scalar_scenario_type_select",
-            css_classes=["scalar-scenario-type-select"],
-            stylesheets=[NUBOARD_STYLESHEETS["modal_input"]],
+        self._scalar_scenario_type_select = _make_select(
+            "scenario_scalar_scenario_type_select", "scalar-scenario-type-select", self._scalar_scenario_type_select_on_change
         )
-        self._scalar_scenario_type_select.on_change("value", self._scalar_scenario_type_select_on_change)
-        self._scalar_log_name_select = Select(
-            name="scenario_scalar_log_name_select",
-            css_classes=["scalar-log-name-select"],
-            stylesheets=[NUBOARD_STYLESHEETS["modal_input"]],
+        self._scalar_log_name_select = _make_select(
+            "scenario_scalar_log_name_select", "scalar-log-name-select", self._scalar_log_name_select_on_change
         )
-        self._scalar_log_name_select.on_change("value", self._scalar_log_name_select_on_change)
-        self._scalar_scenario_name_select = Select(
-            name="scenario_scalar_name_select",
-            css_classes=["scalar-scenario-name-select"],
-            stylesheets=[NUBOARD_STYLESHEETS["modal_input"]],
+        self._scalar_scenario_name_select = _make_select(
+            "scenario_scalar_name_select", "scalar-scenario-name-select", self._scalar_scenario_name_select_on_change
         )
         self._scalar_scenario_name_select.js_on_change("value", ScenarioTabUpdateWindowsSizeJSCode.get_js_code())
-        self._scalar_scenario_name_select.on_change("value", self._scalar_scenario_name_select_on_change)
         self._scenario_token_multi_choice = MultiChoice(**ScenarioTabScenarioTokenMultiChoiceConfig.get_config())
         self._scenario_token_multi_choice.on_change("value", self._scenario_token_multi_choice_on_change)
 
@@ -145,47 +167,17 @@ class ScenarioTab(BaseTab):
         self._scenario_modal_query_btn.on_click(self._scenario_modal_query_button_on_click)
 
         self.planner_checkbox_group.js_on_change("active", ScenarioTabLoadingJSCode.get_js_code())
-        self._default_time_series_div = Div(
-            text=""" <p> No time series results, please add more experiments or
-                adjust the search filter.</p>""",
-            css_classes=['scenario-default-div'],
-            stylesheets=[NUBOARD_STYLESHEETS["default_div"]],
-            margin=default_div_style['margin'],
-            width=default_div_style['width'],
+        self._default_time_series_div, self._time_series_layout = _make_section(
+            " <p> No time series results, please add more experiments or adjust the search filter.</p>",
+            "scenario-time-series-layout", "scenario_layout", "time_series_layout",
         )
-        self._time_series_layout = column(
-            self._default_time_series_div,
-            css_classes=["scenario-time-series-layout"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_layout"]],
-            name="time_series_layout",
+        self._default_ego_expert_states_div, self._ego_expert_states_layout = _make_section(
+            " <p> No expert and ego states, please add more experiments or adjust the search filter.</p>",
+            "scenario-ego-expert-states-layout", "scenario_layout", "ego_expert_states_layout",
         )
-        self._default_ego_expert_states_div = Div(
-            text=""" <p> No expert and ego states, please add more experiments or
-                        adjust the search filter.</p>""",
-            css_classes=['scenario-default-div'],
-            stylesheets=[NUBOARD_STYLESHEETS["default_div"]],
-            margin=default_div_style['margin'],
-            width=default_div_style['width'],
-        )
-        self._ego_expert_states_layout = column(
-            self._default_ego_expert_states_div,
-            css_classes=["scenario-ego-expert-states-layout"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_layout"]],
-            name="ego_expert_states_layout",
-        )
-        self._default_simulation_div = Div(
-            text=""" <p> No simulation data, please add more experiments or
-                adjust the search filter.</p>""",
-            css_classes=['scenario-default-div'],
-            stylesheets=[NUBOARD_STYLESHEETS["default_div"]],
-            margin=default_div_style['margin'],
-            width=default_div_style['width'],
-        )
-        self._simulation_tile_layout = column(
-            self._default_simulation_div,
-            css_classes=["scenario-simulation-layout"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_simulation_layout"]],
-            name="simulation_tile_layout",
+        self._default_simulation_div, self._simulation_tile_layout = _make_section(
+            " <p> No simulation data, please add more experiments or adjust the search filter.</p>",
+            "scenario-simulation-layout", "scenario_simulation_layout", "simulation_tile_layout",
         )
 
         self._simulation_tile_layout.js_on_change("children", ScenarioTabLoadingEndJSCode.get_js_code())
@@ -200,19 +192,9 @@ class ScenarioTab(BaseTab):
             frame_rate_cap_hz=frame_rate_cap_hz,
         )
 
-        self._default_scenario_score_div = Div(
-            text=""" <p> No scenario score results, please add more experiments or
-                        adjust the search filter.</p>""",
-            css_classes=['scenario-default-div'],
-            stylesheets=[NUBOARD_STYLESHEETS["default_div"]],
-            margin=default_div_style['margin'],
-            width=default_div_style['width'],
-        )
-        self._scenario_score_layout = column(
-            self._default_scenario_score_div,
-            css_classes=["scenario-score-layout"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_layout"]],
-            name="scenario_score_layout",
+        self._default_scenario_score_div, self._scenario_score_layout = _make_section(
+            " <p> No scenario score results, please add more experiments or adjust the search filter.</p>",
+            "scenario-score-layout", "scenario_layout", "scenario_score_layout",
         )
 
         self._scenario_metric_score_data_figure_sizes = scenario_tab_style['scenario_metric_score_figure_sizes']
@@ -222,55 +204,33 @@ class ScenarioTab(BaseTab):
         self._available_scenario_names: List[str] = []
         self._simulation_plots: Optional[column] = None
 
+        def _make_checkbox_group(labels: List[str], css_class: str, name: str, cb: Any) -> CheckboxGroup:
+            grp = CheckboxGroup(
+                labels=labels,
+                active=list(range(len(labels))),
+                css_classes=[css_class],
+                stylesheets=[NUBOARD_STYLESHEETS["scenario_legend_checkbox"]],
+                name=name,
+            )
+            grp.on_change("active", cb)
+            return grp
+
         object_types = ['Ego', 'Vehicle', 'Pedestrian', 'Bicycle', 'Generic', 'Traffic Cone', 'Barrier', 'Czone Sign']
-        self._object_checkbox_group = CheckboxGroup(
-            labels=object_types,
-            active=list(range(len(object_types))),
-            css_classes=["scenario-object-checkbox-group"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_legend_checkbox"]],
-            name='scenario_object_checkbox_group',
+        self._object_checkbox_group = _make_checkbox_group(
+            object_types, "scenario-object-checkbox-group", "scenario_object_checkbox_group",
+            self._object_checkbox_group_active_on_change,
         )
-        self._object_checkbox_group.on_change('active', self._object_checkbox_group_active_on_change)
         trajectories = ['Expert Trajectory', 'Ego Trajectory', 'Goal', 'Traffic Light', 'RoadBlock']
-        self._traj_checkbox_group = CheckboxGroup(
-            labels=trajectories,
-            active=list(range(len(trajectories))),
-            css_classes=["scenario-traj-checkbox-group"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_legend_checkbox"]],
-            name='scenario_traj_checkbox_group',
+        self._traj_checkbox_group = _make_checkbox_group(
+            trajectories, "scenario-traj-checkbox-group", "scenario_traj_checkbox_group",
+            self._traj_checkbox_group_active_on_change,
         )
-        self._traj_checkbox_group.on_change('active', self._traj_checkbox_group_active_on_change)
-        map_objects = [
-            'Lane',
-            'Intersection',
-            'Stop Line',
-            'Crosswalk',
-            'Walkway',
-            'Carpark',
-            'Lane Connector',
-            'Lane Line',
-        ]
-        self._map_checkbox_group = CheckboxGroup(
-            labels=map_objects,
-            active=list(range(len(map_objects))),
-            css_classes=["scenario-map-checkbox-group"],
-            stylesheets=[NUBOARD_STYLESHEETS["scenario_legend_checkbox"]],
-            name='scenario_map_checkbox_group',
+        map_objects = ['Lane', 'Intersection', 'Stop Line', 'Crosswalk', 'Walkway', 'Carpark', 'Lane Connector', 'Lane Line']
+        self._map_checkbox_group = _make_checkbox_group(
+            map_objects, "scenario-map-checkbox-group", "scenario_map_checkbox_group",
+            self._map_checkbox_group_active_on_change,
         )
-        self._map_checkbox_group.on_change('active', self._map_checkbox_group_active_on_change)
-        self.plot_state_keys = [
-            'x [m]',
-            'y [m]',
-            'heading [rad]',
-            'velocity_x [m/s]',
-            'velocity_y [m/s]',
-            'speed [m/s]',
-            'acceleration_x [m/s^2]',
-            'acceleration_y [m/s^2]',
-            'acceleration [m/s^2]',
-            'steering_angle [rad]',
-            'yaw_rate [rad/s]',
-        ]
+        self.plot_state_keys = list(_EGO_EXPERT_STATE_EXTRACTORS.keys())
         self.expert_planner_key = 'Expert'
         self._init_selection()
 
@@ -347,38 +307,21 @@ class ScenarioTab(BaseTab):
         for simulation_figure in self.simulation_tile.figures:
             simulation_figure.update_glyphs_visibility(glyph_names=glyph_names)
 
+    def _checkbox_group_changed(self, group: CheckboxGroup, old: List[int], new: List[int]) -> None:
+        toggled = list(set(old) ^ set(new))
+        self._update_glyph_checkbox_group(glyph_names=[group.labels[index] for index in toggled])
+
     def _traj_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """
-        Helper function for traj checkbox group when the list of actives changes.
-        :param attr: Attribute name.
-        :param old: Old active index.
-        :param new: New active index.
-        """
-        active_indices = list(set(old) - set(new)) + list(set(new) - set(old))
-        active_labels = [self._traj_checkbox_group.labels[index] for index in active_indices]
-        self._update_glyph_checkbox_group(glyph_names=active_labels)
+        """Handle traj checkbox group change."""
+        self._checkbox_group_changed(self._traj_checkbox_group, old, new)
 
     def _map_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """
-        Helper function for map checkbox group when the list of actives changes.
-        :param attr: Attribute name.
-        :param old: Old active index.
-        :param new: New active index.
-        """
-        active_indices = list(set(old) - set(new)) + list(set(new) - set(old))
-        active_labels = [self._map_checkbox_group.labels[index] for index in active_indices]
-        self._update_glyph_checkbox_group(glyph_names=active_labels)
+        """Handle map checkbox group change."""
+        self._checkbox_group_changed(self._map_checkbox_group, old, new)
 
     def _object_checkbox_group_active_on_change(self, attr: str, old: List[int], new: List[int]) -> None:
-        """
-        Helper function for object checkbox group when the list of actives changes.
-        :param attr: Attribute name.
-        :param old: Old active index.
-        :param new: New active index.
-        """
-        active_indices = list(set(old) - set(new)) + list(set(new) - set(old))
-        active_labels = [self._object_checkbox_group.labels[index] for index in active_indices]
-        self._update_glyph_checkbox_group(glyph_names=active_labels)
+        """Handle object checkbox group change."""
+        self._checkbox_group_changed(self._object_checkbox_group, old, new)
 
     def _signal_loading_end(self) -> None:
         """Guarantee the client-side loading overlay closes even on early return or error."""
@@ -405,45 +348,43 @@ class ScenarioTab(BaseTab):
             logger.exception("Failed to refresh scenario tab after experiment file change.")
             self._signal_loading_end()
 
+    def _refresh_score_and_time_series_layouts(self, time_series_data: Dict[str, List[ScenarioTimeSeriesData]]) -> None:
+        score_figs = self._render_scenario_metric_score()
+        self._scenario_score_layout.children = [
+            layout(
+                self._render_scenario_metric_layout(
+                    figure_data=score_figs,
+                    default_div=self._default_scenario_score_div,
+                    plot_width=self._scenario_metric_score_data_figure_sizes[0],
+                    legend=False,
+                )
+            )
+        ]
+        ts_figs = self._render_time_series(aggregated_time_series_data=time_series_data)
+        self._time_series_layout.children = [
+            layout(
+                self._render_scenario_metric_layout(
+                    figure_data=ts_figs,
+                    default_div=self._default_time_series_div,
+                    plot_width=self.plot_sizes[0],
+                    legend=True,
+                )
+            )
+        ]
+
     def _click_planner_checkbox_group(self, attr: Any) -> None:
         """
         Click event handler for planner_checkbox_group.
         :param attr: Clicked attributes.
         """
         try:
-            # Render scenario metric figures
-            scenario_metric_score_figure_data = self._render_scenario_metric_score()
-
-            # Render scenario metric score layout
-            scenario_metric_score_layout = self._render_scenario_metric_layout(
-                figure_data=scenario_metric_score_figure_data,
-                default_div=self._default_scenario_score_div,
-                plot_width=self._scenario_metric_score_data_figure_sizes[0],
-                legend=False,
-            )
-            self._scenario_score_layout.children = [layout(scenario_metric_score_layout)]
-
-            # Filter time series data
-            filtered_time_series_data: Dict[str, List[ScenarioTimeSeriesData]] = defaultdict(list)
+            filtered_ts: Dict[str, List[ScenarioTimeSeriesData]] = defaultdict(list)
             for key, time_series_data in self._time_series_data.items():
                 for data in time_series_data:
-                    if data.planner_name not in self.enable_planner_names:
-                        continue
-                    filtered_time_series_data[key].append(data)
+                    if data.planner_name in self.enable_planner_names:
+                        filtered_ts[key].append(data)
+            self._refresh_score_and_time_series_layouts(filtered_ts)
 
-            # Render time series figure data
-            time_series_figure_data = self._render_time_series(aggregated_time_series_data=filtered_time_series_data)
-
-            # Render time series layout
-            time_series_figures = self._render_scenario_metric_layout(
-                figure_data=time_series_figure_data,
-                default_div=self._default_time_series_div,
-                plot_width=self.plot_sizes[0],
-                legend=True,
-            )
-            self._time_series_layout.children = [layout(time_series_figures)]
-
-            # Render simulation
             filtered_simulation_figures = [
                 data for data in self._simulation_figure_data if data.planner_name in self.enable_planner_names
             ]
@@ -485,31 +426,8 @@ class ScenarioTab(BaseTab):
         try:
             start_time = time.perf_counter()
             self._simulation_figure_data = []
-
-            # Render scenario metric score figure data
-            scenario_metric_score_figure_data = self._render_scenario_metric_score()
-
-            # Render scenario metric score layout
-            scenario_metric_score_layout = self._render_scenario_metric_layout(
-                figure_data=scenario_metric_score_figure_data,
-                default_div=self._default_scenario_score_div,
-                plot_width=self._scenario_metric_score_data_figure_sizes[0],
-                legend=False,
-            )
-            self._scenario_score_layout.children = [layout(scenario_metric_score_layout)]
-
-            # Aggregate time series data
             self._time_series_data = self._aggregate_time_series_data()
-            # Render time series figure data
-            time_series_figure_data = self._render_time_series(aggregated_time_series_data=self._time_series_data)
-            # Render time series layout
-            time_series_figures = self._render_scenario_metric_layout(
-                figure_data=time_series_figure_data,
-                default_div=self._default_time_series_div,
-                plot_width=self.plot_sizes[0],
-                legend=True,
-            )
-            self._time_series_layout.children = [layout(time_series_figures)]
+            self._refresh_score_and_time_series_layouts(self._time_series_data)
 
             # Render simulations.
             self._simulation_plots = self._render_simulations()
@@ -1122,36 +1040,11 @@ class ScenarioTab(BaseTab):
 
     @staticmethod
     def _get_ego_expert_states(state_key: str, ego_state: EgoState) -> float:
-        """
-        Get states based on the state key.
-        :param state_key: Ego state key.
-        :param ego_state: Ego state.
-        :return ego state based on the key.
-        """
-        if state_key == 'x [m]':
-            return cast(float, ego_state.car_footprint.center.x)
-        elif state_key == 'y [m]':
-            return cast(float, ego_state.car_footprint.center.y)
-        elif state_key == 'velocity_x [m/s]':
-            return cast(float, ego_state.dynamic_car_state.rear_axle_velocity_2d.x)
-        elif state_key == 'velocity_y [m/s]':
-            return cast(float, ego_state.dynamic_car_state.rear_axle_velocity_2d.y)
-        elif state_key == 'speed [m/s]':
-            return cast(float, ego_state.dynamic_car_state.speed)
-        elif state_key == 'acceleration_x [m/s^2]':
-            return cast(float, ego_state.dynamic_car_state.rear_axle_acceleration_2d.x)
-        elif state_key == 'acceleration_y [m/s^2]':
-            return cast(float, ego_state.dynamic_car_state.rear_axle_acceleration_2d.y)
-        elif state_key == 'acceleration [m/s^2]':
-            return cast(float, ego_state.dynamic_car_state.acceleration)
-        elif state_key == 'heading [rad]':
-            return cast(float, ego_state.car_footprint.center.heading)
-        elif state_key == 'steering_angle [rad]':
-            return cast(float, ego_state.dynamic_car_state.tire_steering_rate)
-        elif state_key == 'yaw_rate [rad/s]':
-            return cast(float, ego_state.dynamic_car_state.angular_velocity)
-        else:
+        """Get ego/expert scalar state by display key."""
+        extractor = _EGO_EXPERT_STATE_EXTRACTORS.get(state_key)
+        if extractor is None:
             raise ValueError(f"{state_key} not available!")
+        return cast(float, extractor(ego_state))
 
     def _render_ego_expert_state_glyph(
         self,

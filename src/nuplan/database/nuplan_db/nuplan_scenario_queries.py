@@ -1,6 +1,6 @@
 import pickle
 import sqlite3
-from typing import Generator, List, Optional, Set, Tuple, Type, Union
+from typing import Any, Generator, List, Optional, Set, Tuple, Type, Union
 
 import numpy as np
 
@@ -632,6 +632,17 @@ def get_sampled_ego_states_from_db(
         )
 
 
+def _ego_state_from_row(row: Any) -> EgoState:
+    return EgoState.build_from_rear_axle(
+        StateSE2(row["x"], row["y"], _ego_yaw_from_row(row)),
+        tire_steering_angle=0.0,
+        vehicle_parameters=get_pacifica_parameters(),
+        time_point=TimePoint(row["timestamp"]),
+        rear_axle_velocity_2d=StateVector2D(row["vx"], y=row["vy"]),
+        rear_axle_acceleration_2d=StateVector2D(x=row["acceleration_x"], y=row["acceleration_y"]),
+    )
+
+
 def get_ego_state_for_lidarpc_token_from_db(log_file: str, token: str) -> EgoState:
     """
     Get the ego state associated with an individual lidar_pc token from the db.
@@ -664,14 +675,7 @@ def get_ego_state_for_lidarpc_token_from_db(log_file: str, token: str) -> EgoSta
     if row is None:
         return None
 
-    return EgoState.build_from_rear_axle(
-        StateSE2(row["x"], row["y"], _ego_yaw_from_row(row)),
-        tire_steering_angle=0.0,
-        vehicle_parameters=get_pacifica_parameters(),
-        time_point=TimePoint(row["timestamp"]),
-        rear_axle_velocity_2d=StateVector2D(row["vx"], y=row["vy"]),
-        rear_axle_acceleration_2d=StateVector2D(x=row["acceleration_x"], y=row["acceleration_y"]),
-    )
+    return _ego_state_from_row(row)
 
 
 def get_traffic_light_status_for_lidarpc_token_from_db(

@@ -14,6 +14,11 @@ from nuplan.planning.training.preprocessing.features.abstract_model_feature impo
     FeatureDataType,
     to_tensor,
 )
+from nuplan.planning.training.preprocessing.features.agents import (
+    AgentFeatureIndex,
+    _compute_agent_corners,
+    _flatten_agent_tensor,
+)
 
 
 @dataclass
@@ -268,22 +273,13 @@ class GenericAgents(AbstractModelFeature):
         :return: <FeatureDataType: num_agents, num_frames x 8>] agent feature.
         """
         self._validate_agent_query(agent_type, sample_idx)
-        if self.num_agents_in_sample(agent_type, sample_idx) == 0:
-            if isinstance(self.ego[sample_idx], torch.Tensor):
-                return torch.empty(
-                    (0, self.num_frames * GenericAgentFeatureIndex.dim()),
-                    dtype=self.ego[sample_idx].dtype,
-                    device=self.ego[sample_idx].device,
-                )
-            else:
-                return np.empty(
-                    (0, self.num_frames * GenericAgentFeatureIndex.dim()),
-                    dtype=self.ego[sample_idx].dtype,
-                )
-
-        data = self.agents[agent_type][sample_idx]
-        axes = (1, 0) if isinstance(data, torch.Tensor) else (1, 0, 2)
-        return data.transpose(*axes).reshape(data.shape[1], -1)
+        return _flatten_agent_tensor(
+            self.agents[agent_type][sample_idx],
+            self.ego[sample_idx],
+            self.num_agents_in_sample(agent_type, sample_idx) > 0,
+            self.num_frames,
+            GenericAgentFeatureIndex.dim(),
+        )
 
     def get_flatten_agents_features_in_sample(self, sample_idx: int) -> FeatureDataType:
         """
@@ -413,34 +409,9 @@ class GenericAgents(AbstractModelFeature):
         self._validate_agent_query(agent_type, sample_idx)
         if self.agents[agent_type][sample_idx].size == 0:
             raise RuntimeError("Feature is empty!")
-        widths = self.get_agents_width_by_type_in_sample(agent_type, sample_idx)
-        lengths = self.get_agents_length_by_type_in_sample(agent_type, sample_idx)
-
-        half_widths = widths / 2.0
-        half_lengths = lengths / 2.0
-
-        if isinstance(widths, np.ndarray):
-            return np.array(
-                [
-                    [
-                        [half_length, half_width, 1.0],
-                        [-half_length, half_width, 1.0],
-                        [-half_length, -half_width, 1.0],
-                        [half_length, -half_width, 1.0],
-                    ]
-                    for half_width, half_length in zip(half_widths, half_lengths)
-                ]
-            )
-
-        ones = torch.ones_like(half_lengths)
-        return torch.stack(
-            (
-                torch.stack((half_lengths, half_widths, ones), dim=-1),
-                torch.stack((-half_lengths, half_widths, ones), dim=-1),
-                torch.stack((-half_lengths, -half_widths, ones), dim=-1),
-                torch.stack((half_lengths, -half_widths, ones), dim=-1),
-            ),
-            dim=-2,
+        return _compute_agent_corners(
+            self.get_agents_width_by_type_in_sample(agent_type, sample_idx),
+            self.get_agents_length_by_type_in_sample(agent_type, sample_idx),
         )
 
     def get_agent_corners_in_sample(self, sample_idx: int) -> FeatureDataType:
@@ -533,88 +504,4 @@ class GenericEgoFeatureIndex:
         return 7
 
 
-class GenericAgentFeatureIndex:
-    """
-    A convenience class for assigning semantic meaning to the tensor indexes
-        in the final output agents feature.
-
-    It is intended to be used like an IntEnum, but supported by TorchScript.
-    """
-
-    def __init__(self) -> None:
-        """
-        Init method.
-        """
-        raise ValueError("This class is not to be instantiated.")
-
-    @staticmethod
-    def x() -> int:
-        """
-        The dimension corresponding to the x coordinate of the agent.
-        :return: index
-        """
-        return 0
-
-    @staticmethod
-    def y() -> int:
-        """
-        The dimension corresponding to the y coordinate of the agent.
-        :return: index
-        """
-        return 1
-
-    @staticmethod
-    def heading() -> int:
-        """
-        The dimension corresponding to the heading of the agent.
-        :return: index
-        """
-        return 2
-
-    @staticmethod
-    def vx() -> int:
-        """
-        The dimension corresponding to the x velocity of the agent.
-        :return: index
-        """
-        return 3
-
-    @staticmethod
-    def vy() -> int:
-        """
-        The dimension corresponding to the y velocity of the agent.
-        :return: index
-        """
-        return 4
-
-    @staticmethod
-    def yaw_rate() -> int:
-        """
-        The dimension corresponding to the yaw rate of the agent.
-        :return: index
-        """
-        return 5
-
-    @staticmethod
-    def length() -> int:
-        """
-        The dimension corresponding to the length of the agent.
-        :return: index
-        """
-        return 6
-
-    @staticmethod
-    def width() -> int:
-        """
-        The dimension corresponding to the width of the agent.
-        :return: index
-        """
-        return 7
-
-    @staticmethod
-    def dim() -> int:
-        """
-        The number of features present in the AgentsFeature.
-        :return: number of features.
-        """
-        return 8
+GenericAgentFeatureIndex = AgentFeatureIndex

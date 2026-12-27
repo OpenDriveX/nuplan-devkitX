@@ -433,52 +433,65 @@ class FastOccupancyIndex:
         else:
             self.bounds[slot] = (np.inf, np.inf, -np.inf, -np.inf)
 
-    def upsert_box(self, geometry_id: str, box: OrientedBox) -> None:
-        """Insert or update an ``OrientedBox`` lazily (kind=0) with zero Shapely construction."""
-        self._sync_mode()
-        c = box._center
-        x = c.x
-        y = c.y
-        h = c.heading
-        hx_v = 0.5 * box._length
-        hy_v = 0.5 * box._width
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(h) and math.isfinite(hx_v) and math.isfinite(hy_v)):
-            geom = box.geometry
-            self.upsert_geom(geometry_id, geom)
-            self._geom_map[geometry_id] = geom
-            return
-        self.version += 1
-        slot, _ = self._alloc_or_get_slot(geometry_id)
-        ahx = abs(hx_v)
-        ahy = abs(hy_v)
-        ux_v = math.cos(h)
-        uy_v = math.sin(h)
-        exact_mode = self._mat_mode == 2
-        if not exact_mode and abs(h) > 1e6:
-            hp = h + 0.5 * math.pi
-            chp = math.cos(hp)
-            shp = math.sin(hp)
-            ex_orth = abs(ux_v) * ahx + abs(uy_v) * ahy
-            ey_orth = abs(uy_v) * ahx + abs(ux_v) * ahy
-            ex_shear = abs(ux_v) * ahx + abs(chp) * ahy
-            ey_shear = abs(uy_v) * ahx + abs(shp) * ahy
-            ex = (ex_orth if ex_orth > ex_shear else ex_shear) + _CORRIDOR_EPS
-            ey = (ey_orth if ey_orth > ey_shear else ey_shear) + _CORRIDOR_EPS
-            self.bounds[slot, 0] = x - ex
-            self.bounds[slot, 1] = y - ey
-            self.bounds[slot, 2] = x + ex
-            self.bounds[slot, 3] = y + ey
-            self.kinds[slot] = 2
+    def _write_box_slot(
+        self,
+        slot: int,
+        x: float,
+        y: float,
+        h: float,
+        ahx: float,
+        ahy: float,
+        exact_mode: bool,
+        finite_kind: int,
+        eps: float,
+        hw: float = 0.0,
+        is_fin: bool = True,
+        pad_xy: Optional[Tuple[float, float]] = None,
+        extra_bounds: Optional[Tuple[float, float, float, float]] = None,
+    ) -> int:
+        if not is_fin:
+            ux_v = uy_v = math.nan
+            self.bounds[slot] = (-math.inf, -math.inf, math.inf, math.inf)
+            slot_kind = 2
         else:
-            abs_ux = abs(ux_v)
-            abs_uy = abs(uy_v)
-            ex = abs_ux * ahx + abs_uy * ahy + _CORRIDOR_EPS
-            ey = abs_uy * ahx + abs_ux * ahy + _CORRIDOR_EPS
-            self.bounds[slot, 0] = x - ex
-            self.bounds[slot, 1] = y - ey
-            self.bounds[slot, 2] = x + ex
-            self.bounds[slot, 3] = y + ey
-            self.kinds[slot] = 0
+            ux_v = math.cos(h)
+            uy_v = math.sin(h)
+            if not exact_mode and abs(h) > 1e6:
+                hp = h + 0.5 * math.pi
+                chp, shp = math.cos(hp), math.sin(hp)
+                ex_orth = abs(ux_v) * ahx + abs(uy_v) * ahy
+                ey_orth = abs(uy_v) * ahx + abs(ux_v) * ahy
+                ex_shear = abs(ux_v) * ahx + abs(chp) * ahy
+                ey_shear = abs(uy_v) * ahx + abs(shp) * ahy
+                ex = ex_orth if ex_orth > ex_shear else ex_shear
+                ey = ey_orth if ey_orth > ey_shear else ey_shear
+                slot_kind = 2
+            else:
+                abs_ux, abs_uy = abs(ux_v), abs(uy_v)
+                ex = abs_ux * ahx + abs_uy * ahy
+                ey = abs_uy * ahx + abs_ux * ahy
+                slot_kind = finite_kind
+            b_minx, b_miny, b_maxx, b_maxy = x - ex, y - ey, x + ex, y + ey
+            if pad_xy is not None:
+                b_minx -= pad_xy[0]
+                b_maxx += pad_xy[0]
+                b_miny -= pad_xy[1]
+                b_maxy += pad_xy[1]
+            if extra_bounds is not None:
+                emin_x, emin_y, emax_x, emax_y = extra_bounds
+                if emin_x < b_minx:
+                    b_minx = emin_x
+                if emin_y < b_miny:
+                    b_miny = emin_y
+                if emax_x > b_maxx:
+                    b_maxx = emax_x
+                if emax_y > b_maxy:
+                    b_maxy = emax_y
+            self.bounds[slot, 0] = b_minx - eps
+            self.bounds[slot, 1] = b_miny - eps
+            self.bounds[slot, 2] = b_maxx + eps
+            self.bounds[slot, 3] = b_maxy + eps
+        self.kinds[slot] = slot_kind
         self.cx[slot] = x
         self.cy[slot] = y
         self.hx[slot] = ahx
@@ -486,11 +499,27 @@ class FastOccupancyIndex:
         self.ux[slot] = ux_v
         self.uy[slot] = uy_v
         self.r_box[slot] = math.hypot(ahx, ahy)
-        self.entry_hw[slot] = 0.0
-        self.polylines[slot] = None
-        self.geoms[slot] = None
+        self.entry_hw[slot] = hw
         if self._py_corr_cache is not None:
             self._py_corr_cache.pop(slot, None)
+        return slot_kind
+
+    def upsert_box(self, geometry_id: str, box: OrientedBox) -> None:
+        """Insert or update an ``OrientedBox`` lazily (kind=0) with zero Shapely construction."""
+        self._sync_mode()
+        c = box._center
+        x, y, h = c.x, c.y, c.heading
+        hx_v, hy_v = 0.5 * box._length, 0.5 * box._width
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(h) and math.isfinite(hx_v) and math.isfinite(hy_v)):
+            geom = box.geometry
+            self.upsert_geom(geometry_id, geom)
+            self._geom_map[geometry_id] = geom
+            return
+        self.version += 1
+        slot, _ = self._alloc_or_get_slot(geometry_id)
+        self._write_box_slot(slot, x, y, h, abs(hx_v), abs(hy_v), self._mat_mode == 2, 0, _CORRIDOR_EPS)
+        self.polylines[slot] = None
+        self.geoms[slot] = None
         self.lazy_spec[slot] = ("box", box)
         self.lazy_count += 1
         self._geom_map[geometry_id] = None
@@ -538,38 +567,20 @@ class FastOccupancyIndex:
         geoms = self.geoms
         lazy_spec = self.lazy_spec
         polylines = self.polylines
-        bounds = self.bounds
-        kinds = self.kinds
-        cx_arr = self.cx
-        cy_arr = self.cy
-        hx_arr = self.hx
-        hy_arr = self.hy
-        ux_arr = self.ux
-        uy_arr = self.uy
-        r_box_arr = self.r_box
-        entry_hw_arr = self.entry_hw
         order_seq_arr = self.order_seq
         next_seq = self._next_seq
         geom_map = self._geom_map
-        cos_fn = math.cos
-        sin_fn = math.sin
-        hypot_fn = math.hypot
         isfinite_fn = math.isfinite
-        eps = _CORRIDOR_EPS
         lazy_delta = 0
         track_ids: List[str] = []
-        append_tid = track_ids.append
 
         for track in tracks:
             tok = track._metadata.track_token
-            append_tid(tok)
+            track_ids.append(tok)
             box = track._box
             c = box._center
-            x = c.x
-            y = c.y
-            h = c.heading
-            hx_v = 0.5 * box._length
-            hy_v = 0.5 * box._width
+            x, y, h = c.x, c.y, c.heading
+            hx_v, hy_v = 0.5 * box._length, 0.5 * box._width
             is_fin = isfinite_fn(x) and isfinite_fn(y) and isfinite_fn(h) and isfinite_fn(hx_v) and isfinite_fn(hy_v)
             eager_geom = box.geometry if not is_fin else None
             slot = id_to_slot.get(tok)
@@ -585,52 +596,7 @@ class FastOccupancyIndex:
             elif geoms[slot] is None:
                 lazy_delta -= 1
 
-            ahx = abs(hx_v)
-            ahy = abs(hy_v)
-            if not is_fin:
-                ux_v = math.nan
-                uy_v = math.nan
-                bounds[slot, 0] = -math.inf
-                bounds[slot, 1] = -math.inf
-                bounds[slot, 2] = math.inf
-                bounds[slot, 3] = math.inf
-                kinds[slot] = 2
-            else:
-                ux_v = cos_fn(h)
-                uy_v = sin_fn(h)
-                if not exact_mode and abs(h) > 1e6:
-                    hp = h + 0.5 * math.pi
-                    chp = cos_fn(hp)
-                    shp = sin_fn(hp)
-                    ex_orth = abs(ux_v) * ahx + abs(uy_v) * ahy
-                    ey_orth = abs(uy_v) * ahx + abs(ux_v) * ahy
-                    ex_shear = abs(ux_v) * ahx + abs(chp) * ahy
-                    ey_shear = abs(uy_v) * ahx + abs(shp) * ahy
-                    ex = (ex_orth if ex_orth > ex_shear else ex_shear) + eps
-                    ey = (ey_orth if ey_orth > ey_shear else ey_shear) + eps
-                    bounds[slot, 0] = x - ex
-                    bounds[slot, 1] = y - ey
-                    bounds[slot, 2] = x + ex
-                    bounds[slot, 3] = y + ey
-                    kinds[slot] = 2
-                else:
-                    abs_ux = abs(ux_v)
-                    abs_uy = abs(uy_v)
-                    ex = abs_ux * ahx + abs_uy * ahy + eps
-                    ey = abs_uy * ahx + abs_ux * ahy + eps
-                    bounds[slot, 0] = x - ex
-                    bounds[slot, 1] = y - ey
-                    bounds[slot, 2] = x + ex
-                    bounds[slot, 3] = y + ey
-                    kinds[slot] = 0
-            cx_arr[slot] = x
-            cy_arr[slot] = y
-            hx_arr[slot] = ahx
-            hy_arr[slot] = ahy
-            ux_arr[slot] = ux_v
-            uy_arr[slot] = uy_v
-            r_box_arr[slot] = hypot_fn(ahx, ahy)
-            entry_hw_arr[slot] = 0.0
+            self._write_box_slot(slot, x, y, h, abs(hx_v), abs(hy_v), exact_mode, 0, _CORRIDOR_EPS, is_fin=is_fin)
             polylines[slot] = None
             if eager_geom is not None:
                 geoms[slot] = eager_geom
@@ -687,74 +653,27 @@ class FastOccupancyIndex:
             )
             return
         c = box._center
-        x = c.x
-        y = c.y
-        h = c.heading
-        hx_v = 0.5 * box._length
-        hy_v = 0.5 * box._width
-        ahx = abs(hx_v)
-        ahy = abs(hy_v)
-        is_fin = math.isfinite(x) and math.isfinite(y) and math.isfinite(h) and math.isfinite(hx_v) and math.isfinite(hy_v)
+        x, y, h = c.x, c.y, c.heading
+        ahx, ahy = abs(0.5 * box._length), abs(0.5 * box._width)
+        is_fin = math.isfinite(x) and math.isfinite(y) and math.isfinite(h) and math.isfinite(ahx) and math.isfinite(ahy)
+        extra_bounds: Optional[Tuple[float, float, float, float]] = None
         if not is_fin:
             _ = box.geometry
-            ux_v = math.nan
-            uy_v = math.nan
-            self.bounds[slot, 0] = -math.inf
-            self.bounds[slot, 1] = -math.inf
-            self.bounds[slot, 2] = math.inf
-            self.bounds[slot, 3] = math.inf
-            slot_kind = 2
+        elif cpp_mod is not None:
+            extra_bounds = cpp_mod.polyline_aabb(pts_xy, half_w)
         else:
-            ux_v = math.cos(h)
-            uy_v = math.sin(h)
-            if not exact_mode and abs(h) > 1e6:
-                hp = h + 0.5 * math.pi
-                chp = math.cos(hp)
-                shp = math.sin(hp)
-                ex_orth = abs(ux_v) * ahx + abs(uy_v) * ahy
-                ey_orth = abs(uy_v) * ahx + abs(ux_v) * ahy
-                ex_shear = abs(ux_v) * ahx + abs(chp) * ahy
-                ey_shear = abs(uy_v) * ahx + abs(shp) * ahy
-                ex = ex_orth if ex_orth > ex_shear else ex_shear
-                ey = ey_orth if ey_orth > ey_shear else ey_shear
-                slot_kind = 2
-            else:
-                abs_ux = abs(ux_v)
-                abs_uy = abs(uy_v)
-                ex = abs_ux * ahx + abs_uy * ahy
-                ey = abs_uy * ahx + abs_ux * ahy
-                slot_kind = 1
-            if cpp_mod is not None:
-                pminx, pminy, pmaxx, pmaxy = cpp_mod.polyline_aabb(pts_xy, half_w)
-            else:
-                xs = pts_xy[:, 0]
-                ys = pts_xy[:, 1]
-                pminx = float(xs.min()) - half_w
-                pminy = float(ys.min()) - half_w
-                pmaxx = float(xs.max()) + half_w
-                pmaxy = float(ys.max()) + half_w
-            b_minx = x - ex
-            b_miny = y - ey
-            b_maxx = x + ex
-            b_maxy = y + ey
-            eps = _CORRIDOR_EPS
-            self.bounds[slot, 0] = (pminx if pminx < b_minx else b_minx) - eps
-            self.bounds[slot, 1] = (pminy if pminy < b_miny else b_miny) - eps
-            self.bounds[slot, 2] = (pmaxx if pmaxx > b_maxx else b_maxx) + eps
-            self.bounds[slot, 3] = (pmaxy if pmaxy > b_maxy else b_maxy) + eps
-        self.kinds[slot] = slot_kind
-        self.cx[slot] = x
-        self.cy[slot] = y
-        self.hx[slot] = ahx
-        self.hy[slot] = ahy
-        self.ux[slot] = ux_v
-        self.uy[slot] = uy_v
-        self.r_box[slot] = math.hypot(ahx, ahy)
-        self.entry_hw[slot] = half_w
+            xs, ys = pts_xy[:, 0], pts_xy[:, 1]
+            extra_bounds = (
+                float(xs.min()) - half_w,
+                float(ys.min()) - half_w,
+                float(xs.max()) + half_w,
+                float(ys.max()) + half_w,
+            )
+        self._write_box_slot(
+            slot, x, y, h, ahx, ahy, exact_mode, 1, _CORRIDOR_EPS,
+            hw=half_w, is_fin=is_fin, extra_bounds=extra_bounds,
+        )
         self.polylines[slot] = pts_xy
-        py_cache = getattr(self, "_py_corr_cache", None)
-        if py_cache is not None:
-            py_cache.pop(slot, None)
         self.lazy_spec[slot] = ("idm", pts_xy, half_w, box, poly_holder)
         cached_poly = poly_holder[0]
         if cached_poly is not None:
@@ -821,60 +740,26 @@ class FastOccupancyIndex:
             return
 
         c = box._center
-        x = float(c.x)
-        y = float(c.y)
-        h = float(c.heading)
-        ahx = abs(0.5 * float(box._length))
-        ahy = abs(0.5 * float(box._width))
+        x, y, h = float(c.x), float(c.y), float(c.heading)
+        ahx, ahy = abs(0.5 * float(box._length)), abs(0.5 * float(box._width))
         is_fin = math.isfinite(x) and math.isfinite(y) and math.isfinite(h) and math.isfinite(ahx) and math.isfinite(ahy) and math.isfinite(hw)
-        if not is_fin:
-            ux_v = math.nan
-            uy_v = math.nan
-            self.bounds[slot, 0] = -math.inf
-            self.bounds[slot, 1] = -math.inf
-            self.bounds[slot, 2] = math.inf
-            self.bounds[slot, 3] = math.inf
-            slot_kind = 2
-        else:
-            ux_v = math.cos(h)
-            uy_v = math.sin(h)
+        pad_xy: Optional[Tuple[float, float]] = None
+        extra_bounds: Optional[Tuple[float, float, float, float]] = None
+        if is_fin:
+            ux_v, uy_v = math.cos(h), math.sin(h)
             ex = abs(ux_v) * ahx + abs(uy_v) * ahy
             ey = abs(uy_v) * ahx + abs(ux_v) * ahy
-            b_px = _utm_aabb_pad(x - ex, x + ex)
-            b_py = _utm_aabb_pad(y - ey, y + ey)
-            minx = x - ex - b_px
-            miny = y - ey - b_py
-            maxx = x + ex + b_px
-            maxy = y + ey + b_py
+            pad_xy = (_utm_aabb_pad(x - ex, x + ex), _utm_aabb_pad(y - ey, y + ey))
             plist = prog_list if prog_list is not None else prog_arr.tolist()
             corr = build_corridor_from_path_range_py(plist, xy_arr, sp, ep, hw, False)
             corr_holder[0] = corr
             if corr.seg_obbs:
-                if corr.minx < minx:
-                    minx = corr.minx
-                if corr.miny < miny:
-                    miny = corr.miny
-                if corr.maxx > maxx:
-                    maxx = corr.maxx
-                if corr.maxy > maxy:
-                    maxy = corr.maxy
-            self.bounds[slot, 0] = minx
-            self.bounds[slot, 1] = miny
-            self.bounds[slot, 2] = maxx
-            self.bounds[slot, 3] = maxy
-            slot_kind = 1
-        self.kinds[slot] = slot_kind
-        self.cx[slot] = x
-        self.cy[slot] = y
-        self.hx[slot] = ahx
-        self.hy[slot] = ahy
-        self.ux[slot] = ux_v
-        self.uy[slot] = uy_v
-        self.r_box[slot] = math.hypot(ahx, ahy)
-        self.entry_hw[slot] = hw
+                extra_bounds = (corr.minx, corr.miny, corr.maxx, corr.maxy)
+        self._write_box_slot(
+            slot, x, y, h, ahx, ahy, True, 1, 0.0,
+            hw=hw, is_fin=is_fin, pad_xy=pad_xy, extra_bounds=extra_bounds,
+        )
         self.polylines[slot] = None
-        if self._py_corr_cache is not None:
-            self._py_corr_cache.pop(slot, None)
         self.lazy_spec[slot] = lazy_spec_obj
         self.geoms[slot] = None
         self.lazy_count += 1
@@ -937,11 +822,8 @@ class FastOccupancyIndex:
             return
 
         c = box._center
-        x = float(c.x)
-        y = float(c.y)
-        h = float(c.heading)
-        ahx = abs(0.5 * float(box._length))
-        ahy = abs(0.5 * float(box._width))
+        x, y, h = float(c.x), float(c.y), float(c.heading)
+        ahx, ahy = abs(0.5 * float(box._length)), abs(0.5 * float(box._width))
         is_fin = (
             math.isfinite(ox_f)
             and math.isfinite(oy_f)
@@ -953,55 +835,24 @@ class FastOccupancyIndex:
             and math.isfinite(hw)
             and bool(np.all(np.isfinite(pts_arr)))
         )
-        if not is_fin:
-            ux_v = math.nan
-            uy_v = math.nan
-            self.bounds[slot, 0] = -math.inf
-            self.bounds[slot, 1] = -math.inf
-            self.bounds[slot, 2] = math.inf
-            self.bounds[slot, 3] = math.inf
-            slot_kind = 2
-        else:
-            ux_v = math.cos(h)
-            uy_v = math.sin(h)
+        pad_xy: Optional[Tuple[float, float]] = None
+        extra_bounds: Optional[Tuple[float, float, float, float]] = None
+        if is_fin:
+            ux_v, uy_v = math.cos(h), math.sin(h)
             ex = abs(ux_v) * ahx + abs(uy_v) * ahy
             ey = abs(uy_v) * ahx + abs(ux_v) * ahy
-            b_px = _utm_aabb_pad(x - ex, x + ex)
-            b_py = _utm_aabb_pad(y - ey, y + ey)
-            minx = x - ex - b_px
-            miny = y - ey - b_py
-            maxx = x + ex + b_px
-            maxy = y + ey + b_py
+            pad_xy = (_utm_aabb_pad(x - ex, x + ex), _utm_aabb_pad(y - ey, y + ey))
             m = int(pts_arr.shape[0])
             pts_rel_list = [(float(pts_arr[i, 0]), float(pts_arr[i, 1])) for i in range(m)]
             corr = ExactCorridorPy(ox_f, oy_f, pts_rel_list, hw, sq)
             corr_holder[0] = corr
             if corr.seg_obbs:
-                if corr.minx < minx:
-                    minx = corr.minx
-                if corr.miny < miny:
-                    miny = corr.miny
-                if corr.maxx > maxx:
-                    maxx = corr.maxx
-                if corr.maxy > maxy:
-                    maxy = corr.maxy
-            self.bounds[slot, 0] = minx
-            self.bounds[slot, 1] = miny
-            self.bounds[slot, 2] = maxx
-            self.bounds[slot, 3] = maxy
-            slot_kind = 1
-        self.kinds[slot] = slot_kind
-        self.cx[slot] = x
-        self.cy[slot] = y
-        self.hx[slot] = ahx
-        self.hy[slot] = ahy
-        self.ux[slot] = ux_v
-        self.uy[slot] = uy_v
-        self.r_box[slot] = math.hypot(ahx, ahy)
-        self.entry_hw[slot] = hw
+                extra_bounds = (corr.minx, corr.miny, corr.maxx, corr.maxy)
+        self._write_box_slot(
+            slot, x, y, h, ahx, ahy, True, 1, 0.0,
+            hw=hw, is_fin=is_fin, pad_xy=pad_xy, extra_bounds=extra_bounds,
+        )
         self.polylines[slot] = None
-        if self._py_corr_cache is not None:
-            self._py_corr_cache.pop(slot, None)
         self.lazy_spec[slot] = lazy_spec_obj
         self.geoms[slot] = None
         self.lazy_count += 1

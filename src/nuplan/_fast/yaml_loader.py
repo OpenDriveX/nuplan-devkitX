@@ -624,38 +624,52 @@ def _patch_omegaconf_fast_paths() -> bool:
         except Exception:
             pass
 
+    def _is_plain_scalar_val(v: Any) -> bool:
+        tv = type(v)
+        if tv is str:
+            return "${" not in v and v != "???"
+        return tv in _SCALAR_TYPES
+
+    def _new_plain_any_node(v: Any, parent: Any, ref_type: Any, object_type: Any, optional: bool, key: Any, flags: Any, flags_root: bool) -> Any:
+        m = _NEW_OBJ(Metadata)
+        m.__dict__ = {
+            "ref_type": ref_type,
+            "object_type": object_type,
+            "optional": optional,
+            "key": key,
+            "flags": flags,
+            "flags_root": flags_root,
+            "resolver_cache": defaultdict(dict),
+        }
+        n = _NEW_OBJ(AnyNode)
+        n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
+        return n
+
+    def _extract_plain_any_vals(content: List[Any]) -> Optional[List[Any]]:
+        out: List[Any] = []
+        for item in content:
+            if type(item) is not AnyNode:
+                return None
+            v = item.__dict__["_val"]
+            if not _is_plain_scalar_val(v):
+                return None
+            out.append(v)
+        return out
+
     def _make_plain_any_nodes(items: Any, parent: Any) -> Optional[List[Any]]:
         if _c_make_nodes is not None:
             return _c_make_nodes(items, parent, AnyNode, Metadata, Any, defaultdict, dict)
         out: List[Any] = []
-        append = out.append
         for idx, v in enumerate(items):
-            tv = type(v)
-            if tv is str:
-                if "${" in v or v == "???":
-                    return None
-            elif tv not in _SCALAR_TYPES:
+            if not _is_plain_scalar_val(v):
                 return None
-            m = _NEW_OBJ(Metadata)
-            m.__dict__ = {
-                "ref_type": Any,
-                "object_type": None,
-                "optional": True,
-                "key": idx,
-                "flags": {},
-                "flags_root": False,
-                "resolver_cache": defaultdict(dict),
-            }
-            n = _NEW_OBJ(AnyNode)
-            n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
-            append(n)
+            out.append(_new_plain_any_node(v, parent, Any, None, True, idx, {}, False))
         return out
 
     def _clone_plain_any_nodes(src_nodes: List[Any], parent: Any) -> Optional[List[Any]]:
         if _c_clone_nodes is not None:
             return _c_clone_nodes(src_nodes, parent, AnyNode, Metadata, Any, defaultdict, dict)
         out: List[Any] = []
-        append = out.append
         for idx, src_n in enumerate(src_nodes):
             if type(src_n) is not AnyNode:
                 return None
@@ -670,25 +684,9 @@ def _patch_omegaconf_fast_paths() -> bool:
             ):
                 return None
             v = src_n.__dict__["_val"]
-            tv = type(v)
-            if tv is str:
-                if "${" in v or v == "???":
-                    return None
-            elif tv not in _SCALAR_TYPES:
+            if not _is_plain_scalar_val(v):
                 return None
-            m = _NEW_OBJ(Metadata)
-            m.__dict__ = {
-                "ref_type": Any,
-                "object_type": None,
-                "optional": True,
-                "key": idx,
-                "flags": {},
-                "flags_root": False,
-                "resolver_cache": defaultdict(dict),
-            }
-            n = _NEW_OBJ(AnyNode)
-            n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
-            append(n)
+            out.append(_new_plain_any_node(v, parent, Any, None, True, idx, {}, False))
         return out
 
     def _fast_any_deepcopy(self: Any, memo: Dict[int, Any]) -> Any:
@@ -697,18 +695,10 @@ def _patch_omegaconf_fast_paths() -> bool:
             if type(v) in _SCALAR_TYPES:
                 sm = self.__dict__["_metadata"]
                 if not sm.resolver_cache:
-                    m = _NEW_OBJ(Metadata)
-                    m.__dict__ = {
-                        "ref_type": sm.ref_type,
-                        "object_type": sm.object_type,
-                        "optional": sm.optional,
-                        "key": sm.key,
-                        "flags": dict(sm.flags) if sm.flags else {},
-                        "flags_root": sm.flags_root,
-                        "resolver_cache": defaultdict(dict),
-                    }
-                    n = _NEW_OBJ(AnyNode)
-                    n.__dict__ = {"_val": v, "_metadata": m, "_parent": None, "_flags_cache": None}
+                    n = _new_plain_any_node(
+                        v, None, sm.ref_type, sm.object_type, sm.optional, sm.key,
+                        dict(sm.flags) if sm.flags else {}, sm.flags_root,
+                    )
                     memo[id(self)] = n
                     return n
         return orig_any_deepcopy(self, memo)
@@ -806,43 +796,22 @@ def _patch_omegaconf_fast_paths() -> bool:
         if _c_re_parent is not None and _c_re_parent(self, DictConfig, ListConfig, AnyNode):
             return
         ts = type(self)
-        if ts is DictConfig:
+        if ts is DictConfig or ts is ListConfig:
             content = self.__dict__["_content"]
-            if type(content) is dict:
-                for value in content.values():
+            items = content.values() if ts is DictConfig and type(content) is dict else (content if ts is ListConfig and type(content) is list else None)
+            if items is not None:
+                for value in items:
                     tv = type(value)
-                    if tv is AnyNode:
+                    if tv is AnyNode or tv is DictConfig or tv is ListConfig:
                         vd = value.__dict__
                         vd["_parent"] = self
                         vd["_flags_cache"] = None
-                    elif tv is DictConfig or tv is ListConfig:
-                        vd = value.__dict__
-                        vd["_parent"] = self
-                        vd["_flags_cache"] = None
-                        _fast_re_parent(value)
+                        if tv is not AnyNode:
+                            _fast_re_parent(value)
                     elif value is not None:
                         value._set_parent(self)
                         if isinstance(value, Box):
                             value._re_parent()
-            return
-        if ts is ListConfig:
-            content = self.__dict__["_content"]
-            if type(content) is list:
-                for item in content:
-                    ti = type(item)
-                    if ti is AnyNode:
-                        idict = item.__dict__
-                        idict["_parent"] = self
-                        idict["_flags_cache"] = None
-                    elif ti is DictConfig or ti is ListConfig:
-                        idict = item.__dict__
-                        idict["_parent"] = self
-                        idict["_flags_cache"] = None
-                        _fast_re_parent(item)
-                    elif item is not None:
-                        item._set_parent(self)
-                        if isinstance(item, Box):
-                            item._re_parent()
             return
         orig_re_parent(self)
 
@@ -886,26 +855,9 @@ def _patch_omegaconf_fast_paths() -> bool:
                             if extracted is not None:
                                 return extracted
                         else:
-                            out: List[Any] = []
-                            append = out.append
-                            all_plain = True
-                            for item in content:
-                                if type(item) is AnyNode:
-                                    v = item.__dict__["_val"]
-                                    tv = type(v)
-                                    if tv is str:
-                                        if "${" in v or v == "???":
-                                            all_plain = False
-                                            break
-                                    elif tv not in _SCALAR_TYPES:
-                                        all_plain = False
-                                        break
-                                    append(v)
-                                else:
-                                    all_plain = False
-                                    break
-                            if all_plain:
-                                return out
+                            extracted = _extract_plain_any_vals(content)
+                            if extracted is not None:
+                                return extracted
                 return orig_to_content(
                     conf,
                     resolve,
@@ -933,24 +885,8 @@ def _patch_omegaconf_fast_paths() -> bool:
                         if _c_is_plain_list is not None:
                             if _c_is_plain_list(content, AnyNode):
                                 return cfg
-                        else:
-                            all_plain = True
-                            for item in content:
-                                if type(item) is AnyNode:
-                                    v = item.__dict__["_val"]
-                                    tv = type(v)
-                                    if tv is str:
-                                        if "${" in v or v == "???":
-                                            all_plain = False
-                                            break
-                                    elif tv not in _SCALAR_TYPES:
-                                        all_plain = False
-                                        break
-                                else:
-                                    all_plain = False
-                                    break
-                            if all_plain:
-                                return cfg
+                        elif _extract_plain_any_vals(content) is not None:
+                            return cfg
                 return orig_impl_resolve(cfg)
 
             oc_impl._resolve = _fast_impl_resolve  # type: ignore[assignment]

@@ -92,6 +92,51 @@ def init_fast_path_arrays(
     )
 
 
+def _interp_pose_core(
+    progress_list: List[float],
+    x_list: List[float],
+    y_list: List[float],
+    unwrapped_heading_list: List[float],
+    progress: float,
+    raw_heading_list: Optional[List[float]],
+    exact: bool,
+) -> Tuple[float, float, float, float]:
+    hi = bisect.bisect_left(progress_list, progress)
+    n = len(progress_list)
+    if hi < 1:
+        hi = 1
+    elif hi >= n:
+        hi = n - 1
+    lo = hi - 1
+    x_lo = progress_list[lo]
+    x_hi = progress_list[hi]
+    dx = x_hi - x_lo
+    if dx == 0.0:
+        raise AssertionError("angle is not finite")
+    if exact:
+        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
+        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
+        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
+        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
+        assert math.isfinite(hv), "angle is not finite"
+        return float(progress), x_val, y_val, hv
+    if scipy_interp1d_uses_de_boor():
+        w_hi = (progress - x_lo) / dx
+        w_lo = (x_hi - progress) / dx
+        p_val = w_hi * x_hi + w_lo * x_lo
+        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
+        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
+        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
+    else:
+        dp = progress - x_lo
+        p_val = ((x_hi - x_lo) / dx) * dp + x_lo
+        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
+        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
+        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
+    assert math.isfinite(h_raw), "angle is not finite"
+    return p_val, x_val, y_val, (h_raw + math.pi) % _TWO_PI - math.pi
+
+
 def fast_path_interp_pose(
     progress_list: List[float],
     x_list: List[float],
@@ -112,39 +157,10 @@ def fast_path_interp_pose(
             if interp_c is not None:
                 _, xv, yv, hv = interp_c(progress_arr, xy_arr, h_unwrapped_arr, progress)
                 return xv, yv, hv
-    hi = bisect.bisect_left(progress_list, progress)
-    n = len(progress_list)
-    if hi < 1:
-        hi = 1
-    elif hi >= n:
-        hi = n - 1
-    lo = hi - 1
-    x_lo = progress_list[lo]
-    x_hi = progress_list[hi]
-    dx = x_hi - x_lo
-    if dx == 0.0:
-        raise AssertionError("angle is not finite")
-    if exact:
-        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
-        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
-        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
-        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
-        assert math.isfinite(hv), "angle is not finite"
-        return x_val, y_val, hv
-    if scipy_interp1d_uses_de_boor():
-        w_hi = (progress - x_lo) / dx
-        w_lo = (x_hi - progress) / dx
-        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
-        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
-        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
-    else:
-        dp = progress - x_lo
-        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
-        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
-        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
-    assert math.isfinite(h_raw), "angle is not finite"
-    h_val = (h_raw + math.pi) % _TWO_PI - math.pi
-    return x_val, y_val, h_val
+    _, xv, yv, hv = _interp_pose_core(
+        progress_list, x_list, y_list, unwrapped_heading_list, progress, raw_heading_list, exact
+    )
+    return xv, yv, hv
 
 
 def fast_path_interp_scalar(
@@ -156,40 +172,9 @@ def fast_path_interp_scalar(
     raw_heading_list: Optional[List[float]] = None,
 ) -> ProgressStateSE2:
     """Local-origin exact (math_exact) or de Boor (bit_exact) linear + unwrapped angular interpolation."""
-    hi = bisect.bisect_left(progress_list, progress)
-    n = len(progress_list)
-    if hi < 1:
-        hi = 1
-    elif hi >= n:
-        hi = n - 1
-    lo = hi - 1
-    x_lo = progress_list[lo]
-    x_hi = progress_list[hi]
-    dx = x_hi - x_lo
-    if dx == 0.0:
-        raise AssertionError("angle is not finite")
-    if is_exact_math_mode():
-        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
-        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
-        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
-        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
-        assert math.isfinite(hv), "angle is not finite"
-        return ProgressStateSE2(progress=float(progress), x=x_val, y=y_val, heading=hv)
-    if scipy_interp1d_uses_de_boor():
-        w_hi = (progress - x_lo) / dx
-        w_lo = (x_hi - progress) / dx
-        p_val = w_hi * x_hi + w_lo * x_lo
-        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
-        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
-        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
-    else:
-        dp = progress - x_lo
-        p_val = ((x_hi - x_lo) / dx) * dp + x_lo
-        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
-        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
-        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
-    assert math.isfinite(h_raw), "angle is not finite"
-    h_val = (h_raw + math.pi) % _TWO_PI - math.pi
+    p_val, x_val, y_val, h_val = _interp_pose_core(
+        progress_list, x_list, y_list, unwrapped_heading_list, progress, raw_heading_list, is_exact_math_mode()
+    )
     return ProgressStateSE2(progress=p_val, x=x_val, y=y_val, heading=h_val)
 
 

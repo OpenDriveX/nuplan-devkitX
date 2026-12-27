@@ -230,133 +230,60 @@ class UrbanDriverOpenLoopModel(TorchModuleWrapper):
             dropout=self._model_params.global_head_dropout,
         )
 
+    def _format_temporal_polylines(
+        self, feats: torch.Tensor, src_dim: int, target_dim: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        feat_dim = self._feature_params.feature_dimension
+        max_pts = self._feature_params.total_max_points
+        feats = feats[..., : min(target_dim, feat_dim)]
+        if min(target_dim, src_dim) < feat_dim:
+            feats = pad_polylines(feats, feat_dim, dim=2)
+        avails = torch.ones(feats.shape[:2], dtype=torch.bool, device=feats.device)
+        feats = torch.flip(feats, dims=[1])[:, :max_pts, ...]
+        avails = avails[:, :max_pts, ...]
+        if feats.shape[1] < max_pts:
+            feats = pad_polylines(feats, max_pts, dim=1)
+            avails = pad_avails(avails, max_pts, dim=1)
+        return feats, avails
+
     def extract_agent_features(
         self, ego_agent_features: GenericAgents, batch_size: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Extract ego and agent features into format expected by network and build accompanying availability matrix.
-        :param ego_agent_features: agent features to be extracted (ego + other agents)
-        :param batch_size: number of samples in batch to extract
-        :return:
-            agent_features: <torch.FloatTensor: batch_size, num_elements (polylines) (1+max_agents*num_agent_types),
-                num_points_per_element, feature_dimension>. Stacked ego, agent, and map features.
-            agent_avails: <torch.BoolTensor: batch_size, num_elements (polylines) (1+max_agents*num_agent_types),
-                num_points_per_element>. Bool specifying whether feature is available or zero padded.
-        """
-        agent_features = []  # List[<torch.FloatTensor: max_agents+1, total_max_points, feature_dimension>: batch_size]
-        agent_avails = []  # List[<torch.BoolTensor: max_agents+1, total_max_points>: batch_size]
+        """Extract ego and agent features and accompanying availability matrix."""
+        agent_features, agent_avails = [], []
+        max_agents = self._feature_params.max_agents
+        max_pts = self._feature_params.total_max_points
+        feat_dim = self._feature_params.feature_dimension
 
-        # features have different size across batch so we use per sample feature extraction
         for sample_idx in range(batch_size):
-            # Ego features
-            # maintain fixed feature size through trimming/padding
-            sample_ego_feature = ego_agent_features.ego[sample_idx][
-                ..., : min(self._feature_params.ego_dimension, self._feature_params.feature_dimension)
-            ].unsqueeze(0)
-            if (
-                min(self._feature_params.ego_dimension, GenericAgents.ego_state_dim())
-                < self._feature_params.feature_dimension
-            ):
-                sample_ego_feature = pad_polylines(sample_ego_feature, self._feature_params.feature_dimension, dim=2)
-
-            sample_ego_avails = torch.ones(
-                sample_ego_feature.shape[0],
-                sample_ego_feature.shape[1],
-                dtype=torch.bool,
-                device=sample_ego_feature.device,
+            ego_f, ego_a = self._format_temporal_polylines(
+                ego_agent_features.ego[sample_idx].unsqueeze(0),
+                GenericAgents.ego_state_dim(),
+                self._feature_params.ego_dimension,
             )
+            sample_features, sample_avails = [ego_f], [ego_a]
 
-            # reverse points so frames are in reverse chronological order, i.e. (t_0, t_-1, ..., t_-N)
-            sample_ego_feature = torch.flip(sample_ego_feature, dims=[1])
-
-            # maintain fixed number of points per polyline
-            sample_ego_feature = sample_ego_feature[:, : self._feature_params.total_max_points, ...]
-            sample_ego_avails = sample_ego_avails[:, : self._feature_params.total_max_points, ...]
-            if sample_ego_feature.shape[1] < self._feature_params.total_max_points:
-                sample_ego_feature = pad_polylines(sample_ego_feature, self._feature_params.total_max_points, dim=1)
-                sample_ego_avails = pad_avails(sample_ego_avails, self._feature_params.total_max_points, dim=1)
-
-            sample_features = [sample_ego_feature]
-            sample_avails = [sample_ego_avails]
-
-            # Agent features
             for feature_name in self._feature_params.agent_features:
-                # if there exist at least one valid agent in the sample
                 if ego_agent_features.has_agents(feature_name, sample_idx):
-                    # num_frames x num_agents x num_features -> num_agents x num_frames x num_features
-                    sample_agent_features = torch.permute(
-                        ego_agent_features.agents[feature_name][sample_idx], (1, 0, 2)
+                    ag_f, ag_a = self._format_temporal_polylines(
+                        ego_agent_features.agents[feature_name][sample_idx].permute(1, 0, 2),
+                        GenericAgents.agents_states_dim(),
+                        self._feature_params.agent_dimension,
                     )
-                    # maintain fixed feature size through trimming/padding
-                    sample_agent_features = sample_agent_features[
-                        ..., : min(self._feature_params.agent_dimension, self._feature_params.feature_dimension)
-                    ]
-                    if (
-                        min(self._feature_params.agent_dimension, GenericAgents.agents_states_dim())
-                        < self._feature_params.feature_dimension
-                    ):
-                        sample_agent_features = pad_polylines(
-                            sample_agent_features, self._feature_params.feature_dimension, dim=2
-                        )
-
-                    sample_agent_avails = torch.ones(
-                        sample_agent_features.shape[0],
-                        sample_agent_features.shape[1],
-                        dtype=torch.bool,
-                        device=sample_agent_features.device,
-                    )
-
-                    # reverse points so frames are in reverse chronological order, i.e. (t_0, t_-1, ..., t_-N)
-                    sample_agent_features = torch.flip(sample_agent_features, dims=[1])
-
-                    # maintain fixed number of points per polyline
-                    sample_agent_features = sample_agent_features[:, : self._feature_params.total_max_points, ...]
-                    sample_agent_avails = sample_agent_avails[:, : self._feature_params.total_max_points, ...]
-                    if sample_agent_features.shape[1] < self._feature_params.total_max_points:
-                        sample_agent_features = pad_polylines(
-                            sample_agent_features, self._feature_params.total_max_points, dim=1
-                        )
-                        sample_agent_avails = pad_avails(
-                            sample_agent_avails, self._feature_params.total_max_points, dim=1
-                        )
-
-                    # maintained fixed number of agent polylines of each type per sample
-                    sample_agent_features = sample_agent_features[: self._feature_params.max_agents, ...]
-                    sample_agent_avails = sample_agent_avails[: self._feature_params.max_agents, ...]
-                    if sample_agent_features.shape[0] < (self._feature_params.max_agents):
-                        sample_agent_features = pad_polylines(
-                            sample_agent_features, self._feature_params.max_agents, dim=0
-                        )
-                        sample_agent_avails = pad_avails(sample_agent_avails, self._feature_params.max_agents, dim=0)
-
+                    ag_f, ag_a = ag_f[:max_agents, ...], ag_a[:max_agents, ...]
+                    if ag_f.shape[0] < max_agents:
+                        ag_f = pad_polylines(ag_f, max_agents, dim=0)
+                        ag_a = pad_avails(ag_a, max_agents, dim=0)
                 else:
-                    sample_agent_features = torch.zeros(
-                        self._feature_params.max_agents,
-                        self._feature_params.total_max_points,
-                        self._feature_params.feature_dimension,
-                        dtype=torch.float32,
-                        device=sample_ego_feature.device,
-                    )
-                    sample_agent_avails = torch.zeros(
-                        self._feature_params.max_agents,
-                        self._feature_params.total_max_points,
-                        dtype=torch.bool,
-                        device=sample_agent_features.device,
-                    )
+                    ag_f = torch.zeros(max_agents, max_pts, feat_dim, dtype=torch.float32, device=ego_f.device)
+                    ag_a = torch.zeros(max_agents, max_pts, dtype=torch.bool, device=ego_f.device)
+                sample_features.append(ag_f)
+                sample_avails.append(ag_a)
 
-                # add features, avails to sample
-                sample_features.append(sample_agent_features)
-                sample_avails.append(sample_agent_avails)
+            agent_features.append(torch.cat(sample_features, dim=0))
+            agent_avails.append(torch.cat(sample_avails, dim=0))
 
-            sample_features = torch.cat(sample_features, dim=0)
-            sample_avails = torch.cat(sample_avails, dim=0)
-
-            agent_features.append(sample_features)
-            agent_avails.append(sample_avails)
-        agent_features = torch.stack(agent_features)
-        agent_avails = torch.stack(agent_avails)
-
-        return agent_features, agent_avails
+        return torch.stack(agent_features), torch.stack(agent_avails)
 
     def extract_map_features(
         self, vector_set_map_data: VectorSetMap, batch_size: int

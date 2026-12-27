@@ -284,45 +284,25 @@ class NuPlanMap(AbstractMap):
             if lc_disp[1] == 0:
                 return [[] for _ in range(xs.shape[0])]
             idx_lists = lc_disp[6](lc_disp[4], xs, ys)
-            lc_ids = lc_disp[5]
+            fids = lc_disp[5]
             obj_cache = self._map_objects[SemanticMapLayer.LANE_CONNECTOR]
-            get_lc = self._get_lane_connector
-            res: List[List[MapObject]] = []
-            for hits in idx_lists:
-                if not hits:
-                    res.append([])
-                else:
-                    row_objs: List[MapObject] = []
-                    for i in hits:
-                        fid = lc_ids[i]
-                        obj = obj_cache.get(fid)
-                        if obj is None:
-                            obj = get_lc(fid)
-                        row_objs.append(obj)
-                    res.append(row_objs)
-            return res
-        entry = self._resolve_fast_dispatch(layer)
-        if entry is None or entry[3] != 1 or entry[11] is None:
-            return None
-        if entry[2] == 0:
-            return [[] for _ in range(xs.shape[0])]
-        idx_lists = entry[11](entry[7], xs, ys)
-        fids = entry[8]
-        obj_cache = entry[9]
-        get_obj = self.get_map_object
-        res = []
+            getter = self._get_lane_connector
+        else:
+            entry = self._resolve_fast_dispatch(layer)
+            if entry is None or entry[3] != 1 or entry[11] is None:
+                return None
+            if entry[2] == 0:
+                return [[] for _ in range(xs.shape[0])]
+            idx_lists = entry[11](entry[7], xs, ys)
+            fids = entry[8]
+            obj_cache = entry[9]
+            getter = lambda fid: self.get_map_object(fid, layer)
+        res: List[List[MapObject]] = []
         for hits in idx_lists:
             if not hits:
                 res.append([])
             else:
-                row_objs = []
-                for i in hits:
-                    fid = fids[i]
-                    obj = obj_cache.get(fid)
-                    if obj is None:
-                        obj = get_obj(fid, layer)
-                    row_objs.append(obj)
-                res.append(row_objs)
+                res.append([obj_cache.get(fids[i]) or getter(fids[i]) for i in hits])
         return res
 
     def is_in_layer(self, point: Point2D, layer: SemanticMapLayer) -> bool:
@@ -607,32 +587,15 @@ class NuPlanMap(AbstractMap):
             if is_fast_enabled():
                 entry = self._resolve_fast_dispatch(layer)
                 if entry is not None:
+                    fids = entry[8]
+                    obj_cache = entry[9]
                     if entry[3] == 1:
                         hits = entry[6](entry[7], point.x, point.y)
-                        if not hits:
-                            return []
-                        fids = entry[8]
-                        obj_cache = entry[9]
-                        out: List[MapObject] = []
-                        for idx in hits:
-                            fid = fids[idx]
-                            obj = obj_cache.get(fid)
-                            if obj is None:
-                                obj = self.get_map_object(fid, layer)
-                            out.append(obj)
-                        return out
-                    obj_cache = entry[9]
-                    fids_hit = entry[6](float(point.x), float(point.y))
-                    if fids_hit is not None:
-                        if not fids_hit:
-                            return []
-                        out = []
-                        for fid in fids_hit:
-                            obj = obj_cache.get(fid)
-                            if obj is None:
-                                obj = self.get_map_object(fid, layer)
-                            out.append(obj)
-                        return out
+                        hit_fids = [fids[idx] for idx in hits] if hits else []
+                    else:
+                        hit_fids = entry[6](float(point.x), float(point.y))
+                    if hit_fids is not None:
+                        return [obj_cache.get(fid) or self.get_map_object(fid, layer) for fid in hit_fids]
                 layer_df = self._get_fast_vector_map_layer(layer)
                 return fast_get_all_map_objects(point, layer, layer_df, self.get_map_object)
             layer_df = self._get_vector_map_layer(layer)
@@ -739,16 +702,16 @@ class NuPlanMap(AbstractMap):
         layer_df = self._get_vector_map_layer(layer)
         return key in layer_df[column].tolist()
 
-    def _get_lane(self, lane_id: str) -> Lane:
-        """
-        Gets the lane with the given lane id.
-        :param lane_id: Desired unique id of a lane that should be extracted.
-        :return: Lane object.
-        """
-        if not self._has_layer_id(SemanticMapLayer.LANE, "lane_fid", int(lane_id), as_int=True):
+    def _get_simple_polygon_object(self, object_id: str, layer: SemanticMapLayer, cls: Any) -> Any:
+        return cls(object_id, self._get_fast_vector_map_layer(layer)) if self._has_layer_id(layer, "fid", object_id) else None
+
+    def _get_lane_or_connector(
+        self, object_id: str, layer: SemanticMapLayer, col: str, key: Any, as_int: bool, cls: Any
+    ) -> Any:
+        if not self._has_layer_id(layer, col, key, as_int=as_int):
             return None
-        return NuPlanLane(
-            lane_id,
+        return cls(
+            object_id,
             self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
             self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
             self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
@@ -757,69 +720,39 @@ class NuPlanMap(AbstractMap):
             self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
             self,
         )
+
+    def _get_roadblock_or_connector(self, object_id: str, layer: SemanticMapLayer, cls: Any) -> Any:
+        if not self._has_layer_id(layer, "fid", object_id):
+            return None
+        return cls(
+            object_id,
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
+            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK),
+            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
+            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
+            self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION),
+            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
+            self,
+        )
+
+    def _get_lane(self, lane_id: str) -> Lane:
+        """Gets the lane with the given lane id."""
+        return self._get_lane_or_connector(lane_id, SemanticMapLayer.LANE, "lane_fid", int(lane_id), True, NuPlanLane)
 
     def _get_lane_connector(self, lane_connector_id: str) -> LaneConnector:
-        """
-        Gets the lane connector with the given lane_connector_id.
-        :param lane_connector_id: Desired unique id of a lane connector that should be extracted.
-        :return: LaneConnector object.
-        """
-        if not self._has_layer_id(SemanticMapLayer.LANE_CONNECTOR, "fid", lane_connector_id):
-            return None
-        return NuPlanLaneConnector(
-            lane_connector_id,
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
-            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
-            self,
-        )
+        """Gets the lane connector with the given lane_connector_id."""
+        return self._get_lane_or_connector(lane_connector_id, SemanticMapLayer.LANE_CONNECTOR, "fid", lane_connector_id, False, NuPlanLaneConnector)
 
     def _get_roadblock(self, roadblock_id: str) -> RoadBlockGraphEdgeMapObject:
-        """
-        Gets the roadblock with the given roadblock_id.
-        :param roadblock_id: Desired unique id of a roadblock that should be extracted.
-        :return: RoadBlock object.
-        """
-        if not self._has_layer_id(SemanticMapLayer.ROADBLOCK, "fid", roadblock_id):
-            return None
-        return NuPlanRoadBlock(
-            roadblock_id,
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
-            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK),
-            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
-            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION),
-            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
-            self,
-        )
+        """Gets the roadblock with the given roadblock_id."""
+        return self._get_roadblock_or_connector(roadblock_id, SemanticMapLayer.ROADBLOCK, NuPlanRoadBlock)
 
     def _get_roadblock_connector(self, roadblock_connector_id: str) -> RoadBlockGraphEdgeMapObject:
-        """
-        Gets the roadblock connector with the given roadblock_connector_id.
-        :param roadblock_connector_id: Desired unique id of a roadblock connector that should be extracted.
-        :return: RoadBlockConnector object.
-        """
-        if not self._has_layer_id(SemanticMapLayer.ROADBLOCK_CONNECTOR, "fid", roadblock_connector_id):
-            return None
-        return NuPlanRoadBlockConnector(
-            roadblock_connector_id,
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE),
-            self._get_fast_vector_map_layer(SemanticMapLayer.LANE_CONNECTOR),
-            self._get_fast_vector_map_layer(SemanticMapLayer.BASELINE_PATHS),
-            self._get_fast_boundaries_layer(),  # type: ignore[arg-type]
-            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK),
-            self._get_fast_vector_map_layer(SemanticMapLayer.ROADBLOCK_CONNECTOR),
-            self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE),
-            self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION),
-            self._get_fast_layer(self._LANE_CONNECTOR_POLYGON_LAYER),
-            self,
-        )
+        """Gets the roadblock connector with the given roadblock_connector_id."""
+        return self._get_roadblock_or_connector(roadblock_connector_id, SemanticMapLayer.ROADBLOCK_CONNECTOR, NuPlanRoadBlockConnector)
 
     def _initialize_drivable_area(self) -> None:
         """
@@ -835,61 +768,21 @@ class NuPlanMap(AbstractMap):
         ).dropna(axis=1, how='any')
 
     def _get_stop_line(self, stop_line_id: str) -> StopLine:
-        """
-        Gets the stop line with the given stop_line_id.
-        :param stop_line_id: desired unique id of a stop line that should be extracted.
-        :return: NuPlanStopLine object.
-        """
-        return (
-            NuPlanStopLine(stop_line_id, self._get_fast_vector_map_layer(SemanticMapLayer.STOP_LINE))
-            if self._has_layer_id(SemanticMapLayer.STOP_LINE, "fid", stop_line_id)
-            else None
-        )
+        """Gets the stop line with the given stop_line_id."""
+        return self._get_simple_polygon_object(stop_line_id, SemanticMapLayer.STOP_LINE, NuPlanStopLine)
 
     def _get_crosswalk(self, crosswalk_id: str) -> NuPlanPolygonMapObject:
-        """
-        Gets the stop line with the given crosswalk_id.
-        :param crosswalk_id: desired unique id of a stop line that should be extracted.
-        :return: NuPlanStopLine object.
-        """
-        return (
-            NuPlanPolygonMapObject(crosswalk_id, self._get_fast_vector_map_layer(SemanticMapLayer.CROSSWALK))
-            if self._has_layer_id(SemanticMapLayer.CROSSWALK, "fid", crosswalk_id)
-            else None
-        )
+        """Gets the crosswalk with the given crosswalk_id."""
+        return self._get_simple_polygon_object(crosswalk_id, SemanticMapLayer.CROSSWALK, NuPlanPolygonMapObject)
 
     def _get_intersection(self, intersection_id: str) -> Intersection:
-        """
-        Gets the stop line with the given stop_line_id.
-        :param intersection_id: desired unique id of a stop line that should be extracted.
-        :return: NuPlanStopLine object.
-        """
-        return (
-            NuPlanIntersection(intersection_id, self._get_fast_vector_map_layer(SemanticMapLayer.INTERSECTION))
-            if self._has_layer_id(SemanticMapLayer.INTERSECTION, "fid", intersection_id)
-            else None
-        )
+        """Gets the intersection with the given intersection_id."""
+        return self._get_simple_polygon_object(intersection_id, SemanticMapLayer.INTERSECTION, NuPlanIntersection)
 
     def _get_walkway(self, walkway_id: str) -> NuPlanPolygonMapObject:
-        """
-        Gets the walkway with the given walkway_id.
-        :param walkway_id: desired unique id of a walkway that should be extracted.
-        :return: NuPlanPolygonMapObject object.
-        """
-        return (
-            NuPlanPolygonMapObject(walkway_id, self._get_fast_vector_map_layer(SemanticMapLayer.WALKWAYS))
-            if self._has_layer_id(SemanticMapLayer.WALKWAYS, "fid", walkway_id)
-            else None
-        )
+        """Gets the walkway with the given walkway_id."""
+        return self._get_simple_polygon_object(walkway_id, SemanticMapLayer.WALKWAYS, NuPlanPolygonMapObject)
 
     def _get_carpark_area(self, carpark_area_id: str) -> NuPlanPolygonMapObject:
-        """
-        Gets the car park area with the given car_park_area_id.
-        :param carpark_area_id: desired unique id of a car park that should be extracted.
-        :return: NuPlanPolygonMapObject object.
-        """
-        return (
-            NuPlanPolygonMapObject(carpark_area_id, self._get_fast_vector_map_layer(SemanticMapLayer.CARPARK_AREA))
-            if self._has_layer_id(SemanticMapLayer.CARPARK_AREA, "fid", carpark_area_id)
-            else None
-        )
+        """Gets the car park area with the given car_park_area_id."""
+        return self._get_simple_polygon_object(carpark_area_id, SemanticMapLayer.CARPARK_AREA, NuPlanPolygonMapObject)

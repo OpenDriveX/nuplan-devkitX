@@ -1176,12 +1176,18 @@ def _point_in_polygon_shifted(
     return True
 
 
-def _geomset_dist_obb_shifted(
-    gs: ExactGeomSetPy, obb_loc: OBB2D, ox: float, oy: float, best_ub: float
+def _geomset_dist_shape_shifted(
+    gs: ExactGeomSetPy,
+    shape: Any,
+    ox: float,
+    oy: float,
+    best_ub: float,
+    dist_pt_fn: Any,
+    dist_seg_fn: Any,
 ) -> float:
     best = best_ub
     for px, py in gs.points:
-        d = _obb_dist_point(obb_loc, px - ox, py - oy)
+        d = dist_pt_fn(shape, px - ox, py - oy)
         if d < best:
             best = d
             if best == 0.0:
@@ -1189,12 +1195,12 @@ def _geomset_dist_obb_shifted(
     for ls in gs.linestrings:
         n = len(ls)
         if n == 1:
-            d = _obb_dist_point(obb_loc, ls[0][0] - ox, ls[0][1] - oy)
+            d = dist_pt_fn(shape, ls[0][0] - ox, ls[0][1] - oy)
             if d < best:
                 best = d
         else:
             for i in range(n - 1):
-                d = _obb_dist_segment(obb_loc, ls[i][0] - ox, ls[i][1] - oy, ls[i + 1][0] - ox, ls[i + 1][1] - oy)
+                d = dist_seg_fn(shape, ls[i][0] - ox, ls[i][1] - oy, ls[i + 1][0] - ox, ls[i + 1][1] - oy)
                 if d < best:
                     best = d
                     if best == 0.0:
@@ -1202,18 +1208,24 @@ def _geomset_dist_obb_shifted(
         if best == 0.0:
             return 0.0
     for ext, holes in gs.polygons:
-        if _point_in_polygon_shifted(obb_loc[0], obb_loc[1], ext, holes, ox, oy):
+        if _point_in_polygon_shifted(shape[0], shape[1], ext, holes, ox, oy):
             return 0.0
         for ring in (ext, *holes):
             n = len(ring)
             for i in range(n):
                 j = (i + 1) % n
-                d = _obb_dist_segment(obb_loc, ring[i][0] - ox, ring[i][1] - oy, ring[j][0] - ox, ring[j][1] - oy)
+                d = dist_seg_fn(shape, ring[i][0] - ox, ring[i][1] - oy, ring[j][0] - ox, ring[j][1] - oy)
                 if d < best:
                     best = d
                     if best == 0.0:
                         return 0.0
     return best
+
+
+def _geomset_dist_obb_shifted(
+    gs: ExactGeomSetPy, obb_loc: OBB2D, ox: float, oy: float, best_ub: float
+) -> float:
+    return _geomset_dist_shape_shifted(gs, obb_loc, ox, oy, best_ub, _obb_dist_point, _obb_dist_segment)
 
 
 def _geomset_dist_sector_shifted(
@@ -1221,41 +1233,7 @@ def _geomset_dist_sector_shifted(
 ) -> float:
     if _aabb_dist(gs.minx - ox, gs.miny - oy, gs.maxx - ox, gs.maxy - oy, sc_loc[7], sc_loc[8], sc_loc[9], sc_loc[10]) >= best_ub:
         return best_ub
-    best = best_ub
-    for px, py in gs.points:
-        d = _sector_dist_point(sc_loc, px - ox, py - oy)
-        if d < best:
-            best = d
-            if best == 0.0:
-                return 0.0
-    for ls in gs.linestrings:
-        n = len(ls)
-        if n == 1:
-            d = _sector_dist_point(sc_loc, ls[0][0] - ox, ls[0][1] - oy)
-            if d < best:
-                best = d
-        else:
-            for i in range(n - 1):
-                d = _sector_dist_segment(sc_loc, ls[i][0] - ox, ls[i][1] - oy, ls[i + 1][0] - ox, ls[i + 1][1] - oy)
-                if d < best:
-                    best = d
-                    if best == 0.0:
-                        return 0.0
-        if best == 0.0:
-            return 0.0
-    for ext, holes in gs.polygons:
-        if _point_in_polygon_shifted(sc_loc[0], sc_loc[1], ext, holes, ox, oy):
-            return 0.0
-        for ring in (ext, *holes):
-            n = len(ring)
-            for i in range(n):
-                j = (i + 1) % n
-                d = _sector_dist_segment(sc_loc, ring[i][0] - ox, ring[i][1] - oy, ring[j][0] - ox, ring[j][1] - oy)
-                if d < best:
-                    best = d
-                    if best == 0.0:
-                        return 0.0
-    return best
+    return _geomset_dist_shape_shifted(gs, sc_loc, ox, oy, best_ub, _sector_dist_point, _sector_dist_segment)
 
 
 def _geomset_intersects_corridor(gs: ExactGeomSetPy, c: ExactCorridorPy) -> bool:
@@ -1443,6 +1421,27 @@ def _slot_obb(fidx: Any, slot: int) -> OBB2D:
     )
 
 
+def _collect_sorted_corridor_cands(
+    n: int,
+    bounds: Any,
+    qbox: Tuple[float, float, float, float],
+    ref_aabb: Tuple[float, float, float, float],
+    skip_fn: Any,
+) -> List[Tuple[float, int]]:
+    qminx, qminy, qmaxx, qmaxy = qbox
+    rx0, ry0, rx1, ry1 = ref_aabb
+    cands: List[Tuple[float, int]] = []
+    for i in range(n):
+        if skip_fn(i):
+            continue
+        eb0, eb1, eb2, eb3 = float(bounds[i, 0]), float(bounds[i, 1]), float(bounds[i, 2]), float(bounds[i, 3])
+        if eb2 < qminx or eb0 > qmaxx or eb3 < qminy or eb1 > qmaxy:
+            continue
+        cands.append((_aabb_dist(rx0, ry0, rx1, ry1, eb0, eb1, eb2, eb3), i))
+    cands.sort(key=lambda item: item[0])
+    return cands
+
+
 def corridor_query_nearest_exact_py(
     fidx: Any, self_slot: int, q_corr: ExactCorridorPy
 ) -> Optional[Tuple[str, Any, float]]:
@@ -1451,29 +1450,22 @@ def corridor_query_nearest_exact_py(
     if n <= 1 or not q_corr.seg_obbs:
         return None
     bounds = fidx.bounds
-    qa_minx, qa_miny, qa_maxx, qa_maxy = q_corr.minx, q_corr.miny, q_corr.maxx, q_corr.maxy
     sx0_r, sy0_r, sx1_r, sy1_r = (
         float(bounds[self_slot, 0]),
         float(bounds[self_slot, 1]),
         float(bounds[self_slot, 2]),
         float(bounds[self_slot, 3]),
     )
-    s_px = _utm_aabb_pad(sx0_r, sx1_r)
-    s_py = _utm_aabb_pad(sy0_r, sy1_r)
-    sx0, sy0, sx1, sy1 = sx0_r - s_px, sy0_r - s_py, sx1_r + s_px, sy1_r + s_py
-
-    cands: List[Tuple[float, int]] = []
-    for i in range(n):
-        if i == self_slot:
-            continue
-        eb0, eb1, eb2, eb3 = float(bounds[i, 0]), float(bounds[i, 1]), float(bounds[i, 2]), float(bounds[i, 3])
-        if eb2 < qa_minx or eb0 > qa_maxx or eb3 < qa_miny or eb1 > qa_maxy:
-            continue
-        cands.append((_aabb_dist(sx0, sy0, sx1, sy1, eb0, eb1, eb2, eb3), i))
+    s_px, s_py = _utm_aabb_pad(sx0_r, sx1_r), _utm_aabb_pad(sy0_r, sy1_r)
+    cands = _collect_sorted_corridor_cands(
+        n,
+        bounds,
+        (q_corr.minx, q_corr.miny, q_corr.maxx, q_corr.maxy),
+        (sx0_r - s_px, sy0_r - s_py, sx1_r + s_px, sy1_r + s_py),
+        lambda i: i == self_slot,
+    )
     if not cands:
         return None
-
-    cands.sort(key=lambda item: item[0])
     kinds = fidx.kinds
     ids = fidx.ids
     geoms = fidx.geoms
@@ -1572,28 +1564,18 @@ def planner_corridor_query_nearest_exact_py(
     ego_obb = _make_obb(
         float(ec.x), float(ec.y), 0.5 * float(ego_box._length), 0.5 * float(ego_box._width), math.cos(eh), math.sin(eh)
     )
-    e_px = _utm_aabb_pad(ego_obb[6], ego_obb[8])
-    e_py = _utm_aabb_pad(ego_obb[7], ego_obb[9])
+    e_px, e_py = _utm_aabb_pad(ego_obb[6], ego_obb[8]), _utm_aabb_pad(ego_obb[7], ego_obb[9])
     ex0, ey0, ex1, ey1 = ego_obb[6] - e_px, ego_obb[7] - e_py, ego_obb[8] + e_px, ego_obb[9] + e_py
-    q_minx = min(q_corr.minx, ex0)
-    q_miny = min(q_corr.miny, ey0)
-    q_maxx = max(q_corr.maxx, ex1)
-    q_maxy = max(q_corr.maxy, ey1)
-
-    bounds = fidx.bounds
     ids = fidx.ids
-    cands: List[Tuple[float, int]] = []
-    for i in range(n):
-        if ego_token is not None and ids[i] == ego_token:
-            continue
-        eb0, eb1, eb2, eb3 = float(bounds[i, 0]), float(bounds[i, 1]), float(bounds[i, 2]), float(bounds[i, 3])
-        if eb2 < q_minx or eb0 > q_maxx or eb3 < q_miny or eb1 > q_maxy:
-            continue
-        cands.append((_aabb_dist(ex0, ey0, ex1, ey1, eb0, eb1, eb2, eb3), i))
+    cands = _collect_sorted_corridor_cands(
+        n,
+        fidx.bounds,
+        (min(q_corr.minx, ex0), min(q_corr.miny, ey0), max(q_corr.maxx, ex1), max(q_corr.maxy, ey1)),
+        (ex0, ey0, ex1, ey1),
+        lambda i: ego_token is not None and ids[i] == ego_token,
+    )
     if not cands:
         return None
-
-    cands.sort(key=lambda item: item[0])
     kinds = fidx.kinds
     geoms = fidx.geoms
 

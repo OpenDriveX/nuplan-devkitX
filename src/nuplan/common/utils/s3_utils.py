@@ -236,6 +236,34 @@ def _get_session_internal(
     return session
 
 
+def _get_cached_s3_session(
+    is_async: bool,
+    profile_name: Optional[str] = None,
+    aws_access_key_id: Optional[str] = None,
+    aws_secret_access_key: Optional[str] = None,
+    force_new: bool = False,
+) -> Any:
+    global G_ASYNC_SESSION, G_SYNC_SESSION
+    _require_s3_deps()
+    cached = G_ASYNC_SESSION if is_async else G_SYNC_SESSION
+    if not force_new and cached is not None:
+        return cached
+
+    def _set_session(session: Any) -> None:
+        global G_ASYNC_SESSION, G_SYNC_SESSION
+        if is_async:
+            G_ASYNC_SESSION = session
+        else:
+            G_SYNC_SESSION = session
+
+    def _create_session(**kwargs: Any) -> Any:
+        return _get_lazy_attr("boto3").Session(**kwargs)
+
+    return _get_session_internal(
+        profile_name, aws_access_key_id, aws_secret_access_key, _create_session, _set_session
+    )
+
+
 def get_async_s3_session(
     profile_name: Optional[str] = None,
     aws_access_key_id: Optional[str] = None,
@@ -243,22 +271,7 @@ def get_async_s3_session(
     force_new: bool = False,
 ) -> Any:
     """Return a boto3.Session used by async S3 helpers (executed via asyncio.to_thread)."""
-    global G_ASYNC_SESSION
-    _require_s3_deps()
-    if not force_new and G_ASYNC_SESSION is not None:
-        return G_ASYNC_SESSION
-
-    def _set_async_session_func(session: Any) -> None:
-        global G_ASYNC_SESSION
-        G_ASYNC_SESSION = session
-
-    def _create_session_func(**kwargs: Any) -> Any:
-        boto3_mod = _get_lazy_attr("boto3")
-        return boto3_mod.Session(**kwargs)
-
-    return _get_session_internal(
-        profile_name, aws_access_key_id, aws_secret_access_key, _create_session_func, _set_async_session_func
-    )
+    return _get_cached_s3_session(True, profile_name, aws_access_key_id, aws_secret_access_key, force_new)
 
 
 def _get_sync_session(
@@ -267,31 +280,8 @@ def _get_sync_session(
     aws_secret_access_key: Optional[str] = None,
     force_new: bool = False,
 ) -> Any:
-    """
-    Get synchronous boto3 session.
-    :param profile_name: Optional profile name to authenticate with.
-    :param aws_access_key_id: Optional access key to authenticate with.
-    :param aws_secret_access_key: Optional secret access key to authenticate with.
-    :param force_new: If true, ignore any cached session and get a new one.
-                      Any existing cached session will be overwritten.
-    :return: Session object.
-    """
-    global G_SYNC_SESSION
-    _require_s3_deps()
-    if not force_new and G_SYNC_SESSION is not None:
-        return G_SYNC_SESSION
-
-    def _set_sync_session_func(session: Any) -> None:
-        global G_SYNC_SESSION
-        G_SYNC_SESSION = session
-
-    def _create_session_func(**kwargs: Any) -> Any:
-        boto3_mod = _get_lazy_attr("boto3")
-        return boto3_mod.Session(**kwargs)
-
-    return _get_session_internal(
-        profile_name, aws_access_key_id, aws_secret_access_key, _create_session_func, _set_sync_session_func
-    )
+    """Get synchronous boto3 session."""
+    return _get_cached_s3_session(False, profile_name, aws_access_key_id, aws_secret_access_key, force_new)
 
 
 # No need to retry - only retryable operation would be the IAM cache,

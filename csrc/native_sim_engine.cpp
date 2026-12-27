@@ -76,126 +76,20 @@ inline void fill_box_corners_native(
     out[6] = cx + vx - wx; out[7] = cy + vy - wy;
 }
 
-inline double geos_pt_seg_dist_native(
-    double px, double py, double ax, double ay, double bx, double by, double& out_r) noexcept {
-    if (ax == bx && ay == by) {
-        out_r = 0.0;
-        const double dx = px - ax, dy = py - ay;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    const double abx = bx - ax, aby = by - ay;
-    const double len2 = abx * abx + aby * aby;
-    const double r = ((px - ax) * abx + (py - ay) * aby) / len2;
-    out_r = r;
-    if (r <= 0.0) {
-        const double dx = px - ax, dy = py - ay;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    if (r >= 1.0) {
-        const double dx = px - bx, dy = py - by;
-        return std::sqrt(dx * dx + dy * dy);
-    }
-    const double qx = ax + r * abx;
-    const double qy = ay + r * aby;
-    const double dx = px - qx, dy = py - qy;
-    return std::sqrt(dx * dx + dy * dy);
-}
-
-inline double geos_box_box_dist_native(const double a[8], const double b[8]) noexcept {
-    double best = std::numeric_limits<double>::infinity();
-    double r = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        const double px = a[2 * i], py = a[2 * i + 1];
-        for (int j = 0; j < 4; ++j) {
-            const int jn = (j + 1) & 3;
-            const double d = geos_pt_seg_dist_native(px, py, b[2 * j], b[2 * j + 1], b[2 * jn], b[2 * jn + 1], r);
-            if (d < best) best = d;
-        }
-    }
-    for (int j = 0; j < 4; ++j) {
-        const double px = b[2 * j], py = b[2 * j + 1];
-        for (int i = 0; i < 4; ++i) {
-            const int in = (i + 1) & 3;
-            const double d = geos_pt_seg_dist_native(px, py, a[2 * i], a[2 * i + 1], a[2 * in], a[2 * in + 1], r);
-            if (d < best) best = d;
-        }
-    }
-    return best;
-}
-
-inline double compute_polyline_miter_mult_native(const double* pts, size_t n) noexcept {
-    if (n < 3) return 1.0;
-    double max_m = 1.0;
-    bool has_prev = false;
-    double pux = 0.0, puy = 0.0;
-    for (size_t i = 0; i + 1 < n; ++i) {
-        const double dx = pts[2 * (i + 1)] - pts[2 * i];
-        const double dy = pts[2 * (i + 1) + 1] - pts[2 * i + 1];
-        const double l = std::sqrt(dx * dx + dy * dy);
-        if (l <= 1e-12) continue;
-        const double ux = dx / l, uy = dy / l;
-        if (has_prev) {
-            const double cos_a = std::clamp(pux * ux + puy * uy, -1.0, 1.0);
-            if (cos_a < 0.999999) {
-                const double half_cos = std::sqrt(std::max(0.5 * (1.0 + cos_a), 1e-6));
-                const double m = std::min(5.0, 1.0 / half_cos);
-                if (m > max_m) max_m = m;
-            }
-        }
-        pux = ux;
-        puy = uy;
-        has_prev = true;
-    }
-    return max_m;
-}
-
 inline bool q_view_definite_in_flat(const CorridorSliceView& q_view, const OBB2D& inner_abs) noexcept {
     OBB2D inner = inner_abs;
-    inner.cx -= q_view.ox;
-    inner.cy -= q_view.oy;
-    inner.minx -= q_view.ox;
-    inner.maxx -= q_view.ox;
-    inner.miny -= q_view.oy;
-    inner.maxy -= q_view.oy;
+    inner.cx -= q_view.ox; inner.cy -= q_view.oy;
+    inner.minx -= q_view.ox; inner.maxx -= q_view.ox;
+    inner.miny -= q_view.oy; inner.maxy -= q_view.oy;
     if (inner.maxx < q_view.loc_minx || inner.minx > q_view.loc_maxx ||
         inner.maxy < q_view.loc_miny || inner.miny > q_view.loc_maxy) {
         return false;
     }
-    for (int ei = 0; ei < q_view.n_extra; ++ei) {
-        const auto& s = q_view.extra_segs[ei];
-        if (s.hx <= 2e-4 || s.hy <= 2e-4) continue;
-        if (inner.maxx < s.minx || inner.minx > s.maxx || inner.maxy < s.miny || inner.miny > s.maxy) continue;
+    return !slice_view_visit_segs(q_view, inner.minx, inner.miny, inner.maxx, inner.maxy, [&](const OBB2D& s) noexcept {
+        if (s.hx <= 2e-4 || s.hy <= 2e-4) return true;
         const OBB2D seg_in = make_obb(s.cx, s.cy, s.hx - 1e-4, s.hy - 1e-4, s.ux, s.uy);
-        if (obb_intersects_obb_slack(seg_in, inner, -1e-6)) return true;
-    }
-    if (q_view.seg_lo < q_view.seg_hi && q_view.base) {
-        const auto& pre = *q_view.base;
-        const Py_ssize_t b0 = q_view.seg_lo / kBlockSegs;
-        const Py_ssize_t b1 = (q_view.seg_hi - 1) / kBlockSegs;
-        for (Py_ssize_t b = b0; b <= b1; ++b) {
-            const auto& blk = pre.seg_blocks[static_cast<size_t>(b)];
-            if (inner.maxx < blk.minx || inner.minx > blk.maxx || inner.maxy < blk.miny || inner.miny > blk.maxy) {
-                continue;
-            }
-            if (pre.seg_block_obbs[static_cast<size_t>(b)].hx >= 0.0 &&
-                !obb_exact_intersects_obb(pre.seg_block_obbs[static_cast<size_t>(b)], inner)) {
-                continue;
-            }
-            const Py_ssize_t k0 = std::max(q_view.seg_lo, blk.seg_start);
-            const Py_ssize_t k1 = std::min(q_view.seg_hi, blk.seg_end);
-            for (Py_ssize_t k = k0; k < k1; ++k) {
-                if (!pre.seg_valid[static_cast<size_t>(k)]) continue;
-                const auto& s = pre.seg_obbs[static_cast<size_t>(k)];
-                if (s.hx <= 2e-4 || s.hy <= 2e-4) continue;
-                if (inner.maxx < s.minx || inner.minx > s.maxx || inner.maxy < s.miny || inner.miny > s.maxy) {
-                    continue;
-                }
-                const OBB2D seg_in = make_obb(s.cx, s.cy, s.hx - 1e-4, s.hy - 1e-4, s.ux, s.uy);
-                if (obb_intersects_obb_slack(seg_in, inner, -1e-6)) return true;
-            }
-        }
-    }
-    return false;
+        return !obb_intersects_obb_slack(seg_in, inner, -1e-6);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -729,54 +623,24 @@ inline NativeEgoState propagate_kinematic_bicycle(
     }
 
     // 0-ULP match to py_kinematic_bicycle_propagate_algo_c
-    const double ideal_sa = dt * ideal_sr + s.tire_sa;
-    const double upd_ax = dt / (dt + cfg.accel_time_constant) * (ideal_ax - s.ax_ra) + s.ax_ra;
-    const double upd_sa = dt / (dt + cfg.steering_angle_time_constant) * (ideal_sa - s.tire_sa) + s.tire_sa;
-    const double upd_sr = (upd_sa - s.tire_sa) / dt;
-
-    const double ch_cur = std::cos(s.ra_h);
-    const double sh_cur = std::sin(s.ra_h);
-    double x_dot = s.vx_ra * ch_cur;
-    double y_dot = s.vx_ra * sh_cur;
-    const double tan_sa = (s.tire_sa == 0.0 && vp.wheel_base != 0.0) ? s.tire_sa : std::tan(s.tire_sa);
-    const double yaw_dot = s.vx_ra * tan_sa / vp.wheel_base;
-
-    if (yaw_dot == 0.0) {
-        x_dot = (x_dot + r) + (-r);
-        y_dot = (y_dot + 0.0) + (-0.0);
-    } else {
-        const double yd_c = std::cos(yaw_dot);
-        const double yd_s = std::sin(yaw_dot);
-        x_dot = (x_dot + r * yd_c) + (-r) * yd_c;
-        y_dot = (y_dot + r * yd_s) + (-r) * yd_s;
-    }
-
-    const double next_x = s.ra_x + x_dot * dt;
-    const double next_y = s.ra_y + y_dot * dt;
-    const double next_h = principal_value_py(s.ra_h + yaw_dot * dt);
-    const double next_vx = s.vx_ra + upd_ax * dt;
-    double nsa = s.tire_sa + upd_sr * dt;
-    if (nsa < -cfg.max_steering_angle) nsa = -cfg.max_steering_angle;
-    if (nsa > cfg.max_steering_angle) nsa = cfg.max_steering_angle;
-    const double tan_nsa = (nsa == 0.0 && vp.wheel_base != 0.0) ? nsa : std::tan(nsa);
-    const double next_ang_v = next_vx * tan_nsa / vp.wheel_base;
-    const double ang_a = (next_ang_v - s.ang_vel) / dt;
-
-    const double ch = std::cos(next_h);
-    const double sh = std::sin(next_h);
-    ns.cx = next_x + r * ch;
-    ns.cy = next_y + r * sh;
-    ns.ra_x = ns.cx + (-r) * ch;
-    ns.ra_y = ns.cy + (-r) * sh;
-    ns.ra_h = next_h;
-    ns.vx_ra = next_vx;
+    KinematicBicycleAlgoOut st{};
+    (void)kinematic_bicycle_step_algo_raw(
+        s.ra_x, s.ra_y, s.ra_h, s.vx_ra, s.ax_ra, s.tire_sa, s.ang_vel,
+        ideal_ax, ideal_sr, dt, cfg.accel_time_constant,
+        cfg.steering_angle_time_constant, cfg.max_steering_angle, vp.wheel_base, r, st);
+    ns.cx = st.cx;
+    ns.cy = st.cy;
+    ns.ra_x = st.ra_rt_x;
+    ns.ra_y = st.ra_rt_y;
+    ns.ra_h = st.next_h;
+    ns.vx_ra = st.next_vx;
     ns.vy_ra = 0.0;
-    ns.ax_ra = upd_ax;
+    ns.ax_ra = st.upd_ax;
     ns.ay_ra = 0.0;
-    ns.tire_sa = nsa;
-    ns.tire_sr = upd_sr;
-    ns.ang_vel = next_ang_v;
-    ns.ang_acc = ang_a;
+    ns.tire_sa = st.nsa;
+    ns.tire_sr = st.upd_sr;
+    ns.ang_vel = st.next_ang_v;
+    ns.ang_acc = st.ang_a;
     return ns;
 }
 
@@ -1491,7 +1355,7 @@ public:
                         }
                         double obs_c[8];
                         fill_box_corners_native(ao.cx, ao.cy, ao.heading, ao.w, ao.l, obs_c);
-                        d = geos_box_box_dist_native(ego_corners, obs_c);
+                        d = geos_box_box_dist_exact(ego_corners, obs_c);
                     }
                     const double yc = 0.5 * (ao.obb.miny + ao.obb.maxy);
                     if (!any_hit || d < best_dist || (d == 0.0 && best_dist == 0.0 && yc < best_zero_yc)) {
@@ -2309,7 +2173,7 @@ public:
             auto ensure_q_pts = [&]() {
                 if (!has_q_pts) {
                     ag.path.trim_up_to_global_xy(bp, q_pts_xy);
-                    miter_mult = compute_polyline_miter_mult_native(q_pts_xy.data(), q_pts_xy.size() / 2);
+                    miter_mult = compute_polyline_miter_mult(q_pts_xy.data(), q_pts_xy.size() / 2);
                     has_q_pts = true;
                 }
             };
@@ -2376,158 +2240,12 @@ public:
                 if (!ag.has_proj_corr || !cand.has_proj_corr) return false;
                 ag.ensure_proj_abs_pts();
                 cand.ensure_proj_abs_pts();
-                const size_t sn = ag.proj_abs_pts.size() / 2;
-                const size_t cn = cand.proj_abs_pts.size() / 2;
-                if (sn < 2 || cn < 2 || !(ag.half_w > 0.0) || !(cand.half_w > 0.0)) return false;
-                const double* spts = ag.proj_abs_pts.data();
-                size_t s_seg = sn - 2;
-                double sax = 0.0, say = 0.0, sbx = 0.0, sby = 0.0, sL = 0.0;
-                while (true) {
-                    sax = spts[2 * s_seg]; say = spts[2 * s_seg + 1];
-                    sbx = spts[2 * s_seg + 2]; sby = spts[2 * s_seg + 3];
-                    const double dx = sbx - sax, dy = sby - say;
-                    sL = std::sqrt(dx * dx + dy * dy);
-                    if (sL > 1e-9) break;
-                    if (s_seg == 0) return false;
-                    --s_seg;
-                }
-                const double sux = ag.half_w * (sbx - sax) / sL;
-                const double suy = ag.half_w * (sby - say) / sL;
-                const double e0ax = sbx - suy, e0ay = sby + sux;
-                const double e0bx = sbx + suy, e0by = sby - sux;
-                const double s0ax = sax - suy, s0ay = say + sux;
-                const double s0bx = sax + suy, s0by = say - sux;
-                const double e0_aabb[4] = {
-                    std::min(e0ax, e0bx), std::min(e0ay, e0by), std::max(e0ax, e0bx), std::max(e0ay, e0by)};
-
-                const double* cpts = cand.proj_abs_pts.data();
-                size_t c_seg = 0;
-                double cax = 0.0, cay = 0.0, cbx = 0.0, cby = 0.0, cL = 0.0;
-                while (true) {
-                    cax = cpts[2 * c_seg]; cay = cpts[2 * c_seg + 1];
-                    cbx = cpts[2 * c_seg + 2]; cby = cpts[2 * c_seg + 3];
-                    const double dx = cbx - cax, dy = cby - cay;
-                    cL = std::sqrt(dx * dx + dy * dy);
-                    if (cL > 1e-9) break;
-                    if (c_seg + 2 >= cn) return false;
-                    ++c_seg;
-                }
-                const double cux = cand.half_w * (cbx - cax) / cL;
-                const double cuy = cand.half_w * (cby - cay) / cL;
-                const double e1ax = cax - cuy, e1ay = cay + cux;
-                const double e1bx = cax + cuy, e1by = cay - cux;
-                const double c1ax = cbx - cuy, c1ay = cby + cux;
-                const double c1bx = cbx + cuy, c1by = cby - cux;
                 double bc[8];
                 fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, bc);
-
-                double best_fd = std::numeric_limits<double>::infinity();
-                bool best_on_cand_int = false;
-                const double cand_edges[5][4] = {
-                    {e1ax, e1ay, e1bx, e1by},
-                    {bc[0], bc[1], bc[2], bc[3]},
-                    {bc[2], bc[3], bc[4], bc[5]},
-                    {bc[4], bc[5], bc[6], bc[7]},
-                    {bc[6], bc[7], bc[0], bc[1]},
-                };
-                double r = 0.0;
-                for (int e = 0; e < 5; ++e) {
-                    const double ax = cand_edges[e][0], ay = cand_edges[e][1];
-                    const double bx = cand_edges[e][2], by = cand_edges[e][3];
-                    double d = geos_pt_seg_dist_native(e0ax, e0ay, ax, ay, bx, by, r);
-                    if (d < best_fd) { best_fd = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
-                    d = geos_pt_seg_dist_native(e0bx, e0by, ax, ay, bx, by, r);
-                    if (d < best_fd) { best_fd = d; best_on_cand_int = (r > 0.0 && r < 1.0); }
-                    d = geos_pt_seg_dist_native(ax, ay, e0ax, e0ay, e0bx, e0by, r);
-                    if (d < best_fd) { best_fd = d; best_on_cand_int = false; }
-                    d = geos_pt_seg_dist_native(bx, by, e0ax, e0ay, e0bx, e0by, r);
-                    if (d < best_fd) { best_fd = d; best_on_cand_int = false; }
-                }
-                if (!(best_fd > 1e-3) || !std::isfinite(best_fd) || best_on_cand_int) return false;
-
-                const double guard = best_fd + 1e-3;
-                const double sbox_aabb[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
-                if (aabb_dist(sbox_aabb, cand.env) <= guard) return false;
-                const OBB2D cand_env_obb = make_obb(
-                    0.5 * (cand.env[0] + cand.env[2]), 0.5 * (cand.env[1] + cand.env[3]),
-                    0.5 * (cand.env[2] - cand.env[0]), 0.5 * (cand.env[3] - cand.env[1]), 1.0, 0.0);
-                const double s_ux_u = (sbx - sax) / sL, s_uy_u = (sby - say) / sL;
-                if (s_seg > 0) {
-                    double prev_ux = s_ux_u, prev_uy = s_uy_u;
-                    for (size_t k = s_seg; k > 0; --k) {
-                        const double pdx = spts[2 * k] - spts[2 * (k - 1)];
-                        const double pdy = spts[2 * k + 1] - spts[2 * (k - 1) + 1];
-                        const double pL = std::sqrt(pdx * pdx + pdy * pdy);
-                        if (pL > 1e-9) { prev_ux = pdx / pL; prev_uy = pdy / pL; break; }
-                    }
-                    const double cos_a = std::clamp(prev_ux * s_ux_u + prev_uy * s_uy_u, -1.0, 1.0);
-                    if (cos_a <= 0.1) return false;
-                    const double tan_half = std::sqrt((1.0 - cos_a) / (1.0 + cos_a));
-                    const double miter_j = 1.0 / std::sqrt(0.5 * (1.0 + cos_a));
-                    const OBB2D pa_obb = make_obb(sax, say, ag.half_w * tan_half + 1e-3, ag.half_w * miter_j + 1e-3, s_ux_u, s_uy_u);
-                    if (obb_exact_dist_obb(pa_obb, cand_env_obb) <= guard) return false;
-                }
-                if (ag.proj_corr.seg_obbs.size() > 1) {
-                    const double ms = compute_polyline_miter_mult_native(spts, sn);
-                    const double pad_s = ag.half_w * (ms - 1.0) + 1e-3;
-                    const double sox = ag.proj_corr.ox, soy = ag.proj_corr.oy;
-                    for (size_t j = 0; j + 1 < ag.proj_corr.seg_obbs.size(); ++j) {
-                        const auto& so = ag.proj_corr.seg_obbs[j];
-                        const double sa[4] = {so.minx + sox - pad_s, so.miny + soy - pad_s, so.maxx + sox + pad_s, so.maxy + soy + pad_s};
-                        if (aabb_dist(sa, cand.env) <= guard) {
-                            const OBB2D so_abs = make_obb(so.cx + sox, so.cy + soy, so.hx + pad_s, so.hy + pad_s, so.ux, so.uy);
-                            if (obb_exact_dist_obb(so_abs, cand_env_obb) <= guard) return false;
-                        }
-                    }
-                }
-                const double s_sides[2][4] = {{s0ax, s0ay, e0ax, e0ay}, {s0bx, s0by, e0bx, e0by}};
-                for (int s = 0; s < 2; ++s) {
-                    for (int e = 0; e < 5; ++e) {
-                        double d = geos_pt_seg_dist_native(cand_edges[e][0], cand_edges[e][1], s_sides[s][0], s_sides[s][1], s_sides[s][2], s_sides[s][3], r);
-                        if (d <= best_fd + 1e-6 && r < 1.0 - 1e-9) return false;
-                        d = geos_pt_seg_dist_native(cand_edges[e][2], cand_edges[e][3], s_sides[s][0], s_sides[s][1], s_sides[s][2], s_sides[s][3], r);
-                        if (d <= best_fd + 1e-6 && r < 1.0 - 1e-9) return false;
-                    }
-                }
-                const OBB2D e0_obb = make_obb(sbx, sby, 1e-6, ag.half_w, s_ux_u, s_uy_u);
-                const double c_ux_u = (cbx - cax) / cL, c_uy_u = (cby - cay) / cL;
-                if (c_seg + 2 < cn) {
-                    double next_ux = c_ux_u, next_uy = c_uy_u;
-                    for (size_t k = c_seg + 1; k + 1 < cn; ++k) {
-                        const double ndx = cpts[2 * (k + 1)] - cpts[2 * k];
-                        const double ndy = cpts[2 * (k + 1) + 1] - cpts[2 * k + 1];
-                        const double nL = std::sqrt(ndx * ndx + ndy * ndy);
-                        if (nL > 1e-9) { next_ux = ndx / nL; next_uy = ndy / nL; break; }
-                    }
-                    const double cos_a = std::clamp(c_ux_u * next_ux + c_uy_u * next_uy, -1.0, 1.0);
-                    if (cos_a <= 0.1) return false;
-                    const double tan_half = std::sqrt((1.0 - cos_a) / (1.0 + cos_a));
-                    const double miter_j = 1.0 / std::sqrt(0.5 * (1.0 + cos_a));
-                    const OBB2D qb_obb = make_obb(cbx, cby, cand.half_w * tan_half + 1e-3, cand.half_w * miter_j + 1e-3, c_ux_u, c_uy_u);
-                    if (obb_exact_dist_obb(qb_obb, e0_obb) <= guard) return false;
-                }
-                if (cand.proj_corr.seg_obbs.size() > 1) {
-                    const double mc = compute_polyline_miter_mult_native(cpts, cn);
-                    const double pad_c = cand.half_w * (mc - 1.0) + 1e-3;
-                    const double cox = cand.proj_corr.ox, coy = cand.proj_corr.oy;
-                    for (size_t j = 1; j < cand.proj_corr.seg_obbs.size(); ++j) {
-                        const auto& so = cand.proj_corr.seg_obbs[j];
-                        const double ca[4] = {so.minx + cox - pad_c, so.miny + coy - pad_c, so.maxx + cox + pad_c, so.maxy + coy + pad_c};
-                        if (aabb_dist(ca, e0_aabb) <= guard) {
-                            const OBB2D so_abs = make_obb(so.cx + cox, so.cy + coy, so.hx + pad_c, so.hy + pad_c, so.ux, so.uy);
-                            if (obb_exact_dist_obb(so_abs, e0_obb) <= guard) return false;
-                        }
-                    }
-                }
-                const double c_sides[2][4] = {{e1ax, e1ay, c1ax, c1ay}, {e1bx, e1by, c1bx, c1by}};
-                for (int s = 0; s < 2; ++s) {
-                    double d = geos_pt_seg_dist_native(e0ax, e0ay, c_sides[s][0], c_sides[s][1], c_sides[s][2], c_sides[s][3], r);
-                    if (d <= best_fd + 1e-6 && r > 1e-9) return false;
-                    d = geos_pt_seg_dist_native(e0bx, e0by, c_sides[s][0], c_sides[s][1], c_sides[s][2], c_sides[s][3], r);
-                    if (d <= best_fd + 1e-6 && r > 1e-9) return false;
-                }
-                out_d = best_fd;
-                return true;
+                return try_fast_geos_corridor_dist_core(
+                    ag.proj_abs_pts.data(), ag.proj_abs_pts.size() / 2, ag.half_w, ag.obb, &ag.proj_corr,
+                    cand.proj_abs_pts.data(), cand.proj_abs_pts.size() / 2, cand.half_w, bc, cand.env,
+                    &cand.proj_corr, out_d);
             };
 
             enum class LeadKind : uint8_t { NONE = 0, EGO = 1, AGENT = 2, STATIC_OR_SL = 3 };
@@ -2622,7 +2340,7 @@ public:
                                 }
                                 double cc[8];
                                 fill_box_corners_native(cx, cy, ch, cw, cl, cc);
-                                d = geos_box_box_dist_native(self_corners, cc);
+                                d = geos_box_box_dist_exact(self_corners, cc);
                             }
                         } else if (void* sbuf = get_self_geos_buf()) {
                             if (!bg) bg = make_box_geos(gctx, cx, cy, ch, cw, cl, false);
@@ -2695,7 +2413,7 @@ public:
                         }
                         double cc[8];
                         fill_box_corners_native(cx, cy, ch, cw, cl, cc);
-                        const double d_gbox = geos_box_box_dist_native(self_corners, cc);
+                        const double d_gbox = geos_box_box_dist_exact(self_corners, cc);
                         if (!ag.has_proj_corr || d_ex == d_s) d = d_gbox;
                     }
                     // Only invoke GEOS if a join sector beat d_s OR endcap overhang may make S slightly larger than G!
@@ -2799,7 +2517,7 @@ public:
                                 }
                                 double cc[8];
                                 fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                                d_out = geos_box_box_dist_native(self_corners, cc);
+                                d_out = geos_box_box_dist_exact(self_corners, cc);
                             }
                             if (prof2) prof_ag_str_ms += (now_ms() - tstr0);
                             record_hit(d_out, LeadKind::AGENT, oj, yc);
@@ -2815,7 +2533,7 @@ public:
                             }
                             double cc[8];
                             fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                            double best_g = geos_box_box_dist_native(self_corners, cc);
+                            double best_g = geos_box_box_dist_exact(self_corners, cc);
                             const double ag_box_b[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
                             const double cd_box_b[4] = {cand.obb.minx, cand.obb.miny, cand.obb.maxx, cand.obb.maxy};
                             const double ag_buf_b[4] = {ag.proj_corr.minx, ag.proj_corr.miny, ag.proj_corr.maxx, ag.proj_corr.maxy};
@@ -3028,7 +2746,7 @@ public:
                             }
                             double cc[8];
                             fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                            d_out = geos_box_box_dist_native(self_corners, cc);
+                            d_out = geos_box_box_dist_exact(self_corners, cc);
                         }
                         if (prof2) prof_ag_sqz_ms += (now_ms() - tag_s0);
                         record_hit(d_out, LeadKind::AGENT, oj, yc);
@@ -3059,7 +2777,7 @@ public:
                         }
                         double cc[8];
                         fill_box_corners_native(cand.occ_cx, cand.occ_cy, cand.occ_h, cand.width, cand.length, cc);
-                        double best_g = geos_box_box_dist_native(self_corners, cc);
+                        double best_g = geos_box_box_dist_exact(self_corners, cc);
                         const double ag_box_b[4] = {ag.obb.minx, ag.obb.miny, ag.obb.maxx, ag.obb.maxy};
                         const double cd_box_b[4] = {cand.obb.minx, cand.obb.miny, cand.obb.maxx, cand.obb.maxy};
                         const double ag_buf_b[4] = {ag.proj_corr.minx, ag.proj_corr.miny, ag.proj_corr.maxx, ag.proj_corr.maxy};

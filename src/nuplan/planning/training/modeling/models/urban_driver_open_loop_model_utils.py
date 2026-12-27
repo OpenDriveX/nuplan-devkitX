@@ -21,61 +21,25 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 
-def pad_avails(avails: torch.Tensor, pad_to: int, dim: int) -> torch.Tensor:
-    """
-    Copied from L5Kit's implementation `pad_avail`:
-    https://github.com/woven-planet/l5kit/blob/master/l5kit/l5kit/planning/vectorized/common.py.
-    Changes:
-        1. Change function name `pad_avail` to `pad_avails`
-        2. Add dimension checking and adjust output dimension
+def _pad_last_or_dim(tensor: torch.Tensor, pad_to: int, dim: int) -> torch.Tensor:
+    d = dim % tensor.ndim
+    pad = [0] * (2 * tensor.ndim)
+    pad[2 * (tensor.ndim - 1 - d) + 1] = pad_to - tensor.shape[d]
+    return F.pad(tensor, pad)
 
-    Pad vectors to 'pad_to' size. Dimensions are:
-    N: number of elements (polylines)
-    P: number of points
-    :param avails: Availabilities to be padded, should be (N,P) and we're padding dim.
-    :param pad_to: Number of elements or points.
-    :param dim: Dimension at which to apply padding.
-    :return: The padded polyline availabilities (N,P).
-    """
-    num_els, num_points = avails.shape
-    if dim == 0 or dim == -2:
-        num_els = pad_to - num_els
-    elif dim == 1 or dim == -1:
-        num_points = pad_to - num_points
-    else:
+
+def pad_avails(avails: torch.Tensor, pad_to: int, dim: int) -> torch.Tensor:
+    """Pad polyline availabilities (N, P) to 'pad_to' along dim."""
+    if dim not in (0, 1, -1, -2):
         raise ValueError(dim)
-    pad = torch.zeros(num_els, num_points, dtype=avails.dtype, device=avails.device)
-    return torch.cat([avails, pad], dim=dim)
+    return _pad_last_or_dim(avails, pad_to, dim)
 
 
 def pad_polylines(polylines: torch.Tensor, pad_to: int, dim: int) -> torch.Tensor:
-    """
-    Copied from L5Kit's implementation `pad_points`:
-    https://github.com/woven-planet/l5kit/blob/master/l5kit/l5kit/planning/vectorized/common.py.
-    Changes:
-        1. Change function name `pad_points` to `pad_polylines`
-        2. Add dimension checking and adjust output dimension
-
-    Pad vectors to 'pad_to' size. Dimensions are:
-    N: number of elements (polylines)
-    P: number of points
-    F: number of features
-    :param polylines: Polylines to be padded, should be (N,P,F) and we're padding dim.
-    :param pad_to: Number of elements, points, or features.
-    :param dim: Dimension at which to apply padding.
-    :return: The padded polylines (N,P,F).
-    """
-    num_els, num_points, num_feats = polylines.shape
-    if dim == 0 or dim == -3:
-        num_els = pad_to - num_els
-    elif dim == 1 or dim == -2:
-        num_points = pad_to - num_points
-    elif dim == 2 or dim == -1:
-        num_feats = pad_to - num_feats
-    else:
+    """Pad polylines (N, P, F) to 'pad_to' along dim."""
+    if dim not in (0, 1, 2, -1, -2, -3):
         raise ValueError(dim)
-    pad = torch.zeros(num_els, num_points, num_feats, dtype=polylines.dtype, device=polylines.device)
-    return torch.cat([polylines, pad], dim=dim)
+    return _pad_last_or_dim(polylines, pad_to, dim)
 
 
 class LocalMLP(nn.Module):
