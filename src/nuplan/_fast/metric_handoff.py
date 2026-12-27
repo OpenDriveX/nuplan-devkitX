@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 _LOCK = threading.Lock()
-_ACTIVE_HANDOFF_DIRS: Dict[str, int] = {}
-_ACTIVE_PARQUET_OUT_DIRS: Dict[str, int] = {}
-_PENDING_PA_TABLES: Dict[str, Dict[str, List[Any]]] = {}
-_PENDING_RECORDS: Dict[str, List[List[Dict[str, Any]]]] = {}
+# Keyed by (pid, resolved_dir) so os.fork() child processes never inherit parent handoff state
+# and silently drop metrics into private child memory instead of writing to disk.
+_ACTIVE_HANDOFF_DIRS: Dict[Tuple[int, str], int] = {}
+_ACTIVE_PARQUET_OUT_DIRS: Dict[Tuple[int, str], int] = {}
+_PENDING_PA_TABLES: Dict[Tuple[int, str], Dict[str, List[Any]]] = {}
+_PENDING_RECORDS: Dict[Tuple[int, str], List[List[Dict[str, Any]]]] = {}
 # Map resolved_output_dir -> (pid, {resolved_file_path: (mtime_ns, size, metric_name, projected_df_or_pa_table)})
 _WRITTEN_PARQUETS: Dict[str, Tuple[int, Dict[str, Tuple[int, int, str, Any]]]] = {}
 
@@ -61,53 +63,58 @@ def metric_file_handoff_context(
     if not normed and not normed_out:
         yield
         return
+    pid = os.getpid()
     with _LOCK:
         for d in normed:
-            _ACTIVE_HANDOFF_DIRS[d] = _ACTIVE_HANDOFF_DIRS.get(d, 0) + 1
+            pk = (pid, d)
+            _ACTIVE_HANDOFF_DIRS[pk] = _ACTIVE_HANDOFF_DIRS.get(pk, 0) + 1
         for d in normed_out:
-            _ACTIVE_PARQUET_OUT_DIRS[d] = _ACTIVE_PARQUET_OUT_DIRS.get(d, 0) + 1
+            pk = (pid, d)
+            _ACTIVE_PARQUET_OUT_DIRS[pk] = _ACTIVE_PARQUET_OUT_DIRS.get(pk, 0) + 1
     try:
         yield
     finally:
         with _LOCK:
             for d in normed:
-                cnt = _ACTIVE_HANDOFF_DIRS.get(d, 0) - 1
+                pk = (pid, d)
+                cnt = _ACTIVE_HANDOFF_DIRS.get(pk, 0) - 1
                 if cnt <= 0:
-                    _ACTIVE_HANDOFF_DIRS.pop(d, None)
-                    _PENDING_PA_TABLES.pop(d, None)
-                    _PENDING_RECORDS.pop(d, None)
+                    _ACTIVE_HANDOFF_DIRS.pop(pk, None)
+                    _PENDING_PA_TABLES.pop(pk, None)
+                    _PENDING_RECORDS.pop(pk, None)
                 else:
-                    _ACTIVE_HANDOFF_DIRS[d] = cnt
+                    _ACTIVE_HANDOFF_DIRS[pk] = cnt
             for d in normed_out:
-                cnt = _ACTIVE_PARQUET_OUT_DIRS.get(d, 0) - 1
+                pk = (pid, d)
+                cnt = _ACTIVE_PARQUET_OUT_DIRS.get(pk, 0) - 1
                 if cnt <= 0:
-                    _ACTIVE_PARQUET_OUT_DIRS.pop(d, None)
+                    _ACTIVE_PARQUET_OUT_DIRS.pop(pk, None)
                     _WRITTEN_PARQUETS.pop(d, None)
                 else:
-                    _ACTIVE_PARQUET_OUT_DIRS[d] = cnt
+                    _ACTIVE_PARQUET_OUT_DIRS[pk] = cnt
 
 
 def is_parquet_handoff_active(output_dir: Path | str) -> bool:
     """Return True if ``output_dir`` is covered by an active ``MetricAggregatorCallback`` handoff context."""
-    key = _norm_dir(output_dir)
+    pk = (os.getpid(), _norm_dir(output_dir))
     with _LOCK:
-        return _ACTIVE_PARQUET_OUT_DIRS.get(key, 0) > 0
+        return _ACTIVE_PARQUET_OUT_DIRS.get(pk, 0) > 0
 
 
 def is_metric_file_handoff_active(metric_dir: Path | str) -> bool:
     """Return True if ``metric_dir`` is currently covered by an active ``MetricFileCallback`` handoff."""
-    key = _norm_dir(metric_dir)
+    pk = (os.getpid(), _norm_dir(metric_dir))
     with _LOCK:
-        return _ACTIVE_HANDOFF_DIRS.get(key, 0) > 0
+        return _ACTIVE_HANDOFF_DIRS.get(pk, 0) > 0
 
 
 def submit_metric_file_tables(metric_dir: Path | str, tables_by_metric_name: Dict[str, Any]) -> bool:
     """Submit ready-to-write PyArrow ``Table`` objects for ``MetricFileCallback`` to persist to parquet."""
-    key = _norm_dir(metric_dir)
+    pk = (os.getpid(), _norm_dir(metric_dir))
     with _LOCK:
-        if _ACTIVE_HANDOFF_DIRS.get(key, 0) <= 0:
+        if _ACTIVE_HANDOFF_DIRS.get(pk, 0) <= 0:
             return False
-        bucket = _PENDING_PA_TABLES.setdefault(key, {})
+        bucket = _PENDING_PA_TABLES.setdefault(pk, {})
         for name, tbl in tables_by_metric_name.items():
             bucket.setdefault(name, []).append(tbl)
         return True
@@ -115,11 +122,11 @@ def submit_metric_file_tables(metric_dir: Path | str, tables_by_metric_name: Dic
 
 def submit_metric_file_records(metric_dir: Path | str, records_batches: List[List[Dict[str, Any]]]) -> bool:
     """Submit per-scenario metric record lists for ``MetricFileCallback`` to aggregate and persist."""
-    key = _norm_dir(metric_dir)
+    pk = (os.getpid(), _norm_dir(metric_dir))
     with _LOCK:
-        if _ACTIVE_HANDOFF_DIRS.get(key, 0) <= 0:
+        if _ACTIVE_HANDOFF_DIRS.get(pk, 0) <= 0:
             return False
-        _PENDING_RECORDS.setdefault(key, []).extend(records_batches)
+        _PENDING_RECORDS.setdefault(pk, []).extend(records_batches)
         return True
 
 
@@ -127,10 +134,10 @@ def consume_pending_metric_handoff(
     metric_dir: Path | str,
 ) -> Tuple[Dict[str, List[Any]], List[List[Dict[str, Any]]]]:
     """Pop all pending in-memory PyArrow tables and record batches submitted for ``metric_dir``."""
-    key = _norm_dir(metric_dir)
+    pk = (os.getpid(), _norm_dir(metric_dir))
     with _LOCK:
-        tables = _PENDING_PA_TABLES.pop(key, {})
-        records = _PENDING_RECORDS.pop(key, [])
+        tables = _PENDING_PA_TABLES.pop(pk, {})
+        records = _PENDING_RECORDS.pop(pk, [])
     return tables, records
 
 
@@ -141,8 +148,9 @@ def publish_written_metric_parquets(
     """Publish ``{resolved_parquet_path: (mtime_ns, size, metric_name, projected_df_or_pa_table)}`` if active."""
     key = _norm_dir(output_dir)
     pid = os.getpid()
+    pk = (pid, key)
     with _LOCK:
-        if _ACTIVE_PARQUET_OUT_DIRS.get(key, 0) <= 0:
+        if _ACTIVE_PARQUET_OUT_DIRS.get(pk, 0) <= 0:
             return
         _WRITTEN_PARQUETS[key] = (pid, dict(entries))
 

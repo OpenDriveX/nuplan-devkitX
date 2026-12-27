@@ -725,31 +725,36 @@ def _patch_omegaconf_fast_paths() -> bool:
                 and not sm.resolver_cache
                 and len(sm.__dict__) == 9
             ):
-                res = _NEW_OBJ(ListConfig)
-                nodes = _clone_plain_any_nodes(sc, res)
-                if nodes is not None:
-                    cm = _NEW_OBJ(ContainerMetadata)
-                    cm.__dict__ = {
-                        "ref_type": sm.ref_type,
-                        "object_type": sm.object_type,
-                        "optional": sm.optional,
-                        "key": sm.key,
-                        "flags": dict(sm.flags) if sm.flags else {},
-                        "flags_root": sm.flags_root,
-                        "resolver_cache": defaultdict(dict),
-                        "key_type": sm.key_type,
-                        "element_type": sm.element_type,
-                    }
-                    res.__dict__.update(
-                        {
-                            "_content": nodes,
-                            "_metadata": cm,
-                            "_parent": None,
-                            "_flags_cache": None,
+                # If any child node is already memoized (shared reference in deepcopy graph),
+                # defer to stock deepcopy to preserve exact identity sharing.
+                if not any(id(child) in memo for child in sc):
+                    res = _NEW_OBJ(ListConfig)
+                    nodes = _clone_plain_any_nodes(sc, res)
+                    if nodes is not None:
+                        cm = _NEW_OBJ(ContainerMetadata)
+                        cm.__dict__ = {
+                            "ref_type": sm.ref_type,
+                            "object_type": sm.object_type,
+                            "optional": sm.optional,
+                            "key": sm.key,
+                            "flags": dict(sm.flags) if sm.flags else {},
+                            "flags_root": sm.flags_root,
+                            "resolver_cache": defaultdict(dict),
+                            "key_type": sm.key_type,
+                            "element_type": sm.element_type,
                         }
-                    )
-                    memo[id(self)] = res
-                    return res
+                        res.__dict__.update(
+                            {
+                                "_content": nodes,
+                                "_metadata": cm,
+                                "_parent": None,
+                                "_flags_cache": None,
+                            }
+                        )
+                        memo[id(self)] = res
+                        for src_node, dst_node in zip(sc, nodes):
+                            memo[id(src_node)] = dst_node
+                        return res
         return orig_list_deepcopy(self, memo)
 
     def _fast_set_value_impl(self: Any, value: Any, flags: Optional[Dict[str, bool]] = None) -> None:
@@ -767,6 +772,7 @@ def _patch_omegaconf_fast_paths() -> bool:
                     nodes = _clone_plain_any_nodes(sc, self)
                     if nodes is not None:
                         self._metadata.flags = dict(flags) if flags else {}
+                        self.__dict__["_flags_cache"] = None
                         self.__dict__["_content"] = nodes
                         self._metadata.object_type = list
                         return

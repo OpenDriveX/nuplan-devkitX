@@ -88,7 +88,7 @@ def pa_str_from_seq(pa: Any, vals: Sequence[Optional[str]], str_pa_type: Any) ->
 def pa_const_str(pa: Any, str_pa_type: Any, val: Optional[str], n: int) -> Any:
     """Build a constant string (or all-null) Arrow array in O(n) without per-element encoding."""
     if val is None:
-        return pa.nulls(n, type=pa.null())
+        return pa.nulls(n, type=str_pa_type)
     is_large = str_pa_type == pa.large_string()
     off_dtype = np.int64 if is_large else np.int32
     b = val.encode("utf-8")
@@ -198,9 +198,11 @@ def pa_any_col_from_seq(pa: Any, vals: Sequence[Any], str_pa_type: Any) -> Any:
             [pa.py_buffer(np.packbits(valid, bitorder="little")), pa.py_buffer(np.packbits(arr, bitorder="little"))],
             null_count=int(n - int(valid.sum())),
         )
-    if seen_types == {int} and not has_null:
-        return pa_i64_from_numpy(pa, vals)
-    if seen_types.issubset({float, int, np.float64, np.int64}):
+    if seen_types.issubset({int, np.int64, np.int32, np.int16, np.int8}):
+        if not has_null:
+            return pa_i64_from_numpy(pa, vals)
+        return pa.array(vals, type=pa.int64())
+    if seen_types.issubset({float, int, np.float64, np.float32, np.int64, np.int32}):
         fvals = [np.nan if v is None else float(v) for v in vals]
         return pa_f64_from_numpy(pa, fvals, nan_as_null=True)
     if seen_types == {str}:

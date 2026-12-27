@@ -3754,14 +3754,16 @@ struct CandidateLpRow {
     const int lp_max_c = std::max({lp_tok, lp_ts, lp_lid, lp_sc, lp_ep});
     auto probe_lp_by_token = [&](std::string_view tok, CandidateLpRow& row, bool& found) -> bool {
         found = false;
-        int64_t rid = -1;
+        bool idx_found = false;
+        int64_t rid = 0;
         if (!mdb.lookup_index_blob(lp_pk_idx, tok, [&](int64_t r) noexcept -> bool {
                 rid = r;
+                idx_found = true;
                 return false;
             })) {
             return false;
         }
-        if (rid < 0) return true;
+        if (!idx_found) return true;
         bool row_found = false;
         bool bad_type = false;
         if (!mdb.lookup_table_rowid(

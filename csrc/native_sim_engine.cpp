@@ -1648,6 +1648,7 @@ struct NativeIdmAgent {
     double env[4]{0.0, 0.0, 0.0, 0.0};
     bool proj_corr_straight{true};
     bool proj_corr_gentle{true};
+    bool proj_corr_geos_unsimplified{true};
     bool proj_corr_endcap_safe{true};
     bool has_proj_corr{false};
     bool proj_abs_valid{false};
@@ -1746,6 +1747,7 @@ struct NativeIdmAgent {
                 proj_s, proj_e, half_w);
             proj_corr_straight = corridor_is_straight(proj_corr);
             proj_corr_gentle = corridor_is_gentle(proj_corr);
+            proj_corr_geos_unsimplified = corridor_geos_unsimplified(proj_corr);
             proj_corr_endcap_safe = corridor_endcap_safe(proj_corr);
             proj_abs_valid = false;
             has_proj_corr = true;
@@ -2228,12 +2230,13 @@ public:
             q_view.build_tail_flat(ag.path.pre_segs, ag.path.prog.data(), ag.path.xy.data(), pn, bp, ag.half_w);
 
             const bool q_gentle_curve = slice_view_is_gentle(q_view);
+            const bool q_geos_unsimplified = slice_view_geos_unsimplified(q_view);
             const bool q_endcap_safe = slice_view_endcap_safe(q_view);
             const bool self_local_gentle =
                 math_exact || q_gentle_curve ||
                 slice_view_local_gentle(q_view, ag.env[0], ag.env[1], ag.env[2], ag.env[3], 1e-3);
             const bool self_is_curved = (!math_exact) && ag.has_proj_corr && (!ag.proj_corr_straight);
-            const double q_pad = q_gentle_curve ? 0.0 : (ag.half_w * 0.5 + 0.05);
+            const double q_pad = (math_exact || (q_gentle_curve && q_geos_unsimplified)) ? 0.0 : (ag.half_w * 1.5 + 0.05);
             const double q_minx = q_view.minx - q_pad, q_miny = q_view.miny - q_pad;
             const double q_maxx = q_view.maxx + q_pad, q_maxy = q_view.maxy + q_pad;
 
@@ -2642,7 +2645,7 @@ public:
                     if (q_endcap_safe && has_in && q_view_definite_in_flat(q_view, box_in)) {
                         fast_inter = 1;
                     }
-                    if (fast_inter < 0) {
+                    if (fast_inter < 0 && q_geos_unsimplified) {
                         ensure_q_pts();
                         const double pad_extra = ag.half_w * (miter_mult - 1.0) + 1e-4;
                         const OBB2D box_out = make_obb(cx, cy, 0.5 * cl + pad_extra, 0.5 * cw + pad_extra, cobb.ux, cobb.uy);
@@ -2848,7 +2851,8 @@ public:
                         : OBB2D{};
                     const double tag0 = prof2 ? now_ms() : 0.0;
                     const bool cand_gentle = (!cand.has_proj_corr) || cand.proj_corr_gentle;
-                    if (local_gentle && cand_gentle) {
+                    const bool cand_unsimplified = (!cand.has_proj_corr) || cand.proj_corr_geos_unsimplified;
+                    if (local_gentle && cand_gentle && q_geos_unsimplified && cand_unsimplified) {
                         // Since G <= E (zero miter spikes!), !hit_g is 100% exact rejection!
                         const bool hit_g = slice_view_intersects_obb(q_view, cand.obb) ||
                                            (cand.has_proj_corr && slice_view_intersects_corridor(q_view, cand.proj_corr));
@@ -2911,7 +2915,7 @@ public:
                                 }
                             }
                         }
-                        if (!near_hit) {
+                        if (!near_hit && q_geos_unsimplified && cand_unsimplified) {
                             if (prof2) prof_ag_else_ms += (now_ms() - tels0);
                             continue;
                         }
@@ -3140,16 +3144,20 @@ public:
                         }
                     }
                     if (!hit) {
-                        continue;
+                        if (math_exact || (q_gentle_curve && q_geos_unsimplified)) {
+                            continue;
+                        }
                     }
                     void* sl_g = nullptr;
-                    if (!math_exact && (!q_endcap_safe || !q_gentle_curve || !seg_hit)) {
+                    if (!math_exact && (!hit || !q_endcap_safe || !q_gentle_curve || !seg_hit)) {
                         if (ensure_q_geos()) {
                             sl_g = make_native_poly_geos(gctx, cmap, spoly);
                             if (sl_g && g_geos.intersects(gctx, q_geos, sl_g) != 1) {
                                 g_geos.geom_destroy(gctx, sl_g);
                                 continue;
                             }
+                        } else if (!hit) {
+                            continue;
                         }
                     }
 

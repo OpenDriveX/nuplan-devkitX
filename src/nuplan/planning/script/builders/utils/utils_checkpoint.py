@@ -23,7 +23,7 @@ def find_last_checkpoint_in_dir(group_dir: pathlib.Path, experiment_uid: pathlib
             for part in stem.split("-")[1:]:
                 if part.startswith("step="):
                     tok = part[len("step=") :]
-                    if tok.isdigit():
+                    if tok.isascii() and tok.isdigit():
                         step_num = int(tok)
                         break
         # Prefer .safetensors over legacy formats, plain epoch=K over epoch=K-step=N,
@@ -40,7 +40,7 @@ def find_last_checkpoint_in_dir(group_dir: pathlib.Path, experiment_uid: pathlib
         if not path.stem.startswith("epoch="):
             continue
         epoch_token = path.stem[len("epoch=") :].split("-", 1)[0]
-        if not epoch_token.isdigit():
+        if not (epoch_token.isascii() and epoch_token.isdigit()):
             continue
         epoch_num = int(epoch_token)
         prev = epoch_candidates.get(epoch_num)

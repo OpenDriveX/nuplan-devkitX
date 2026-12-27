@@ -665,7 +665,9 @@ struct PrecomputedPathSegments {
     std::vector<SuperBlock> sec_sblocks;  // 2nd-level superblocks (64 secs)
     std::vector<BlockAABB> seg_suffix_aabb; // suffix union AABB for blocks [b .. end) -> O(1) build_tail_flat!
     std::vector<BlockAABB> sec_suffix_aabb;
-    std::vector<Py_ssize_t> sharp_secs;   // sorted indices k where sector_valid[k] && cos(bend) < 0.9801
+    std::vector<Py_ssize_t> sharp_secs;         // sorted indices k where sector_valid[k] && cos(bend) < 0.9801
+    std::vector<Py_ssize_t> geos_simp_segs;     // sorted indices k where seg_valid[k] && len <= 0.011 * hw (GEOS SIMPLIFY_FACTOR=0.01)
+    std::vector<Py_ssize_t> chord_overhang_segs; // sorted indices k where seg_valid[k] && len <= hw * (tan_l + tan_r) * 1.05 + 1e-4
 
     void build_range(const double* xy, Py_ssize_t lo, Py_ssize_t hi, double half_w) noexcept {
         seg_obbs.clear();
@@ -681,6 +683,8 @@ struct PrecomputedPathSegments {
         seg_suffix_aabb.clear();
         sec_suffix_aabb.clear();
         sharp_secs.clear();
+        geos_simp_segs.clear();
+        chord_overhang_segs.clear();
         hw = half_w;
         ox = oy = 0.0;
         if (hi <= lo || half_w < 0.0) {
@@ -699,6 +703,8 @@ struct PrecomputedPathSegments {
         join_sectors.resize(static_cast<size_t>(ns));
         sector_valid.assign(static_cast<size_t>(ns), 0);
 
+        const double simp_len_thresh = std::max(1e-9, 0.011 * half_w);
+        std::vector<double> seg_tan_sum(static_cast<size_t>(ns), 0.0);
         Py_ssize_t prev_valid = -1;
         for (Py_ssize_t k = 0; k < ns; ++k) {
             const Py_ssize_t i = lo + k;
@@ -717,9 +723,18 @@ struct PrecomputedPathSegments {
             const double uy = dy * inv_l;
             seg_valid[k] = 1;
             seg_obbs[k] = make_obb(ax + 0.5 * dx, ay + 0.5 * dy, 0.5 * len, half_w, ux, uy);
+            if (len <= simp_len_thresh) {
+                geos_simp_segs.push_back(k);
+            }
             if (prev_valid >= 0) {
+                const double prev_ux = seg_obbs[prev_valid].ux;
+                const double prev_uy = seg_obbs[prev_valid].uy;
+                const double c = std::clamp(prev_ux * ux + prev_uy * uy, -1.0, 1.0);
+                const double t_half = (c > -1.0 + 1e-12) ? std::sqrt(std::max(0.0, (1.0 - c) / (1.0 + c))) : 1e9;
+                seg_tan_sum[static_cast<size_t>(prev_valid)] += t_half;
+                seg_tan_sum[static_cast<size_t>(k)] += t_half;
                 Sector2D sec;
-                if (make_join_sector(ax, ay, half_w, seg_obbs[prev_valid].ux, seg_obbs[prev_valid].uy, ux, uy, sec)) {
+                if (make_join_sector(ax, ay, half_w, prev_ux, prev_uy, ux, uy, sec)) {
                     join_sectors[k] = sec;
                     sector_valid[k] = 1;
                     if (sec.ax * sec.bx + sec.ay * sec.by < 0.9801) {
@@ -728,6 +743,13 @@ struct PrecomputedPathSegments {
                 }
             }
             prev_valid = k;
+        }
+        for (Py_ssize_t k = 0; k < ns; ++k) {
+            if (!seg_valid[k]) continue;
+            const double len = 2.0 * seg_obbs[k].hx;
+            if (len <= simp_len_thresh || len <= half_w * seg_tan_sum[static_cast<size_t>(k)] * 1.05 + 1e-4) {
+                chord_overhang_segs.push_back(k);
+            }
         }
 
         for (Py_ssize_t s0 = 0; s0 < ns; s0 += kBlockSegs) {
@@ -3422,8 +3444,22 @@ inline double geomset_dist_slice_view(const ExactGeomSet& gs, const CorridorSlic
     return best;
 }
 
-// Check if an ExactCorridor has only near-straight joins (GEOS quad_segs=16 round-join chord sagitta < 1e-7 m).
+// Check whether an ExactCorridor has NO short segment susceptible to GEOS OffsetCurveBuilder
+// SIMPLIFY_FACTOR = 0.01 (len <= 0.01 * hw), ensuring GEOS G <= U holds without vertex dropping.
+inline bool corridor_geos_unsimplified(const ExactCorridor& c) noexcept {
+    if (c.seg_obbs.size() < 2) return true;
+    for (const auto& s : c.seg_obbs) {
+        if (2.0 * s.hx <= std::max(1e-9, 0.011 * s.hy)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Check if an ExactCorridor has only near-straight joins (GEOS quad_segs=16 round-join chord sagitta < 1e-7 m)
+// and no GEOS SIMPLIFY_FACTOR=0.01 short segments.
 inline bool corridor_is_straight(const ExactCorridor& c, double min_cos = 0.9999) noexcept {
+    if (!corridor_geos_unsimplified(c)) return false;
     for (const auto& sc : c.join_sectors) {
         if (sc.ax * sc.bx + sc.ay * sc.by < min_cos) {
             return false;
@@ -3442,11 +3478,28 @@ inline bool corridor_is_gentle(const ExactCorridor& c, double min_cos = 0.9801) 
     return true;
 }
 
-// Verify S <= G at both flat endcaps (no interior segment rectangle overhangs past start/end flat cap!).
+// Verify S <= G <= U for an ExactCorridor (no GEOS SIMPLIFY_FACTOR=0.01 vertex dropping, no
+// quad_segs=16 concave-chord overhang, and no flat-endcap overhang).
 inline bool corridor_endcap_safe(const ExactCorridor& c) noexcept {
     if (!corridor_is_gentle(c)) return false;
     const size_t nseg = c.seg_obbs.size();
     if (nseg < 2) return true;
+    // Check GEOS SIMPLIFY_FACTOR=0.01 short segments and concave-chord overhang on every segment.
+    double prev_tan = 0.0;
+    for (size_t k = 0; k < nseg; ++k) {
+        const auto& sk = c.seg_obbs[k];
+        const double len = 2.0 * sk.hx;
+        if (len <= std::max(1e-9, 0.011 * sk.hy)) return false;
+        double next_tan = 0.0;
+        if (k + 1 < nseg) {
+            const auto& sn = c.seg_obbs[k + 1];
+            const double dot_u = std::clamp(sk.ux * sn.ux + sk.uy * sn.uy, -1.0, 1.0);
+            if (dot_u < 0.9801) return false;
+            next_tan = std::sqrt(std::max(0.0, (1.0 - dot_u) / (1.0 + dot_u)));
+        }
+        if (len <= sk.hy * (prev_tan + next_tan) * 1.05 + 1e-4) return false;
+        prev_tan = next_tan;
+    }
     const auto& s0 = c.seg_obbs[0];
     const auto& sl = c.seg_obbs[nseg - 1];
     if (s0.hx <= 5e-10 || sl.hx <= 5e-10) return false;
@@ -3495,14 +3548,54 @@ inline bool slice_view_is_gentle(const CorridorSliceView& v) noexcept {
     return true;
 }
 
-// Verify S <= G at both flat endcaps of a build_tail_flat CorridorSliceView.
+// O(log S) check that no segment in CorridorSliceView triggers GEOS SIMPLIFY_FACTOR=0.01 (len <= 0.011 * hw).
+inline bool slice_view_geos_unsimplified(const CorridorSliceView& v) noexcept {
+    const bool has_mid = (v.base != nullptr && v.seg_lo < v.seg_hi);
+    if (!has_mid) {
+        if (v.n_extra < 2) return true;
+    } else if (v.n_extra == 0 && v.seg_lo + 1 == v.seg_hi) {
+        return true;
+    }
+    for (int i = 0; i < v.n_extra; ++i) {
+        const auto& s = v.extra_segs[i];
+        if (2.0 * s.hx <= std::max(1e-9, 0.011 * s.hy)) return false;
+    }
+    if (has_mid && !v.base->geos_simp_segs.empty()) {
+        const auto& gs = v.base->geos_simp_segs;
+        auto it = std::lower_bound(gs.begin(), gs.end(), v.seg_lo);
+        if (it != gs.end() && *it < v.seg_hi) return false;
+    }
+    return true;
+}
+
+// Verify S <= G <= U for a build_tail_flat CorridorSliceView (no GEOS SIMPLIFY_FACTOR=0.01 vertex
+// dropping, no quad_segs=16 concave-chord overhang, and no flat-endcap overhang).
 inline bool slice_view_endcap_safe(const CorridorSliceView& v) noexcept {
     if (v.n_extra > 1) return false;
     if (!slice_view_is_gentle(v)) return false;
     const bool has_mid = (v.base != nullptr && v.seg_lo < v.seg_hi);
     if (!has_mid) return true;  // 0 or 1 segment
     if (v.n_extra == 0 && v.seg_lo + 1 == v.seg_hi) return true;  // 1 segment
+    if (!slice_view_geos_unsimplified(v)) return false;
     const auto& pre = *v.base;
+    if (!pre.chord_overhang_segs.empty()) {
+        const auto& co = pre.chord_overhang_segs;
+        auto it = std::lower_bound(co.begin(), co.end(), v.seg_lo);
+        if (it != co.end() && *it < v.seg_hi) return false;
+    }
+    if (v.n_extra == 1) {
+        // Also check the dynamic leading stub extra_segs[0] against its join with pre.seg_obbs[seg_lo].
+        Py_ssize_t first_k = v.seg_lo;
+        while (first_k < v.seg_hi && !pre.seg_valid[static_cast<size_t>(first_k)]) ++first_k;
+        if (first_k < v.seg_hi) {
+            const auto& e0 = v.extra_segs[0];
+            const auto& s1 = pre.seg_obbs[static_cast<size_t>(first_k)];
+            const double dot_u = std::clamp(e0.ux * s1.ux + e0.uy * s1.uy, -1.0, 1.0);
+            if (dot_u < 0.9801) return false;
+            const double t_half = std::sqrt(std::max(0.0, (1.0 - dot_u) / (1.0 + dot_u)));
+            if (2.0 * e0.hx <= e0.hy * t_half * 1.05 + 1e-4) return false;
+        }
+    }
     const OBB2D& s0 = (v.n_extra == 1) ? v.extra_segs[0] : pre.seg_obbs[v.seg_lo];
     const OBB2D& sl = pre.seg_obbs[v.seg_hi - 1];
     if (s0.hx <= 5e-10 || sl.hx <= 5e-10) return false;
@@ -3548,12 +3641,14 @@ inline bool slice_view_endcap_safe(const CorridorSliceView& v) noexcept {
     return true;
 }
 
-// Verify S <= G at both flat endcaps of a raw polyline pts[0..m-1] buffered with half-width hw.
+// Verify S <= G <= U at all joins and both flat endcaps of a raw polyline pts[0..m-1] buffered with half-width hw.
 inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noexcept {
     if (m < 2 || hw <= 0.0) return true;
+    const double simp_len_thresh = std::max(1e-9, 0.011 * hw);
     bool has_s0 = false;
     double p0x = 0.0, p0y = 0.0, u0x = 0.0, u0y = 0.0;
     double prev_ux = 0.0, prev_uy = 0.0;
+    double prev_len = 0.0, prev_tan_in = 0.0;
     double cum_s = 0.0;
     bool checking_s = true;
     Py_ssize_t valid_cnt = 0;
@@ -3570,7 +3665,13 @@ inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noe
         const double len = std::sqrt(len2);
         const double ux = dx / len, uy = dy / len;
         if (has_s0) {
-            if (prev_ux * ux + prev_uy * uy < 0.9801) return false;
+            // Multi-segment polyline: guard against GEOS SIMPLIFY_FACTOR=0.01 on both previous and current segments.
+            if (prev_len <= simp_len_thresh || len <= simp_len_thresh) return false;
+            const double c_join = std::clamp(prev_ux * ux + prev_uy * uy, -1.0, 1.0);
+            if (c_join < 0.9801) return false;
+            const double t_half = std::sqrt(std::max(0.0, (1.0 - c_join) / (1.0 + c_join)));
+            if (prev_len <= hw * (prev_tan_in + t_half) * 1.05 + 1e-4) return false;
+            prev_tan_in = t_half;
             if (checking_s) {
                 const double dot_u = u0x * ux + u0y * uy;
                 if (dot_u <= 0.0) return false;
@@ -3589,8 +3690,10 @@ inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noe
             p0x = ax; p0y = ay;
             u0x = ux; u0y = uy;
             cum_s = len;
+            prev_tan_in = 0.0;
         }
         prev_ux = ux; prev_uy = uy;
+        prev_len = len;
         last_j = j;
         pmx = bx; pmy = by;
         ulx = ux; uly = uy;
@@ -3598,6 +3701,7 @@ inline bool polyline_endcap_safe(const double* pts, Py_ssize_t m, double hw) noe
         ++valid_cnt;
     }
     if (valid_cnt < 2) return true;
+    if (last_len <= hw * prev_tan_in * 1.05 + 1e-4) return false;
 
     double cum_e = last_len;
     for (Py_ssize_t j = last_j - 1; j >= 0; --j) {

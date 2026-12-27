@@ -10,6 +10,7 @@
 //   RoadblockConnectors, DrivableArea (4 sublayers), Intersections, and StopLines.
 // - Immutable after construction -> shared read-only across all worker threads with ZERO locks!
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -357,8 +358,18 @@ public:
     NativeBvh drivable_bvh;
     NativeBvh intersection_bvh;
 
-    // Thread-safe lazily loaded feature layers (boundaries, crosswalks, walkways, carparks, lc_geom, extra BVHs)
-    mutable std::once_flag feature_layers_once_;
+    // File identity captured at load_from_gpkg time (closes TOCTOU window in ensure_feature_layers)
+    uint64_t gpkg_dev_{0};
+    uint64_t gpkg_ino_{0};
+    int64_t gpkg_size_{0};
+    int64_t gpkg_mtime_sec_{0};
+    int64_t gpkg_mtime_nsec_{0};
+    bool has_gpkg_ident_{false};
+
+    // Thread-safe lazily loaded feature layers (boundaries, crosswalks, walkways, carparks, lc_geom, extra BVHs).
+    // Uses mutex + atomic ready flag (NOT std::call_once) so transient I/O errors never permanently poison the cache.
+    mutable std::mutex feature_layers_mu_;
+    mutable std::atomic<bool> feature_layers_ready_{false};
     mutable std::shared_ptr<const NativeFeatureLayers> feature_layers_;
 
     // Load map from GPKG file using optional parallel threads for WKB + UTM projection.

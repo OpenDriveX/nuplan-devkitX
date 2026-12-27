@@ -183,8 +183,13 @@ void savgol_filter_1d(
         std::fill(out.begin(), out.end(), 0.0);
         return;
     }
-    if (w <= 1) {
-        std::copy(x, x + n, out.begin());
+    if (w <= poly_order) {
+        // Never divide by zero or poison the SavGol cache when window_length <= poly_order.
+        if (w == 1 && deriv_order == 0) {
+            std::copy(x, x + n, out.begin());
+        } else {
+            std::fill(out.begin(), out.end(), std::numeric_limits<double>::quiet_NaN());
+        }
         return;
     }
     const auto& ops = get_cached_savgol_ops(w, poly_order, deriv_order);
@@ -547,7 +552,7 @@ inline double agent_relative_angle(
     const double dy = ay - ey;
     const double norm = std::hypot(dx, dy);
     if (norm == 0.0) return std::numeric_limits<double>::quiet_NaN();
-    const double dot = std::cos(eh) * (dx / norm) + std::sin(eh) * (dy / norm);
+    const double dot = std::clamp(std::cos(eh) * (dx / norm) + std::sin(eh) * (dy / norm), -1.0, 1.0);
     return std::acos(dot);
 }
 
@@ -582,11 +587,14 @@ inline double compute_ego_delta_v(
 struct TrackKey {
     uint64_t lo{0};
     uint64_t hi{0};
-    bool operator==(const TrackKey& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    uint8_t nbytes{0};
+    bool operator==(const TrackKey& o) const noexcept {
+        return lo == o.lo && hi == o.hi && nbytes == o.nbytes;
+    }
 };
 struct TrackKeyHash {
     size_t operator()(const TrackKey& k) const noexcept {
-        uint64_t x = k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL);
+        uint64_t x = k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(k.nbytes) * 0x517cc1b727220a95ULL);
         x ^= x >> 30;
         x *= 0xbf58476d1ce4e5b9ULL;
         x ^= x >> 27;
@@ -610,8 +618,10 @@ bool compute_native_metrics_single(
     out = NativeScenarioMetricsOut{};
     out.orig_index = spec.orig_index;
     const size_t n = hist.ego_states.size();
-    if (n == 0) {
-        out.error_msg = "Empty simulation history";
+    if (n <= 3) {
+        // Upstream state_extractors.py requires window_length > poly_order (max poly_order=3 for
+        // ego_yaw_acceleration); defer degenerate <=3-frame scenarios to Python MetricsEngine.
+        out.error_msg = (n == 0) ? "Empty simulation history" : "Trajectory too short for SavGol order 3";
         return false;
     }
 
@@ -1011,7 +1021,7 @@ bool compute_native_metrics_single(
 
             for (size_t j = 0; j < n_obs; ++j) {
                 const auto& o = optr[j];
-                const TrackKey tk{o.track_lo, o.track_hi};
+                const TrackKey tk{o.track_lo, o.track_hi, o.track_nbytes};
                 if (collided_set.count(tk)) continue;
 
                 // Broadphase circle check
@@ -1155,7 +1165,7 @@ bool compute_native_metrics_single(
                 double best_t = std::numeric_limits<double>::infinity();
                 for (size_t j = 0; j < n_obs; ++j) {
                     const auto& o = optr[j];
-                    if (excluded_tracks.count(TrackKey{o.track_lo, o.track_hi})) continue;
+                    if (excluded_tracks.count(TrackKey{o.track_lo, o.track_hi, o.track_nbytes})) continue;
                     const bool ahead = is_agent_ahead_native(e.ra_x, e.ra_y, e.ra_h, o.cx, o.cy, true);
                     if (!ahead) {
                         if (!include_lat || is_agent_behind_native(e.ra_x, e.ra_y, e.ra_h, o.cx, o.cy, true)) {
@@ -1187,7 +1197,7 @@ bool compute_native_metrics_single(
                 rel_tracks.clear();
                 for (size_t j = 0; j < n_obs; ++j) {
                     const auto& o = optr[j];
-                    if (excluded_tracks.count(TrackKey{o.track_lo, o.track_hi})) continue;
+                    if (excluded_tracks.count(TrackKey{o.track_lo, o.track_hi, o.track_nbytes})) continue;
                     const bool ahead = is_agent_ahead_native(e.ra_x, e.ra_y, e.ra_h, o.cx, o.cy, false);
                     if (!ahead) {
                         if (!include_lat || is_agent_behind_native(e.ra_x, e.ra_y, e.ra_h, o.cx, o.cy, false)) {
@@ -1370,11 +1380,22 @@ bool compute_native_metrics_single(
     // 15. driving_direction_compliance
     // =========================================================================
     {
-        int n_hor = 10;
+        int64_t n_hor = 10;
         if (n >= 2) {
             const double mean_diff_us =
                 static_cast<double>(out.timestamps.back() - out.timestamps.front()) / static_cast<double>(n - 1);
-            n_hor = static_cast<int>(mcfg.dd_time_horizon * 1e6 / mean_diff_us);
+            if (!(mean_diff_us > 0.0) || !std::isfinite(mcfg.dd_time_horizon)) {
+                n_hor = -1;  // degenerate/non-increasing timestamps: match upstream empty slice sum 0.0
+            } else {
+                const double raw_hor = mcfg.dd_time_horizon * 1e6 / mean_diff_us;
+                if (!std::isfinite(raw_hor) || raw_hor >= static_cast<double>(n)) {
+                    n_hor = static_cast<int64_t>(n);
+                } else if (raw_hor < 0.0) {
+                    n_hor = -1;
+                } else {
+                    n_hor = static_cast<int64_t>(raw_hor);
+                }
+            }
         }
         std::vector<double> step_prog(n, 0.0);
         bool has_prev_id = false;
@@ -1410,9 +1431,11 @@ bool compute_native_metrics_single(
         out.dd_ts_values.resize(n, 0.0);
         double min_p = std::numeric_limits<double>::infinity();
         for (size_t i = 0; i < n; ++i) {
-            const size_t lo = (static_cast<int>(i) > n_hor) ? (i - static_cast<size_t>(n_hor)) : 0;
             double s = 0.0;
-            for (size_t k = lo; k <= i; ++k) s += step_prog[k];
+            if (n_hor >= 0) {
+                const size_t lo = (static_cast<int64_t>(i) > n_hor) ? (i - static_cast<size_t>(n_hor)) : 0;
+                for (size_t k = lo; k <= i; ++k) s += step_prog[k];
+            }
             out.dd_ts_values[i] = s;
             if (s < min_p) min_p = s;
         }

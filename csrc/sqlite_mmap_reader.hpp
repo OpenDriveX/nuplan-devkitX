@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cerrno>
@@ -225,6 +226,7 @@ struct SqliteTableSchema {
     uint32_t rootpage{0};
     std::vector<std::string> col_names;  // lowercase trimmed column names in DDL order
     int rowid_alias_col{-1};             // column index of INTEGER PRIMARY KEY (aliased to rowid)
+    std::string autoindex_1_col;         // lowercase single-col ASC key of sqlite_autoindex_<table>_1 (empty if multi/expr/desc/collate/unknown)
     bool without_rowid{false};
     bool has_defaults_or_generated{false};
 
@@ -383,12 +385,15 @@ public:
             }
         }
         if (accept_autoindex_1) {
-            std::string auto_name = "sqlite_autoindex_";
-            auto_name += lower_table;
-            auto_name += "_1";
-            for (const auto& ix : indexes_) {
-                if (ix.tbl_name == lower_table && ix.name == auto_name && ix.rootpage != 0) {
-                    return ix.rootpage;
+            const SqliteTableSchema* tbl = find_table(lower_table);
+            if (tbl != nullptr && !tbl->autoindex_1_col.empty() && tbl->autoindex_1_col == lower_col) {
+                std::string auto_name = "sqlite_autoindex_";
+                auto_name += lower_table;
+                auto_name += "_1";
+                for (const auto& ix : indexes_) {
+                    if (ix.tbl_name == lower_table && ix.name == auto_name && ix.rootpage != 0) {
+                        return ix.rootpage;
+                    }
                 }
             }
         }
@@ -652,14 +657,14 @@ private:
         uint32_t pgno[kSlots]{};
         uint32_t cap_page_size{0};
         std::vector<uint8_t> buf;
-        uint64_t next_gen{1};
 
-        inline uint64_t alloc_gen() noexcept {
-            if (next_gen == 0) {
-                std::memset(gen, 0, sizeof(gen));
-                next_gen = 1;
-            }
-            return next_gen++;
+        static inline uint64_t alloc_gen() noexcept {
+            // Process-wide monotonic generation prevents cross-thread cache_gen_ collisions
+            // if an MmapSqliteDb opened on thread A is later read on thread B.
+            static std::atomic<uint64_t> g_next_gen{1};
+            uint64_t g = g_next_gen.fetch_add(1, std::memory_order_relaxed);
+            if (g == 0) g = g_next_gen.fetch_add(1, std::memory_order_relaxed);
+            return g;
         }
 
         inline void ensure(uint32_t ps) {
@@ -694,6 +699,8 @@ private:
         if (pc.gen[slot] == cache_gen_ && pc.pgno[slot] == pgno) [[likely]] {
             return dst;
         }
+        // Invalidate slot BEFORE pread so any partial-read failure cannot poison old cached metadata.
+        pc.gen[slot] = 0;
         size_t got = 0;
         while (got < page_size_) {
             const ssize_t r = ::pread(fd_, dst + got, page_size_ - got, static_cast<off_t>(off + got));
@@ -791,7 +798,7 @@ private:
                 } else {
                     return false;
                 }
-                if (body + skip > end) return false;
+                if (skip > static_cast<size_t>(end - body)) return false;
                 body += skip;
                 vals.push_back(cv);
                 ++col_idx;
@@ -806,28 +813,28 @@ private:
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = 1;
             } else if (st == 1) {
-                if (body + 1 > end) return false;
+                if (1U > static_cast<size_t>(end - body)) return false;
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = static_cast<int8_t>(*body++);
             } else if (st == 2) {
-                if (body + 2 > end) return false;
+                if (2U > static_cast<size_t>(end - body)) return false;
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = static_cast<int16_t>(read_be16(body));
                 body += 2;
             } else if (st == 3) {
-                if (body + 3 > end) return false;
+                if (3U > static_cast<size_t>(end - body)) return false;
                 int32_t v = (static_cast<int32_t>(static_cast<int8_t>(body[0])) << 16) |
                             (static_cast<int32_t>(body[1]) << 8) | static_cast<int32_t>(body[2]);
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = v;
                 body += 3;
             } else if (st == 4) {
-                if (body + 4 > end) return false;
+                if (4U > static_cast<size_t>(end - body)) return false;
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = static_cast<int32_t>(read_be32(body));
                 body += 4;
             } else if (st == 5) {
-                if (body + 6 > end) return false;
+                if (6U > static_cast<size_t>(end - body)) return false;
                 int64_t v = (static_cast<int64_t>(static_cast<int8_t>(body[0])) << 40) |
                             (static_cast<int64_t>(body[1]) << 32) |
                             (static_cast<int64_t>(read_be32(body + 2)));
@@ -835,18 +842,18 @@ private:
                 cv.i = v;
                 body += 6;
             } else if (st == 6) {
-                if (body + 8 > end) return false;
+                if (8U > static_cast<size_t>(end - body)) return false;
                 cv.kind = SqliteCellVal::Kind::Int;
                 cv.i = static_cast<int64_t>(read_be64(body));
                 body += 8;
             } else if (st == 7) {
-                if (body + 8 > end) return false;
+                if (8U > static_cast<size_t>(end - body)) return false;
                 cv.kind = SqliteCellVal::Kind::Float;
                 cv.d = std::bit_cast<double>(read_be64(body));
                 body += 8;
             } else if (st >= 12) {
                 const uint64_t n = (st - 12ULL) >> 1;
-                if (body + n > end) return false;
+                if (n > static_cast<size_t>(end - body)) return false;
                 cv.kind = ((st & 1ULL) == 0) ? SqliteCellVal::Kind::Blob : SqliteCellVal::Kind::Text;
                 cv.ptr = body;
                 cv.len = static_cast<uint32_t>(n);
@@ -855,6 +862,12 @@ private:
                 return false;  // reserved serial types 10/11
             }
             vals.push_back(cv);
+            ++col_idx;
+        }
+        // SQLite ALTER TABLE ADD COLUMN (without DEFAULT) leaves old rows with fewer stored
+        // columns; trailing schema columns evaluate to SQLITE_NULL.
+        while (max_col_needed >= 0 && col_idx <= max_col_needed) {
+            vals.push_back(SqliteCellVal{});
             ++col_idx;
         }
         return true;
@@ -912,6 +925,20 @@ private:
         if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
         const uint8_t* pg = page_ptr(pgno);
         if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
+        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
+        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
+        uint8_t page_stack[4096];
+        std::vector<uint8_t> page_heap;
+        if (data_ == nullptr) {
+            if (page_size_ <= sizeof(page_stack)) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
         const uint32_t hdr = (pgno == 1) ? 100U : 0U;
         if (hdr + 8 > usable_size_) return false;
         const uint8_t ptype = pg[hdr];
@@ -1159,6 +1186,20 @@ private:
         if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
         const uint8_t* pg = page_ptr(pgno);
         if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
+        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
+        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
+        uint8_t page_stack[4096];
+        std::vector<uint8_t> page_heap;
+        if (data_ == nullptr) {
+            if (page_size_ <= sizeof(page_stack)) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
         const uint32_t hdr = (pgno == 1) ? 100U : 0U;
         if (hdr + 8 > usable_size_) return false;
         const uint8_t ptype = pg[hdr];
@@ -1479,6 +1520,20 @@ private:
         if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
         const uint8_t* pg = page_ptr(pgno);
         if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
+        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
+        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
+        uint8_t page_stack[4096];
+        std::vector<uint8_t> page_heap;
+        if (data_ == nullptr) {
+            if (page_size_ <= sizeof(page_stack)) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
         const uint32_t hdr = (pgno == 1) ? 100U : 0U;
         if (hdr + 8 > usable_size_) return false;
         const uint8_t ptype = pg[hdr];
@@ -1501,8 +1556,8 @@ private:
         if (ptype != 0x02) return false;
         if (hdr + 12 + static_cast<uint32_t>(n_cells) * 2 > usable_size_) return false;
 
-        if (data_ == nullptr && depth < 16) {
-            thread_local std::vector<uint8_t> tl_idx_int_bufs[16];
+        if (data_ == nullptr) {
+            thread_local std::vector<uint8_t> tl_idx_int_bufs[25];
             auto& ibuf = tl_idx_int_bufs[depth];
             ibuf.assign(pg, pg + page_size_);
             pg = ibuf.data();
@@ -1522,7 +1577,7 @@ private:
             const uint8_t* rec = nullptr;
             uint32_t rec_len = 0;
             if (psz <= max_local) [[likely]] {
-                if (p + psz > pend) return false;
+                if (psz > static_cast<size_t>(pend - p)) return false;
                 rec = p;
                 rec_len = static_cast<uint32_t>(psz);
             } else if (!extract_payload(p, pend, psz, /*is_index=*/true, overflow_buf, rec, rec_len)) {
@@ -1695,7 +1750,7 @@ private:
                     } else {
                         return false;
                     }
-                    if (body + nbytes > rend) return false;
+                    if (nbytes > static_cast<size_t>(rend - body)) return false;
                     if (ci == filter_col) {
                         fis_blob = (st >= 12 && (st & 1ULL) == 0);
                         fptr = body;
@@ -1730,6 +1785,20 @@ private:
         if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
         const uint8_t* pg = page_ptr(pgno);
         if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
+        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
+        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
+        uint8_t page_stack[4096];
+        std::vector<uint8_t> page_heap;
+        if (data_ == nullptr) {
+            if (page_size_ <= sizeof(page_stack)) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
         const uint32_t hdr = (pgno == 1) ? 100U : 0U;
         if (hdr + 8 > usable_size_) return false;
         const uint8_t ptype = pg[hdr];
@@ -1876,6 +1945,20 @@ private:
         if (depth > 24 || pgno == 0 || pgno > page_count_) return false;
         const uint8_t* pg = page_ptr(pgno);
         if (!pg) return false;
+        // In pread mode, reading overflow pages inside extract_payload (or child recursion) can
+        // evict the same direct-mapped cache slot (`ovf_pgno % 1024 == pgno % 1024`). Copy the
+        // current page into a private buffer so `pg` and `ptrs` stay immutable for this frame.
+        uint8_t page_stack[4096];
+        std::vector<uint8_t> page_heap;
+        if (data_ == nullptr) {
+            if (page_size_ <= sizeof(page_stack)) [[likely]] {
+                std::memcpy(page_stack, pg, page_size_);
+                pg = page_stack;
+            } else {
+                page_heap.assign(pg, pg + page_size_);
+                pg = page_heap.data();
+            }
+        }
         const uint32_t hdr = (pgno == 1) ? 100U : 0U;
         if (hdr + 8 > usable_size_) return false;
         const uint8_t ptype = pg[hdr];
@@ -1936,13 +2019,6 @@ private:
                         stop = true;
                         return true;
                     }
-                }
-                // Re-fetch page pointer in case child recursion evicted this pread cache slot
-                if (data_ == nullptr) {
-                    pg = page_ptr(pgno);
-                    if (!pg) return false;
-                    ptrs = pg + hdr + 12;
-                    pend = pg + usable_size_;
                 }
             }
             const uint32_t rchild = read_be32(pg + hdr + 8);
@@ -2009,31 +2085,131 @@ private:
     }
 
     static bool parse_create_table_sql(std::string_view sql, SqliteTableSchema& out) {
-        const std::string low = to_lower_ascii(sql);
+        // Strip SQL comments (-- ... and /* ... */) outside quoted literals/identifiers.
+        std::string cleaned;
+        cleaned.reserve(sql.size());
+        {
+            char q = 0;
+            for (size_t i = 0; i < sql.size(); ++i) {
+                const char c = sql[i];
+                if (q != 0) {
+                    cleaned.push_back(c);
+                    if (q == '[') {
+                        if (c == ']') q = 0;
+                    } else if (c == q) {
+                        if (i + 1 < sql.size() && sql[i + 1] == q) {
+                            cleaned.push_back(sql[++i]);
+                        } else {
+                            q = 0;
+                        }
+                    }
+                    continue;
+                }
+                if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+                    cleaned.push_back(' ');
+                    i += 2;
+                    while (i < sql.size() && sql[i] != '\n') ++i;
+                    continue;
+                }
+                if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+                    cleaned.push_back(' ');
+                    i += 2;
+                    while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
+                    if (i + 1 < sql.size()) ++i;
+                    continue;
+                }
+                if (c == '\'' || c == '"' || c == '`' || c == '[') {
+                    q = c;
+                }
+                cleaned.push_back(c);
+            }
+        }
+        const std::string low = to_lower_ascii(cleaned);
         if (low.find("without rowid") != std::string::npos ||
             low.find("generated always") != std::string::npos ||
             low.find("virtual table") != std::string::npos) {
             out.without_rowid = true;
             return false;
         }
-        const size_t lp = sql.find('(');
-        const size_t rp = sql.rfind(')');
-        if (lp == std::string_view::npos || rp == std::string_view::npos || rp <= lp) return false;
-        std::string_view body = sql.substr(lp + 1, rp - lp - 1);
+        const size_t lp = cleaned.find('(');
+        const size_t rp = cleaned.rfind(')');
+        if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return false;
+        std::string_view body(cleaned.data() + lp + 1, rp - lp - 1);
 
-        // Split top-level comma-separated definitions (respecting parens & quotes).
+        // Tokenize an unquoted SQL clause into lowercase identifier/keyword tokens (skipping quoted literals).
+        auto extract_keywords = [](std::string_view sv) -> std::vector<std::string> {
+            std::vector<std::string> toks;
+            size_t i = 0;
+            while (i < sv.size()) {
+                const char c = sv[i];
+                if (c == '\'' || c == '"' || c == '`' || c == '[') {
+                    const char endc = (c == '[') ? ']' : c;
+                    ++i;
+                    while (i < sv.size()) {
+                        if (sv[i] == endc) {
+                            if (endc != ']' && i + 1 < sv.size() && sv[i + 1] == endc) {
+                                i += 2;
+                                continue;
+                            }
+                            ++i;
+                            break;
+                        }
+                        ++i;
+                    }
+                    continue;
+                }
+                if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+                    const size_t s = i;
+                    while (i < sv.size() && (std::isalnum(static_cast<unsigned char>(sv[i])) || sv[i] == '_')) ++i;
+                    toks.push_back(to_lower_ascii(sv.substr(s, i - s)));
+                } else {
+                    ++i;
+                }
+            }
+            return toks;
+        };
+
+        auto has_kw = [](const std::vector<std::string>& toks, std::string_view kw) -> bool {
+            for (const auto& t : toks) {
+                if (t == kw) return true;
+            }
+            return false;
+        };
+        auto has_kw_pair = [](const std::vector<std::string>& toks, std::string_view a, std::string_view b) -> bool {
+            for (size_t i = 0; i + 1 < toks.size(); ++i) {
+                if (toks[i] == a && toks[i + 1] == b) return true;
+            }
+            return false;
+        };
+
+        std::vector<bool> col_is_exact_integer;
+        bool first_autoindex_seen = false;
+
+        // Split top-level comma-separated definitions (respecting parens, quotes & [...] brackets).
         int depth = 0;
         char quote = 0;
         size_t start = 0;
         auto handle_item = [&](std::string_view item) {
             while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.remove_prefix(1);
+            while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.remove_suffix(1);
             if (item.empty()) return;
-            // Extract first identifier token
+            const bool is_quoted =
+                (item.front() == '"' || item.front() == '`' || item.front() == '[' || item.front() == '\'');
             std::string_view tok;
-            if (item.front() == '"' || item.front() == '`' || item.front() == '[' || item.front() == '\'') {
+            if (is_quoted) {
                 const char endc = (item.front() == '[') ? ']' : item.front();
-                const size_t close = item.find(endc, 1);
-                if (close == std::string_view::npos) return;
+                size_t close = 1;
+                while (close < item.size()) {
+                    if (item[close] == endc) {
+                        if (endc != ']' && close + 1 < item.size() && item[close + 1] == endc) {
+                            close += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    ++close;
+                }
+                if (close >= item.size()) return;
                 tok = item.substr(0, close + 1);
             } else {
                 size_t k = 0;
@@ -2041,31 +2217,104 @@ private:
                 tok = item.substr(0, k);
             }
             const std::string cname = strip_ident_quotes(tok);
-            // Skip table-level constraints
-            if (cname == "primary" || cname == "foreign" || cname == "unique" ||
-                cname == "check" || cname == "constraint") {
+
+            // Only UNQUOTED leading keywords start a table-level constraint.
+            if (!is_quoted &&
+                (cname == "primary" || cname == "foreign" || cname == "unique" ||
+                 cname == "check" || cname == "constraint")) {
+                const auto kws = extract_keywords(item);
+                const bool is_pk = has_kw_pair(kws, "primary", "key");
+                const bool is_uniq = (!is_pk && has_kw(kws, "unique"));
+                if (is_pk || is_uniq) {
+                    const size_t pl = item.find('(');
+                    const size_t pr = item.rfind(')');
+                    bool single_col = false;
+                    std::string target_col;
+                    bool has_desc_or_collate = false;
+                    if (pl != std::string_view::npos && pr != std::string_view::npos && pr > pl) {
+                        std::string_view inside = item.substr(pl + 1, pr - pl - 1);
+                        while (!inside.empty() && std::isspace(static_cast<unsigned char>(inside.front()))) {
+                            inside.remove_prefix(1);
+                        }
+                        if (inside.find(',') == std::string_view::npos && !inside.empty()) {
+                            std::string_view ctok;
+                            if (inside.front() == '"' || inside.front() == '`' || inside.front() == '[' || inside.front() == '\'') {
+                                const char ec = (inside.front() == '[') ? ']' : inside.front();
+                                const size_t cl = inside.find(ec, 1);
+                                if (cl != std::string_view::npos) ctok = inside.substr(0, cl + 1);
+                            } else {
+                                size_t k = 0;
+                                while (k < inside.size() && !std::isspace(static_cast<unsigned char>(inside[k])) && inside[k] != '(') ++k;
+                                ctok = inside.substr(0, k);
+                            }
+                            if (!ctok.empty()) {
+                                target_col = strip_ident_quotes(ctok);
+                                const auto mod_kws = extract_keywords(inside.substr(ctok.size()));
+                                has_desc_or_collate = has_kw(mod_kws, "desc") || has_kw(mod_kws, "collate");
+                                single_col = true;
+                            }
+                        }
+                    }
+                    bool aliased_rowid = false;
+                    if (is_pk && single_col && !has_desc_or_collate && out.rowid_alias_col < 0) {
+                        const int cidx = out.find_col(target_col);
+                        if (cidx >= 0 && static_cast<size_t>(cidx) < col_is_exact_integer.size() &&
+                            col_is_exact_integer[static_cast<size_t>(cidx)]) {
+                            out.rowid_alias_col = cidx;
+                            aliased_rowid = true;
+                        }
+                    }
+                    if (!aliased_rowid && !first_autoindex_seen) {
+                        first_autoindex_seen = true;
+                        if (single_col && !has_desc_or_collate) {
+                            out.autoindex_1_col = target_col;
+                        }
+                    }
+                }
                 return;
             }
-            const std::string low_item = to_lower_ascii(item);
-            if (low_item.find("default") != std::string::npos) {
+
+            std::string_view rest = item.substr(tok.size());
+            const auto rest_kws = extract_keywords(rest);
+            if (has_kw(rest_kws, "default") || has_kw(rest_kws, "generated")) {
                 out.has_defaults_or_generated = true;
             }
-            if (out.rowid_alias_col < 0 &&
-                low_item.find("integer") != std::string::npos &&
-                low_item.find("primary") != std::string::npos &&
-                low_item.find("key") != std::string::npos &&
-                low_item.find("desc") == std::string::npos) {
+            // SQLite rowid alias requires exact declared type `INTEGER` (first token of column type).
+            const bool is_exact_int = (!rest_kws.empty() && rest_kws[0] == "integer");
+            const bool has_pk = has_kw_pair(rest_kws, "primary", "key");
+            const bool has_uniq = has_kw(rest_kws, "unique");
+            const bool has_desc = has_kw(rest_kws, "desc");
+            const bool has_collate = has_kw(rest_kws, "collate");
+
+            bool is_rowid_alias = false;
+            if (out.rowid_alias_col < 0 && is_exact_int && has_pk && !has_desc) {
                 out.rowid_alias_col = static_cast<int>(out.col_names.size());
+                is_rowid_alias = true;
+            }
+            if ((has_uniq || (has_pk && !is_rowid_alias)) && !first_autoindex_seen) {
+                first_autoindex_seen = true;
+                if (!has_desc && !has_collate) {
+                    out.autoindex_1_col = cname;
+                }
             }
             out.col_names.push_back(cname);
+            col_is_exact_integer.push_back(is_exact_int);
         };
         for (size_t i = 0; i < body.size(); ++i) {
             const char c = body[i];
             if (quote != 0) {
-                if (c == quote) quote = 0;
+                if (quote == '[') {
+                    if (c == ']') quote = 0;
+                } else if (c == quote) {
+                    if (i + 1 < body.size() && body[i + 1] == quote) {
+                        ++i;
+                    } else {
+                        quote = 0;
+                    }
+                }
                 continue;
             }
-            if (c == '\'' || c == '"' || c == '`') {
+            if (c == '\'' || c == '"' || c == '`' || c == '[') {
                 quote = c;
             } else if (c == '(') {
                 ++depth;

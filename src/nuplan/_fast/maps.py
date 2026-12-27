@@ -248,19 +248,39 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
         return gdf.to_crs(projection_system)
 
 
+def gdf_live_signature(df: Any) -> Tuple[Any, ...]:
+    """Return a lightweight identity fingerprint for a GeoDataFrame including block buffer IDs.
+
+    Under pandas 3.x Copy-on-Write, in-place column reassignment (``gdf["geometry"] = ...``)
+    reuses the same ``BlockManager`` instance (``id(df._mgr)`` stays unchanged) while replacing
+    the underlying block value/data arrays. Tracking block array identities catches both
+    ``_mgr`` replacement and in-place column mutation in O(num_blocks).
+    """
+    mgr = getattr(df, "_mgr", None)
+    if mgr is None:
+        return (id(df), len(df), None)
+    blocks = getattr(mgr, "blocks", None)
+    if blocks is None:
+        return (id(df), len(df), id(mgr))
+    b_sigs = tuple((id(b.values), id(getattr(b.values, "_data", None))) for b in blocks)
+    return (id(df), len(df), id(mgr), b_sigs)
+
+
 def _get_fast_layer_cache(df: Any) -> Dict[str, Any]:
     """Attach a non-propagating transient cache dict directly on a GeoDataFrame instance.
 
-    Invalidates automatically if pandas replaces ``df._mgr`` via an ``inplace=True`` mutation.
+    Invalidates automatically if pandas replaces ``df._mgr`` or mutates column blocks in-place.
     """
     cache = df.__dict__.get("_fast_map_cache")
     mgr = getattr(df, "_mgr", None)
+    sig = gdf_live_signature(df)
     if cache is None:
-        cache = {"_mgr_ref": mgr}
+        cache = {"_mgr_ref": mgr, "_gdf_sig": sig}
         object.__setattr__(df, "_fast_map_cache", cache)
-    elif mgr is not None and cache.get("_mgr_ref") is not mgr:
+    elif cache.get("_mgr_ref") is not mgr or cache.get("_gdf_sig") != sig:
         cache.clear()
         cache["_mgr_ref"] = mgr
+        cache["_gdf_sig"] = sig
     return cache
 
 

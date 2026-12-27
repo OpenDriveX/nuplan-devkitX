@@ -1297,13 +1297,30 @@ PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
 
+    if (horizon < 0) {
+        PyErr_SetString(PyExc_ValueError, "horizon must be non-negative");
+        return nullptr;
+    }
     ScopedBuffer t_buf, lin_buf, h_buf;
     if (!t_buf.acquire(times_obj) || !lin_buf.acquire(linear_obj) || !h_buf.acquire(hdgs_obj)) {
+        return nullptr;
+    }
+    if (t_buf.view.ndim != 1 || t_buf.view.itemsize != sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError, "times must be contiguous int64[K]");
         return nullptr;
     }
     const Py_ssize_t k_len = t_buf.view.shape[0];
     if (k_len < 2) {
         PyErr_SetString(PyExc_ValueError, "trajectory must have at least 2 states");
+        return nullptr;
+    }
+    if (lin_buf.view.ndim != 2 || lin_buf.view.shape[0] != k_len || lin_buf.view.shape[1] != 8 ||
+        lin_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "linear must be contiguous float64[K, 8]");
+        return nullptr;
+    }
+    if (h_buf.view.ndim != 1 || h_buf.view.shape[0] != k_len || h_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "headings must be contiguous float64[K]");
         return nullptr;
     }
     const auto* t_us = static_cast<const int64_t*>(t_buf.view.buf);
@@ -1702,13 +1719,30 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
 
+    if (horizon < 0) {
+        PyErr_SetString(PyExc_ValueError, "horizon must be non-negative");
+        return nullptr;
+    }
     ScopedBuffer t_buf, lin_buf, h_buf;
     if (!t_buf.acquire(times_obj) || !lin_buf.acquire(linear_obj) || !h_buf.acquire(hdgs_obj)) {
+        return nullptr;
+    }
+    if (t_buf.view.ndim != 1 || t_buf.view.itemsize != sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError, "times must be contiguous int64[K]");
         return nullptr;
     }
     const Py_ssize_t k_len = t_buf.view.shape[0];
     if (k_len < 2) {
         PyErr_SetString(PyExc_ValueError, "trajectory must have at least 2 states");
+        return nullptr;
+    }
+    if (lin_buf.view.ndim != 2 || lin_buf.view.shape[0] != k_len || lin_buf.view.shape[1] != 8 ||
+        lin_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "linear must be contiguous float64[K, 8]");
+        return nullptr;
+    }
+    if (h_buf.view.ndim != 1 || h_buf.view.shape[0] != k_len || h_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "headings must be contiguous float64[K]");
         return nullptr;
     }
     const auto* t_us = static_cast<const int64_t*>(t_buf.view.buf);
@@ -1748,7 +1782,7 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
     const int64_t start_us = t_us[0];
     const int64_t end_us = t_us[k_len - 1];
     const int64_t span_us = end_us - start_us;
-    if (!(dt > 0.0) || span_us <= 0) {
+    if (!std::isfinite(dt) || !(dt > 0.0) || span_us <= 0 || dt > 9e12) {
         PyErr_SetString(PyExc_ValueError, "Invalid trajectory time span or discretization_time");
         return nullptr;
     }

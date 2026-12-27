@@ -241,6 +241,9 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
     const auto* uy = static_cast<const double*>(uy_buf.view.buf);
     const auto* entry_hw = static_cast<const double*>(hw_buf.view.buf);
 
+    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
+    const double min_seg_len2 = min_seg_len * min_seg_len;
+    bool q_has_tiny_seg = false;
     double q_minx = q_pts[0], q_maxx = q_pts[0];
     double q_miny = q_pts[1], q_maxy = q_pts[1];
     for (Py_ssize_t j = 1; j < m; ++j) {
@@ -250,8 +253,14 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
         if (x > q_maxx) q_maxx = x;
         if (y < q_miny) q_miny = y;
         if (y > q_maxy) q_maxy = y;
+        const double dx = x - q_pts[2 * (j - 1)];
+        const double dy = y - q_pts[2 * (j - 1) + 1];
+        const double len2 = dx * dx + dy * dy;
+        if (len2 > 0.0 && len2 <= min_seg_len2) {
+            q_has_tiny_seg = true;
+        }
     }
-    const double q_pad = q_half_w + eps;
+    const double q_pad = q_has_tiny_seg ? (2.0 * q_half_w + eps) : (q_half_w + eps);
     q_minx -= q_pad;
     q_miny -= q_pad;
     q_maxx += q_pad;
@@ -263,7 +272,6 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
     std::vector<BlockAABB> q_blocks;
     bool q_blocks_built = false;
     bool q_has_nondeg = false;
-    bool q_has_tiny_seg = false;
     Py_ssize_t q_first_seg = -1;
     Py_ssize_t q_last_seg = -1;
 
@@ -306,6 +314,12 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
         }
         const double* b = aabbs + 4 * i;
         if (b[2] < q_minx || b[0] > q_maxx || b[3] < q_miny || b[1] > q_maxy) {
+            continue;
+        }
+        if (q_has_tiny_seg) [[unlikely]] {
+            // GEOS SIMPLIFY_FACTOR=0.01 may drop short segments and shift flat-cap/offset edges
+            // outside S/U; defer all AABB-overlapping candidates to exact GEOS.
+            push_hit(i, b, 1);
             continue;
         }
         const uint8_t kind = kinds[i];
@@ -358,6 +372,24 @@ PyObject* py_corridor_prefilter_obb(PyObject* /*self*/, PyObject* args) {
         }
         const auto* p_pts = static_cast<const double*>(p_buf.view.buf);
         const Py_ssize_t k = p_buf.view.shape[0];
+        bool p_has_short_seg = false;
+        if (k >= 3 && entry_hw[i] > 0.0) {
+            const double p_min = std::max(1e-12, 0.011 * entry_hw[i]);
+            const double p_min2 = p_min * p_min;
+            for (Py_ssize_t j = 0; j < k - 1; ++j) {
+                const double pdx = p_pts[2 * j + 2] - p_pts[2 * j];
+                const double pdy = p_pts[2 * j + 3] - p_pts[2 * j + 1];
+                const double plen2 = pdx * pdx + pdy * pdy;
+                if (plen2 > 0.0 && plen2 <= p_min2) {
+                    p_has_short_seg = true;
+                    break;
+                }
+            }
+        }
+        if (p_has_short_seg) [[unlikely]] {
+            push_hit(i, b, 1);
+            continue;
+        }
         const uint8_t p_status = classify_polyline_vs_q(
             p_pts, k, entry_hw[i], q_pts, m, q_half_w, eps, inner_eps, q_blocks, q_has_nondeg);
         if (p_status > status) {
@@ -464,6 +496,9 @@ PyObject* corridor_query_nearest_geos_impl(
     const auto* uy = static_cast<const double*>(uy_buf.view.buf);
     const auto* entry_hw = static_cast<const double*>(hw_buf.view.buf);
 
+    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
+    const double min_seg_len2 = min_seg_len * min_seg_len;
+    bool q_has_tiny_seg = false;
     double q_minx = q_pts[0], q_maxx = q_pts[0];
     double q_miny = q_pts[1], q_maxy = q_pts[1];
     for (Py_ssize_t j = 1; j < m; ++j) {
@@ -473,6 +508,15 @@ PyObject* corridor_query_nearest_geos_impl(
         if (x > q_maxx) q_maxx = x;
         if (y < q_miny) q_miny = y;
         if (y > q_maxy) q_maxy = y;
+        const double dx = x - q_pts[2 * (j - 1)];
+        const double dy = y - q_pts[2 * (j - 1) + 1];
+        const double len2 = dx * dx + dy * dy;
+        if (len2 > 0.0 && len2 <= min_seg_len2) {
+            q_has_tiny_seg = true;
+        }
+    }
+    if (q_has_tiny_seg) [[unlikely]] {
+        return Py_BuildValue("(On)", g_geos.str_tie_tag, static_cast<Py_ssize_t>(0));
     }
     const double q_pad = q_half_w + eps;
     q_minx -= q_pad;
@@ -486,7 +530,6 @@ PyObject* corridor_query_nearest_geos_impl(
     std::vector<BlockAABB> q_blocks;
     bool q_blocks_built = false;
     bool q_has_nondeg = false;
-    bool q_has_tiny_seg = false;
     Py_ssize_t q_first_seg = -1;
     Py_ssize_t q_last_seg = -1;
 
@@ -1053,6 +1096,9 @@ PlannerQueryRaw planner_corridor_query_raw(
         : OBB2D{};
     const double ego_aabb[4] = {ego_out.minx, ego_out.miny, ego_out.maxx, ego_out.maxy};
 
+    const double min_seg_len = (m >= 3 && q_half_w > 0.0) ? std::max(1e-12, 0.011 * q_half_w) : 1e-12;
+    const double min_seg_len2 = min_seg_len * min_seg_len;
+    bool q_has_tiny_seg = false;
     double q_minx = q_pts[0], q_maxx = q_pts[0];
     double q_miny = q_pts[1], q_maxy = q_pts[1];
     for (Py_ssize_t j = 1; j < m; ++j) {
@@ -1062,6 +1108,16 @@ PlannerQueryRaw planner_corridor_query_raw(
         if (x > q_maxx) q_maxx = x;
         if (y < q_miny) q_miny = y;
         if (y > q_maxy) q_maxy = y;
+        const double dx = x - q_pts[2 * (j - 1)];
+        const double dy = y - q_pts[2 * (j - 1) + 1];
+        const double len2 = dx * dx + dy * dy;
+        if (len2 > 0.0 && len2 <= min_seg_len2) {
+            q_has_tiny_seg = true;
+        }
+    }
+    if (q_has_tiny_seg) [[unlikely]] {
+        out.kind = PlannerQueryRaw::kTie;
+        return out;
     }
     q_minx -= q_pad_sq;
     q_miny -= q_pad_sq;
@@ -1077,7 +1133,6 @@ PlannerQueryRaw planner_corridor_query_raw(
     q_blocks.clear();
     bool q_blocks_built = false;
     bool q_has_nondeg = false;
-    bool q_has_tiny_seg = false;
     Py_ssize_t first_seg = -1;
     Py_ssize_t last_seg = -1;
     bool is_closed = false;

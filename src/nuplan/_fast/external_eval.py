@@ -1032,6 +1032,10 @@ def _write_standalone_external_pickles(
     for tbl in tables_by_metric.values():
         col_names = tbl.column_names
         py_cols = [tbl.column(c).to_pylist() for c in col_names]
+        # Pre-index *_stat_type column indices so column order never causes silent drops.
+        stat_type_idx = {
+            c[: -len("_stat_type")]: idx for idx, c in enumerate(col_names) if c.endswith("_stat_type")
+        }
         for i in range(n):
             rec: Dict[str, Any] = {}
             for cname, cvals in zip(col_names, py_cols):
@@ -1042,7 +1046,8 @@ def _write_standalone_external_pickles(
                 else:
                     if cname.endswith(("_stat_unit", "_stat_value")):
                         base = cname.rsplit("_stat_", 1)[0]
-                        if f"{base}_stat_type" not in rec:
+                        st_idx = stat_type_idx.get(base)
+                        if st_idx is None or py_cols[st_idx][i] is None:
                             continue
                     rec[cname] = [v]
             per_scen[i].append(rec)
@@ -1099,6 +1104,8 @@ def _execute_fork_cow_batches(
     static-map teardown TLB shootdowns on child exit.
     """
     n_batches = len(batches)
+    if n_batches == 0:
+        return []
     n_w = max(1, min(int(pool_workers), n_batches))
     try:
         sys.stdout.flush()
@@ -1121,6 +1128,10 @@ def _execute_fork_cow_batches(
             p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             pid = os.fork()
             if pid == 0:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
                 try:
                     p_sock.close()
                 except OSError:

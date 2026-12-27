@@ -831,10 +831,10 @@ inline double advance_const_accel(
         return p.da_raw_dt(xt, vt, a_const, gap_clamped);
     };
 
-    double cands[20];
+    double cands[24];
     int n_cands = 0;
     auto push_cand = [&](double tc) noexcept {
-        if (std::isfinite(tc) && tc > 0.0 && tc < h && n_cands < 19) {
+        if (std::isfinite(tc) && tc > 0.0 && tc < h && n_cands < 23) {
             cands[n_cands++] = tc;
         }
     };
@@ -854,6 +854,29 @@ inline double advance_const_accel(
             const double sd = std::sqrt(disc_v);
             push_cand(((-b_v - sd) / (2.0 * g) - v) / a_const);
             push_cand(((-b_v + sd) / (2.0 * g) - v) / a_const);
+        }
+        // When gap_clamped == true, a_raw(v) is a quartic in v whose cubic derivative da_raw/dv
+        // can change sign twice within a single sub-interval. Adding the exact real roots of the
+        // quadratic inflection equation d^2 a_raw / dv^2 == 0 splits da_raw/dv into strictly
+        // monotone pieces, guaranteeing at most one sign change per sub-interval.
+        if (gap_clamped && p.s0 > 0.0) {
+            const double inv_s0 = 1.0 / p.s0;
+            const double inv_s02 = inv_s0 * inv_s0;
+            const double inv_tv2 = p.inv_tv * p.inv_tv;
+            const double a4 = inv_tv2 * inv_tv2 + g * g * inv_s02;
+            const double a3 = 2.0 * g * b_v * inv_s02;
+            const double a2 = (b_v * b_v + 2.0 * g * p.s0) * inv_s02;
+            const double qa = 6.0 * a4;
+            const double qb = 1.5 * a3;
+            const double qc = a2;
+            const double disc_inf = qb * qb - qa * qc;
+            if (qa > 0.0 && disc_inf >= 0.0) {
+                const double sd_inf = std::sqrt(disc_inf);
+                const double v_inf1 = (-qb - sd_inf) / qa;
+                const double v_inf2 = (-qb + sd_inf) / qa;
+                push_cand((v_inf1 - v) / a_const);
+                push_cand((v_inf2 - v) / a_const);
+            }
         }
     }
     // Analytical critical points of s*(tau) / s_alpha(tau) when gap is unclamped (exact quadratic!)
@@ -1645,6 +1668,11 @@ PyObject* py_simple_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) 
         return nullptr;
     }
 
+    if (n_steps < 0) {
+        PyErr_SetString(PyExc_ValueError, "n_steps must be non-negative");
+        return nullptr;
+    }
+
     ScopedBuffer t_buf, l_buf, h_buf, c_buf, ang_buf;
     if (!t_buf.acquire(times_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) ||
         !l_buf.acquire(linear_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) ||
@@ -1652,15 +1680,38 @@ PyObject* py_simple_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) 
         !c_buf.acquire(centers_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
         return nullptr;
     }
+    const Py_ssize_t n_tot = n_steps + 1;
+    if (t_buf.view.ndim != 1 || t_buf.view.shape[0] < n_tot || t_buf.view.itemsize != sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError, "times_out must be contiguous int64[>= n_steps+1]");
+        return nullptr;
+    }
+    if (l_buf.view.ndim != 2 || l_buf.view.shape[0] < n_tot || l_buf.view.shape[1] != 8 ||
+        l_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "linear_out must be contiguous float64[>= n_steps+1, 8]");
+        return nullptr;
+    }
+    if (h_buf.view.ndim != 1 || h_buf.view.shape[0] < n_tot || h_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "headings_out must be contiguous float64[>= n_steps+1]");
+        return nullptr;
+    }
+    if (c_buf.view.ndim != 2 || c_buf.view.shape[0] < n_tot || c_buf.view.shape[1] != 2 ||
+        c_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "centers_out must be contiguous float64[>= n_steps+1, 2]");
+        return nullptr;
+    }
     double* ang_st = nullptr;
     if (ang_states_obj != nullptr && ang_states_obj != Py_None) {
         if (!ang_buf.acquire(ang_states_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
             return nullptr;
         }
+        if (ang_buf.view.ndim != 2 || ang_buf.view.shape[0] < n_tot || ang_buf.view.shape[1] != 3 ||
+            ang_buf.view.itemsize != sizeof(double)) {
+            PyErr_SetString(PyExc_ValueError, "ang_states_out must be contiguous float64[>= n_steps+1, 3]");
+            return nullptr;
+        }
         ang_st = static_cast<double*>(ang_buf.view.buf);
     }
 
-    const Py_ssize_t n_tot = n_steps + 1;
     auto* times_us = static_cast<int64_t*>(t_buf.view.buf);
     auto* lin = static_cast<double*>(l_buf.view.buf);
     auto* hdgs = static_cast<double*>(h_buf.view.buf);

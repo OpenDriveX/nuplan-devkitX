@@ -4,6 +4,8 @@
 #include <nanobind/nanobind.h>
 
 #include <cstring>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace nb = nanobind;
@@ -327,9 +329,16 @@ bool re_parent_box_py(
         return false;
     }
 
+    // Phase 1: Validate all reachable nodes & detect cycles BEFORE mutating any `_parent`
+    // or `_flags_cache` so mixed containers or cycles return false with zero partial mutation.
     std::vector<PyObject*> stack;
     stack.reserve(64);
     stack.push_back(root);
+    std::unordered_set<PyObject*> visited;
+    visited.reserve(64);
+    visited.insert(root);
+    std::vector<std::pair<PyObject*, PyObject*>> updates;
+    updates.reserve(64);
 
     while (!stack.empty()) {
         PyObject* cur = stack.back();
@@ -351,19 +360,12 @@ bool re_parent_box_py(
                 if (val == Py_None) continue;
                 PyTypeObject* vt = Py_TYPE(val);
                 if (vt == any_tp) {
-                    PyObject* vd = PyObject_GenericGetDict(val, nullptr);
-                    if (!vd) throw nb::python_error();
-                    const int err = PyDict_SetItem(vd, g_oc_keys.k_parent, cur) |
-                                    PyDict_SetItem(vd, g_oc_keys.k_flags_cache, Py_None);
-                    Py_DECREF(vd);
-                    if (err != 0) throw nb::python_error();
+                    updates.emplace_back(val, cur);
                 } else if (vt == dict_tp || vt == list_tp) {
-                    PyObject* vd = PyObject_GenericGetDict(val, nullptr);
-                    if (!vd) throw nb::python_error();
-                    const int err = PyDict_SetItem(vd, g_oc_keys.k_parent, cur) |
-                                    PyDict_SetItem(vd, g_oc_keys.k_flags_cache, Py_None);
-                    Py_DECREF(vd);
-                    if (err != 0) throw nb::python_error();
+                    if (!visited.insert(val).second) {
+                        return false;  // cycle or shared container: defer to Python
+                    }
+                    updates.emplace_back(val, cur);
                     stack.push_back(val);
                 } else {
                     return false;
@@ -377,25 +379,28 @@ bool re_parent_box_py(
                 if (item == Py_None) continue;
                 PyTypeObject* it = Py_TYPE(item);
                 if (it == any_tp) {
-                    PyObject* idict = PyObject_GenericGetDict(item, nullptr);
-                    if (!idict) throw nb::python_error();
-                    const int err = PyDict_SetItem(idict, g_oc_keys.k_parent, cur) |
-                                    PyDict_SetItem(idict, g_oc_keys.k_flags_cache, Py_None);
-                    Py_DECREF(idict);
-                    if (err != 0) throw nb::python_error();
+                    updates.emplace_back(item, cur);
                 } else if (it == dict_tp || it == list_tp) {
-                    PyObject* idict = PyObject_GenericGetDict(item, nullptr);
-                    if (!idict) throw nb::python_error();
-                    const int err = PyDict_SetItem(idict, g_oc_keys.k_parent, cur) |
-                                    PyDict_SetItem(idict, g_oc_keys.k_flags_cache, Py_None);
-                    Py_DECREF(idict);
-                    if (err != 0) throw nb::python_error();
+                    if (!visited.insert(item).second) {
+                        return false;  // cycle or shared container: defer to Python
+                    }
+                    updates.emplace_back(item, cur);
                     stack.push_back(item);
                 } else {
                     return false;
                 }
             }
         }
+    }
+
+    // Phase 2: All nodes validated; apply `_parent` and `_flags_cache` updates atomically.
+    for (const auto& [child, parent] : updates) {
+        PyObject* vd = PyObject_GenericGetDict(child, nullptr);
+        if (!vd) throw nb::python_error();
+        const int err = PyDict_SetItem(vd, g_oc_keys.k_parent, parent) |
+                        PyDict_SetItem(vd, g_oc_keys.k_flags_cache, Py_None);
+        Py_DECREF(vd);
+        if (err != 0) throw nb::python_error();
     }
     return true;
 }

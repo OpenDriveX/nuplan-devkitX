@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nb = nanobind;
@@ -992,12 +993,13 @@ bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads, bool prel
     const int n_thr = std::max(1, num_threads);
     const size_t n_maps = unique_paths.size();
     std::vector<std::shared_ptr<const NativeCityMap>> loaded(n_maps);
+    std::vector<uint8_t> feat_ok(n_maps, 1U);
     {
         nb::gil_scoped_release release;
         if (n_maps == 1) {
             loaded[0] = get_or_load_native_city_map(unique_paths[0], n_thr);
             if (loaded[0] && preload_features) {
-                (void)loaded[0]->ensure_feature_layers(n_thr);
+                feat_ok[0] = (loaded[0]->ensure_feature_layers(n_thr) != nullptr) ? 1U : 0U;
             }
         } else {
             // Allocate threads proportionally to GPKG file size so huge maps (e.g. Las Vegas)
@@ -1036,15 +1038,15 @@ bool preload_native_city_maps_py(nb::list gpkg_paths, int num_threads, bool prel
                 ths.emplace_back([&, mi, mt]() {
                     loaded[mi] = get_or_load_native_city_map(unique_paths[mi], mt);
                     if (loaded[mi] && preload_features) {
-                        (void)loaded[mi]->ensure_feature_layers(mt);
+                        feat_ok[mi] = (loaded[mi]->ensure_feature_layers(mt) != nullptr) ? 1U : 0U;
                     }
                 });
             }
             for (auto& th : ths) th.join();
         }
     }
-    for (const auto& m : loaded) {
-        if (!m) return false;
+    for (size_t mi = 0; mi < n_maps; ++mi) {
+        if (!loaded[mi] || !feat_ok[mi]) return false;
     }
     return true;
 }
@@ -1178,10 +1180,11 @@ public:
         const NativeTlEntry* tl_ptr = nullptr;
         (void)get_native_external_slot_view(slots[idx], db, step, n_sim, done, ego0, obs_ptr, n_obs, tl_ptr, n_tl);
 
-        // Degenerate 1-frame scenario with active metrics: defer to upstream Python MetricsEngine for identical behavior.
-        if (n_sim == 0 && mcfg.compute_metrics) {
+        // Degenerate <=3-frame scenario with active metrics (n_frames <= SavGol poly_order=3):
+        // defer to upstream Python MetricsEngine for identical exception/metric behavior.
+        if (n_sim < 3 && mcfg.compute_metrics) {
             slots[idx].reset();
-            return nb::make_tuple(false, nb::str("Zero-step scenario with metrics"), nb::none(), nb::none(), 0, nb::none(), 0, nb::none(), nb::none(), nb::none());
+            return nb::make_tuple(false, nb::str("Short scenario (<=3 frames) with metrics"), nb::none(), nb::none(), 0, nb::none(), 0, nb::none(), nb::none(), nb::none());
         }
 
         PyObject* py_ego0 = make_py_ego_state(ego0, sp.vehicle, py_vp.ptr(), math_exact);
@@ -1453,14 +1456,25 @@ public:
         if (!mcfg.compute_metrics) return nb::none();
         const size_t m = nb::len(indices_list);
         if (m == 0) return nb::none();
-        std::vector<NativeScenarioMetricsOut> sub;
-        sub.reserve(m);
+        std::vector<size_t> idxs;
+        idxs.reserve(m);
+        std::unordered_set<size_t> seen_idxs;
+        seen_idxs.reserve(m * 2 + 1);
         for (size_t i = 0; i < m; ++i) {
             const size_t idx = nb::cast<size_t>(indices_list[i]);
             if (idx >= metrics_out.size() || !metrics_out[idx].success) {
-                throw std::runtime_error("Cannot pack metrics for incomplete/failed scenario");
+                throw std::runtime_error("Cannot pack metrics for incomplete/failed or already-packed scenario");
             }
+            if (!seen_idxs.insert(idx).second) {
+                throw std::runtime_error("Duplicate scenario index in pack_metrics");
+            }
+            idxs.push_back(idx);
+        }
+        std::vector<NativeScenarioMetricsOut> sub;
+        sub.reserve(m);
+        for (size_t idx : idxs) {
             sub.push_back(std::move(metrics_out[idx]));
+            metrics_out[idx].success = false;
         }
         return pack_native_metrics_dict_py(sub, mcfg);
     }

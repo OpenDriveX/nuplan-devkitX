@@ -87,14 +87,47 @@ inline double cell_f64(const SqliteCellVal& c) noexcept {
 
 inline int64_t cell_i64(const SqliteCellVal& c) noexcept {
     if (c.kind == SqliteCellVal::Kind::Int) return c.i;
-    if (c.kind == SqliteCellVal::Kind::Float) return static_cast<int64_t>(c.d);
+    if (c.kind == SqliteCellVal::Kind::Float) {
+        if (!std::isfinite(c.d)) return 0;
+        if (c.d >= 9223372036854775808.0) return std::numeric_limits<int64_t>::max();
+        if (c.d <= -9223372036854775808.0) return std::numeric_limits<int64_t>::min();
+        return static_cast<int64_t>(c.d);
+    }
     if (c.kind == SqliteCellVal::Kind::Text && c.len > 0) {
-        int64_t v = 0;
+        // Match sqlite3_column_int64 TEXT->INTEGER conversion: skip leading ASCII whitespace,
+        // optional '+'/'-', parse leading decimal digits up to first non-digit (including '.'),
+        // clamping cleanly on overflow without signed-overflow UB.
         const char* s = reinterpret_cast<const char*>(c.ptr);
-        for (size_t i = 0; i < c.len; ++i) {
-            if (s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i] - '0');
+        size_t i = 0;
+        while (i < c.len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f')) {
+            ++i;
         }
-        return v;
+        bool neg = false;
+        if (i < c.len && (s[i] == '+' || s[i] == '-')) {
+            neg = (s[i] == '-');
+            ++i;
+        }
+        uint64_t acc = 0;
+        const uint64_t limit = neg ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+                                   : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        bool overflow = false;
+        while (i < c.len && s[i] >= '0' && s[i] <= '9') {
+            const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+            if (acc > (limit - d) / 10ULL) {
+                overflow = true;
+                break;
+            }
+            acc = acc * 10ULL + d;
+            ++i;
+        }
+        if (overflow) {
+            return neg ? std::numeric_limits<int64_t>::min() : std::numeric_limits<int64_t>::max();
+        }
+        if (neg) {
+            if (acc == limit) return std::numeric_limits<int64_t>::min();
+            return -static_cast<int64_t>(acc);
+        }
+        return static_cast<int64_t>(acc);
     }
     return 0;
 }
@@ -119,6 +152,15 @@ inline double compute_ego_yaw(double qw, double qx, double qy, double qz, bool m
         const DD num = DD(2.0) * (dd_two_prod(qw, qz) + dd_two_prod(qx, qy));
         const DD den = (dd_two_prod(qw, qw) + dd_two_prod(qx, qx)) - (dd_two_prod(qy, qy) + dd_two_prod(qz, qz));
         return std::atan2(num.hi, den.hi);
+    }
+    const double m = std::max({std::fabs(qw), std::fabs(qx), std::fabs(qy), std::fabs(qz)});
+    if (std::isfinite(m) && (m > 1e150 || (m > 0.0 && m < 1e-150))) [[unlikely]] {
+        int exp = 0;
+        (void)std::frexp(m, &exp);
+        qw = std::ldexp(qw, -exp);
+        qx = std::ldexp(qx, -exp);
+        qy = std::ldexp(qy, -exp);
+        qz = std::ldexp(qz, -exp);
     }
     const double n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
     if (n > 0.0) {
@@ -272,6 +314,14 @@ bool load_native_db_group_mmap(
     const auto* t_box = mdb.find_table("lidar_box");
     const auto* t_tl = mdb.find_table("traffic_light_status");
     if (!t_lidar || !t_lp || !t_ep || !t_scene || !t_cat || !t_track || !t_box || !t_tl) {
+        return false;
+    }
+    // Tables with DEFAULT or GENERATED columns (e.g., ALTER TABLE ADD COLUMN ... DEFAULT ...)
+    // require SQLite3 record evaluation so older short rows receive their non-NULL defaults.
+    if (t_lidar->has_defaults_or_generated || t_lp->has_defaults_or_generated ||
+        t_ep->has_defaults_or_generated || t_scene->has_defaults_or_generated ||
+        t_cat->has_defaults_or_generated || t_track->has_defaults_or_generated ||
+        t_box->has_defaults_or_generated || t_tl->has_defaults_or_generated) {
         return false;
     }
 
@@ -445,6 +495,11 @@ bool load_native_db_group_mmap(
                             cur_rid = prev_rid;
                             cur = prev_r;
                         }
+                        if (lp_fast_ok && hops < extra_past_hops) {
+                            // Broken or short prev_token chain: fall back to full lidar_pc scan.
+                            lp_fast_ok = false;
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -478,6 +533,10 @@ bool load_native_db_group_mmap(
                         cur_rid = prev_rid;
                         cur = prev_r;
                     }
+                    if (lp_fast_ok && (cur.entry.timestamp >= start_ts || past_rem > 0)) {
+                        // prev_token chain ended before covering past window: fall back to full scan.
+                        lp_fast_ok = false;
+                    }
                 }
                 if (!lp_fast_ok) break;
                 // Walk forward via next_token until timestamp > end_ts (safety cap 4096 hops)
@@ -500,6 +559,10 @@ bool load_native_db_group_mmap(
                         record_lp(next_r.entry);
                         cur_rid = next_rid;
                         cur = next_r;
+                    }
+                    if (lp_fast_ok && cur.entry.timestamp <= end_ts) {
+                        // next_token chain ended before covering future window: fall back to full scan.
+                        lp_fast_ok = false;
                     }
                 }
             }

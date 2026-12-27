@@ -52,15 +52,24 @@ DEFAULT_SET123_HEX_PALETTE: Tuple[str, ...] = (
 _DECIMAL_PLACES = 2
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
 def _hex_to_rgb01(hex_color: str) -> Tuple[float, float, float]:
     h = hex_color.lstrip("#")
-    if len(h) != 6:
+    if len(h) == 6 and all(ch in _HEX_CHARS for ch in h):
+        return (
+            int(h[0:2], 16) / 255.0,
+            int(h[2:4], 16) / 255.0,
+            int(h[4:6], 16) / 255.0,
+        )
+    try:
+        import matplotlib.colors as mcolors
+
+        r, g, b = mcolors.to_rgb(hex_color)
+        return (float(r), float(g), float(b))
+    except Exception:
         return (0.216, 0.494, 0.722)
-    return (
-        int(h[0:2], 16) / 255.0,
-        int(h[2:4], 16) / 255.0,
-        int(h[4:6], 16) / 255.0,
-    )
 
 
 def _pdf_escape(text: str) -> str:
@@ -92,8 +101,34 @@ def _is_valid_text(val: Any) -> Optional[str]:
     return s
 
 
-def _read_metric_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[str, Tuple[str, np.ndarray]]]]]:
-    """Read ONLY scalar stat columns from a metric parquet via PyArrow (skips huge time_series columns)."""
+def _coerce_float_scalar(val: Any) -> Optional[float]:
+    if val is None:
+        return math.nan
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float, np.number)):
+        return float(val)
+    s = str(val).strip().lower()
+    if not s or s in ("nan", "none", "null"):
+        return math.nan
+    if s == "true":
+        return 1.0
+    if s == "false":
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _read_metric_parquet_fast_multi(
+    path: Path,
+) -> Optional[List[Tuple[str, Dict[str, Dict[str, Tuple[str, np.ndarray]]]]]]:
+    """Read ONLY scalar stat columns from a metric parquet via PyArrow (skips huge time_series columns).
+
+    Groups rows by ``metric_statistics_name`` so multi-metric parquet files never silently merge
+    unrelated metrics under the first row's name.
+    """
     try:
         schema = pq.read_schema(path)
     except Exception:
@@ -119,43 +154,17 @@ def _read_metric_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[
         return None
 
     metric_names_col = tbl.column("metric_statistics_name").to_pylist()
-    metric_name: Optional[str] = None
-    for mn in metric_names_col:
-        v = _is_valid_text(mn)
-        if v is not None:
-            metric_name = v
-            break
-    if metric_name is None:
-        metric_name = path.stem
-
     planners_raw = tbl.column("planner_name").to_pylist()
-    planner_indices: Dict[str, List[int]] = defaultdict(list)
-    for idx, pn in enumerate(planners_raw):
+    metric_planner_indices: Dict[str, Dict[str, List[int]]] = defaultdict(lambda: defaultdict(list))
+    fallback_mname = path.stem
+    for idx, (mn, pn) in enumerate(zip(metric_names_col, planners_raw)):
         p = _is_valid_text(pn)
-        if p is not None:
-            planner_indices[p].append(idx)
-    if not planner_indices:
+        if p is None:
+            continue
+        m = _is_valid_text(mn) or fallback_mname
+        metric_planner_indices[m][p].append(idx)
+    if not metric_planner_indices:
         return None
-
-    # Pre-extract stat arrays once for the entire table
-    def _coerce_float(val: Any) -> Optional[float]:
-        if val is None:
-            return math.nan
-        if isinstance(val, bool):
-            return 1.0 if val else 0.0
-        if isinstance(val, (int, float, np.number)):
-            return float(val)
-        s = str(val).strip().lower()
-        if not s or s in ("nan", "none", "null"):
-            return math.nan
-        if s == "true":
-            return 1.0
-        if s == "false":
-            return 0.0
-        try:
-            return float(s)
-        except ValueError:
-            return None
 
     stat_arrays: Dict[str, Tuple[np.ndarray, Optional[List[Any]]]] = {}
     for sn in stat_names:
@@ -166,7 +175,7 @@ def _read_metric_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[
             py_vals = col_v.to_pylist()
             parsed_vals: List[float] = []
             for x in py_vals:
-                fx = _coerce_float(x)
+                fx = _coerce_float_scalar(x)
                 if fx is None:
                     return None
                 parsed_vals.append(fx)
@@ -174,30 +183,43 @@ def _read_metric_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[
         inf_mask = np.isinf(arr)
         if np.any(inf_mask):
             arr[inf_mask] = np.nan
-        arr = np.round(arr, _DECIMAL_PLACES)
+        # Normalize -0.0 -> +0.0 after rounding so count-category string keys never split/miss 0.0.
+        arr = np.round(arr, _DECIMAL_PLACES) + 0.0
         ucol = f"{sn}_stat_unit"
         units_list = tbl.column(ucol).to_pylist() if ucol in tbl.column_names else None
         stat_arrays[sn] = (arr, units_list)
 
-    per_planner: Dict[str, Dict[str, Tuple[str, np.ndarray]]] = {}
-    for pname, idxs in planner_indices.items():
-        idx_arr = np.asarray(idxs, dtype=np.intp)
-        sdict: Dict[str, Tuple[str, np.ndarray]] = {}
-        for sn in stat_names:
-            arr, units_list = stat_arrays[sn]
-            pvals = arr[idx_arr]
-            unit = "value"
-            if units_list is not None:
-                for i in idxs:
-                    u = _is_valid_text(units_list[i])
-                    if u is not None:
-                        unit = u
-                        break
-            sdict[sn] = (unit, pvals)
-        if sdict:
-            per_planner[pname] = sdict
+    results: List[Tuple[str, Dict[str, Dict[str, Tuple[str, np.ndarray]]]]] = []
+    for metric_name, planner_indices in metric_planner_indices.items():
+        per_planner: Dict[str, Dict[str, Tuple[str, np.ndarray]]] = {}
+        for pname, idxs in planner_indices.items():
+            idx_arr = np.asarray(idxs, dtype=np.intp)
+            sdict: Dict[str, Tuple[str, np.ndarray]] = {}
+            for sn in stat_names:
+                arr, units_list = stat_arrays[sn]
+                pvals = arr[idx_arr]
+                unit = "value"
+                if units_list is not None:
+                    for i in idxs:
+                        u = _is_valid_text(units_list[i])
+                        if u is not None:
+                            unit = u
+                            break
+                sdict[sn] = (unit, pvals)
+            if sdict:
+                per_planner[pname] = sdict
+        if per_planner:
+            results.append((metric_name, per_planner))
 
-    return (metric_name, per_planner) if per_planner else None
+    return results if results else None
+
+
+def _read_metric_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[str, Tuple[str, np.ndarray]]]]]:
+    """Single-metric convenience wrapper returning ``(metric_name, per_planner)`` or ``None``."""
+    entries = _read_metric_parquet_fast_multi(path)
+    if entries is None or len(entries) != 1:
+        return None
+    return entries[0]
 
 
 def _read_aggregator_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, Dict[str, Tuple[str, np.ndarray]]]]]:
@@ -230,7 +252,11 @@ def _read_aggregator_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, D
         s = _is_valid_text(st)
         if not p or not s:
             continue
-        val = float(sc) if sc is not None else float("nan")
+        val = _coerce_float_scalar(sc)
+        if val is None:
+            return None
+        if math.isinf(val):
+            val = math.nan
         grouped[p]["all"].append(val)
         grouped[p][s].append(val)
 
@@ -240,7 +266,7 @@ def _read_aggregator_parquet_fast(path: Path) -> Optional[Tuple[str, Dict[str, D
     per_planner: Dict[str, Dict[str, Tuple[str, np.ndarray]]] = {}
     for pname, st_map in grouped.items():
         per_planner[pname] = {
-            st_name: ("scores", np.round(np.asarray(vals, dtype=np.float64), _DECIMAL_PLACES))
+            st_name: ("scores", np.round(np.asarray(vals, dtype=np.float64), _DECIMAL_PLACES) + 0.0)
             for st_name, vals in st_map.items()
         }
     return (f"scenario_type_scores_{path.stem}", per_planner)
@@ -424,6 +450,9 @@ def render_metric_summary_fast_pdf(
 
     Returns True on success, False if caller should fall back to Matplotlib.
     """
+    if num_bins <= 0 or n_cols <= 0:
+        return False
+    palette = tuple(color_choices) if color_choices else DEFAULT_SET123_HEX_PALETTE
     # 1. Read metric and aggregator parquet files via column-projected PyArrow
     #    hist_data: {title: [(planner_name, {stat_name: (unit, values_f64)})]}
     hist_data: Dict[str, List[Tuple[str, Dict[str, Tuple[str, np.ndarray]]]]] = defaultdict(list)
@@ -434,7 +463,7 @@ def render_metric_summary_fast_pdf(
         nonlocal color_idx
         c = planner_colors.get(pname)
         if c is None:
-            c = color_choices[color_idx % len(color_choices)]
+            c = palette[color_idx % len(palette)]
             planner_colors[pname] = c
             color_idx += 1
         return c
@@ -460,12 +489,12 @@ def render_metric_summary_fast_pdf(
         for pf in sorted(metric_save_path.rglob("*.parquet")):
             if pf.is_dir():
                 continue
-            parsed = _read_metric_parquet_fast(pf)
-            if parsed is None:
+            parsed_list = _read_metric_parquet_fast_multi(pf)
+            if parsed_list is None:
                 return False
-            mname, per_planner = parsed
-            for pname, sdict in per_planner.items():
-                _add_planner_stats(mname, pname, sdict)
+            for mname, per_planner in parsed_list:
+                for pname, sdict in per_planner.items():
+                    _add_planner_stats(mname, pname, sdict)
 
     if metric_aggregator_save_path.exists():
         for pf in sorted(metric_aggregator_save_path.rglob("*.parquet")):
@@ -507,7 +536,7 @@ def render_metric_summary_fast_pdf(
                 t_edges[sname] = (unit, None)
                 continue
             all_v = np.concatenate(combined_vals[sname]) if combined_vals[sname] else np.empty(0, dtype=np.float64)
-            finite = all_v[~np.isnan(all_v)]
+            finite = all_v[np.isfinite(all_v)] + 0.0
             if unit == "count":
                 uvals = np.unique(finite)
                 t_edges[sname] = (unit, uvals if len(uvals) > 0 else None)
@@ -529,7 +558,7 @@ def render_metric_summary_fast_pdf(
             page_pt = float(fig_in) * 72.0
             subplots: List[Tuple[str, str, Sequence[str], Sequence[float], Optional[Sequence[float]]]] = []
             for sname, (unit, vals) in sdict.items():
-                finite = vals[~np.isnan(vals)]
+                finite = vals[np.isfinite(vals)] + 0.0
                 if unit in ("bool", "boolean"):
                     n_tot = len(finite)
                     n_true = int(np.count_nonzero(finite)) if n_tot > 0 else 0

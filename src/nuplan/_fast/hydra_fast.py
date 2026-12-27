@@ -41,11 +41,13 @@ def fast_has_key(cfg: Any, key: Any) -> bool:
 
 
 def _overrides_need_hydra(overrides: Dict[str, Any]) -> bool:
-    """Return True if any override uses Hydra directives or container/nested-target values."""
+    """Return True if any override uses Hydra directives, interpolations, MISSING, or container values."""
     for k, v in overrides.items():
         if not isinstance(k, str) or k.startswith("_"):
             return True
         if isinstance(v, (dict, list, tuple, DictConfig, ListConfig)):
+            return True
+        if isinstance(v, str) and ("${" in v or v == "???"):
             return True
     return False
 
@@ -306,6 +308,9 @@ def compile_instantiate_plan(
     """
     try:
         interp_roots, has_complex_interp = _scan_interpolations(cfg)
+        if has_complex_interp:
+            # Dynamic resolvers (e.g., ${oc.env:...}, ${now:...}) must be evaluated live per call.
+            return None
         if isinstance(cfg, DictConfig):
             top_mode = str(cfg["_convert_"]).lower() if fast_has_key(cfg, "_convert_") else "none"
             if _has_structured_non_target_dict(cfg, top_mode, exclude_keys=exclude_keys):

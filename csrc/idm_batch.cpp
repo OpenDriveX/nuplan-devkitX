@@ -1419,6 +1419,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             const bool use_view = (pre_ptr != nullptr && pre_ptr->hw == q_hw &&
                                    q_view.build_tail_flat(*pre_ptr, prog, xy, pn, bp_q, q_hw));
             const bool q_gentle_curve = use_view && slice_view_is_gentle(q_view);
+            const bool q_view_geos_unsimplified = use_view && slice_view_geos_unsimplified(q_view);
 
             thread_local std::vector<double> tl_q_abs;
             Py_ssize_t qm = 0;
@@ -1433,7 +1434,7 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
             };
             double qa_minx = 0.0, qa_miny = 0.0, qa_maxx = 0.0, qa_maxy = 0.0;
             if (use_view) {
-                const double q_pad_g = 0.05;
+                const double q_pad_g = (q_gentle_curve && q_view_geos_unsimplified) ? 0.05 : (q_hw * 1.5 + 0.05);
                 qa_minx = q_view.minx - q_pad_g;
                 qa_miny = q_view.miny - q_pad_g;
                 qa_maxx = q_view.maxx + q_pad_g;
@@ -1784,7 +1785,8 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                         if (cand_gs_p != nullptr) {
                             const bool q_hits = geomset_intersects_slice_view(*cand_gs_p, q_view);
                             if (!q_hits) {
-                                if (local_gentle || geomset_dist_slice_view(*cand_gs_p, q_view, 1e-4) >= 1e-4) {
+                                if (q_view_geos_unsimplified &&
+                                    (local_gentle || geomset_dist_slice_view(*cand_gs_p, q_view, 1e-4) >= 1e-4)) {
                                     continue;
                                 }
                             } else if (local_gentle && self_local_gentle && q_view_endcap_safe &&
@@ -1857,7 +1859,8 @@ static PyObject* py_idm_propagate_agents_batch_impl(PyObject* args) {
                                 }
                             }
                         }
-                        if (fast_inter < 0 && use_view) {
+                        if (fast_inter < 0 && use_view && q_view_geos_unsimplified &&
+                            (kind == 0 || (cand_cptr != nullptr && corridor_geos_unsimplified(*cand_cptr)))) {
                             const OBB2D box_out = make_obb(cx_arr[idx], cy_arr[idx], hxi + pad_extra, hyi + pad_extra, ux_arr[idx], uy_arr[idx]);
                             bool near_hit = slice_view_intersects_obb(q_view, box_out);
                             if (!near_hit && kind == 1) {
@@ -3110,14 +3113,16 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                     thread_local std::vector<uint8_t> p_conf_zero;
                     p_conf_zero.clear();
 
+                    const bool p_view_geos_unsimplified = slice_view_geos_unsimplified(q_view);
+                    const bool p_view_endcap_safe = slice_view_endcap_safe(q_view);
                     for (const auto& c : tl_cands) {
                         if (found && !has_tie && c.d_lb > best_d) break;
                         void* cand_g = nullptr;
                         int fast_inter = -1;  // -1=unknown, 0=definite-OUT, 1=definite-IN
                         if (!c.is_poly) {
                             auto& entry = tl_obs[c.idx];
-                            const bool local_gentle = p_gentle_curve ||
-                                slice_view_local_gentle(q_view, entry.obb.minx, entry.obb.miny, entry.obb.maxx, entry.obb.maxy, 1e-3);
+                            const bool local_gentle = p_view_endcap_safe && (p_gentle_curve ||
+                                slice_view_local_gentle(q_view, entry.obb.minx, entry.obb.miny, entry.obb.maxx, entry.obb.maxy, 1e-3));
                             // Pure-C++ analytic fast path for locally gentle curves (ZERO GEOSBuffer/UnaryUnion/Distance!)
                             if (local_gentle) [[likely]] {
                                 if (found && has_tie && best_d == 0.0 && c.d_lb > 0.0) {
@@ -3166,7 +3171,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                     fast_inter = 1;
                                 }
                             }
-                            if (fast_inter < 0 && d_anal > 1e-4) {
+                            if (fast_inter < 0 && d_anal > 1e-4 && p_view_geos_unsimplified) {
                                 ensure_ep_sq();
                                 const OBB2D box_out = make_obb(entry.cx, entry.cy, hxi + seg_pad_p, hyi + seg_pad_p, entry.obb.ux, entry.obb.uy);
                                 if (!slice_view_intersects_obb(q_view, box_out) &&
@@ -3209,8 +3214,8 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                         } else {
                             const auto& entry = tl_polys[c.idx];
                             const auto& gs = *entry.gs_ptr;
-                            const bool local_gentle = p_gentle_curve ||
-                                slice_view_local_gentle(q_view, gs.minx, gs.miny, gs.maxx, gs.maxy, 1e-3);
+                            const bool local_gentle = p_view_endcap_safe && (p_gentle_curve ||
+                                slice_view_local_gentle(q_view, gs.minx, gs.miny, gs.maxx, gs.maxy, 1e-3));
                             // Fast disjoint path: c.d_lb > 1e-4 proves ego_box and gs are strictly separated (>1.1mm)!
                             // Check hits FIRST (~5 ns) before any distance work, and use float64 0-ULP GEOS distance!
                             if (c.d_lb > 1e-4) [[likely]] {
@@ -3218,7 +3223,8 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                     ? geom_path_hits_intersects_slice_view(*entry.hits_ptr, q_view)
                                     : geomset_intersects_slice_view(gs, q_view);
                                 if (!hits) {
-                                    if (local_gentle || geomset_dist_slice_view(gs, q_view, 1e-4) >= 1e-4) {
+                                    if (p_view_geos_unsimplified &&
+                                        (local_gentle || geomset_dist_slice_view(gs, q_view, 1e-4) >= 1e-4)) {
                                         continue;
                                     }
                                 } else if (local_gentle && ensure_ego_corners()) {
@@ -3255,7 +3261,7 @@ static PyObject* py_idm_planner_plan_impl(PyObject* args) {
                                         ? geom_path_hits_intersects_slice_view(*entry.hits_ptr, q_view)
                                         : geomset_intersects_slice_view(gs, q_view));
                                 if (!hits) {
-                                    if (d_anal > 1e-4) {
+                                    if (d_anal > 1e-4 && p_view_geos_unsimplified) {
                                         if (local_gentle || geomset_dist_slice_view(gs, q_view, 1e-4) >= 1e-4) {
                                             continue;
                                         }

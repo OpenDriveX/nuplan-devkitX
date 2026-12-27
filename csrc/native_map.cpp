@@ -718,6 +718,16 @@ void CityUtmProjector::init_for_bounds(
 // ---------------------------------------------------------------------------
 bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
     gpkg_path = path;
+    MapFileIdent id0{};
+    if (!stat_map_ident(path, id0) || id0.has_sidecar) {
+        return false;
+    }
+    gpkg_dev_ = id0.dev;
+    gpkg_ino_ = id0.ino;
+    gpkg_size_ = id0.size;
+    gpkg_mtime_sec_ = id0.mtime_sec;
+    gpkg_mtime_nsec_ = id0.mtime_nsec;
+    has_gpkg_ident_ = true;
     MmapSqliteDb mdb;
     if (!mdb.open(path.c_str())) {
         return false;
@@ -1474,12 +1484,69 @@ bool NativeCityMap::load_from_gpkg(const std::string& path, int num_threads) {
 // walkways, carpark_areas, and extra BVHs).
 // ---------------------------------------------------------------------------
 std::shared_ptr<const NativeFeatureLayers> NativeCityMap::ensure_feature_layers(int num_threads) const {
-    std::call_once(feature_layers_once_, [&]() {
-        MmapSqliteDb mdb;
-        if (!mdb.open(gpkg_path.c_str())) {
-            return;
+    if (feature_layers_ready_.load(std::memory_order_acquire)) {
+        return feature_layers_;
+    }
+    std::lock_guard<std::mutex> lk(feature_layers_mu_);
+    if (feature_layers_ready_.load(std::memory_order_relaxed)) {
+        return feature_layers_;
+    }
+    // Verify file identity still matches load_from_gpkg() (closes TOCTOU file replacement window).
+    if (has_gpkg_ident_) {
+        MapFileIdent cur_id{};
+        if (!stat_map_ident(gpkg_path, cur_id) || cur_id.has_sidecar ||
+            cur_id.dev != gpkg_dev_ || cur_id.ino != gpkg_ino_ || cur_id.size != gpkg_size_ ||
+            cur_id.mtime_sec != gpkg_mtime_sec_ || cur_id.mtime_nsec != gpkg_mtime_nsec_) {
+            return nullptr;
         }
-        auto fl = std::make_shared<NativeFeatureLayers>();
+    }
+    MmapSqliteDb mdb;
+    if (!mdb.open(gpkg_path.c_str())) {
+        return nullptr;
+    }
+    // Verify EPSG:4326 SRS for all feature layers loaded here (boundaries, lane_connectors,
+    // crosswalks, walkways, carpark_areas) so projected-CRS tables are never double-projected.
+    {
+        static constexpr std::array<std::string_view, 5> kFeatureSrsTables = {
+            "boundaries",
+            "lane_connectors",
+            "crosswalks",
+            "walkways",
+            "carpark_areas",
+        };
+        const auto* t_gc = mdb.find_table("gpkg_geometry_columns");
+        if (!t_gc) return nullptr;
+        const int c_tn = t_gc->find_col("table_name");
+        const int c_srs = t_gc->find_col("srs_id");
+        if (c_tn < 0 || c_srs < 0) return nullptr;
+        const int max_c = std::max(c_tn, c_srs);
+        bool bad_srs = false;
+        if (!mdb.scan_table(
+                t_gc->rootpage,
+                [&](int64_t, const SqliteCellVal* cols, int ncols) -> bool {
+                    if (ncols <= max_c || cols[c_tn].kind != SqliteCellVal::Kind::Text) return true;
+                    const std::string_view tname = cols[c_tn].sv();
+                    bool relevant = false;
+                    for (std::string_view k : kFeatureSrsTables) {
+                        if (tname == k) {
+                            relevant = true;
+                            break;
+                        }
+                    }
+                    if (!relevant) return true;
+                    int64_t srs = 0;
+                    if (!cell_to_i64(cols[c_srs], srs) || srs != 4326) {
+                        bad_srs = true;
+                        return false;
+                    }
+                    return true;
+                },
+                max_c) ||
+            bad_srs) {
+            return nullptr;
+        }
+    }
+    auto fl = std::make_shared<NativeFeatureLayers>();
 
         // Zero-copy mmap / overflow-arena blob capture
         std::vector<uint8_t> overflow_arena;
@@ -1823,7 +1890,7 @@ std::shared_ptr<const NativeFeatureLayers> NativeCityMap::ensure_feature_layers(
         }
 
         feature_layers_ = std::move(fl);
-    });
+        feature_layers_ready_.store(true, std::memory_order_release);
     return feature_layers_;
 }
 
@@ -2230,6 +2297,9 @@ double NativeCityMap::poly_distance_to_obb(
         else if (b.maxy < ob_miny) dy = ob_miny - b.maxy;
         return dx * dx + dy * dy;
     };
+    if (max_dist <= 0.0) {
+        return poly_intersects_obb(pref, cx, cy, hx, hy, ux, uy) ? 0.0 : std::numeric_limits<double>::infinity();
+    }
     double best_sq = (max_dist < 1e150) ? (max_dist * max_dist) : std::numeric_limits<double>::infinity();
     if (bbox_dist_sq(pref.bbox) > best_sq) return std::numeric_limits<double>::infinity();
     // Check if any OBB corner is inside polygon (only when OBB overlaps pref.bbox!)

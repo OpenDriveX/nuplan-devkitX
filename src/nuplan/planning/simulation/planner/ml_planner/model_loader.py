@@ -91,8 +91,7 @@ class ModelLoader:
             for builder in self.feature_builders
         }
         features = {name: feature.to_feature_tensor() for name, feature in features.items()}
-        if self.device.type != "cpu":
-            features = {name: feature.to_device(self.device) for name, feature in features.items()}
+        features = {name: feature.to_device(self.device) for name, feature in features.items()}
         features = {name: feature.collate([feature]) for name, feature in features.items()}
         return features
 

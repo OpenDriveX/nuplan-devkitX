@@ -252,16 +252,19 @@ void query_proximal_lcs_rowid_order(
     }
 }
 
-// Branch-and-bound nearest item in a NativeBvh for polygons (or lines)
-template <typename DistFn>
+// Branch-and-bound nearest item in a NativeBvh for polygons (or lines), breaking distance
+// ties (including d == 0.0 on shared boundaries) by smallest tie_key (gpkg_rowid / row order)
+// to match GeoDataFrame `.idxmin()`.
+template <typename DistFn, typename TieKeyFn>
 std::pair<int32_t, double> bvh_nearest_item(
-    const NativeBvh& bvh, double x, double y, DistFn&& dist_fn) noexcept {
+    const NativeBvh& bvh, double x, double y, DistFn&& dist_fn, TieKeyFn&& tie_key_fn) noexcept {
     if (bvh.nodes.empty() || !std::isfinite(x) || !std::isfinite(y)) {
         return {-1, std::numeric_limits<double>::infinity()};
     }
     double best_d = std::numeric_limits<double>::infinity();
     double best_sq = std::numeric_limits<double>::infinity();
     int32_t best_idx = -1;
+    int64_t best_key = std::numeric_limits<int64_t>::max();
     struct Entry {
         int32_t node;
         double d2;
@@ -271,7 +274,7 @@ std::pair<int32_t, double> bvh_nearest_item(
     stack[sp++] = {0, bvh.nodes[0].bbox.dist_sq_to_pt(x, y)};
     while (sp > 0) {
         const Entry e = stack[--sp];
-        if (e.d2 >= best_sq) continue;
+        if (e.d2 > best_sq) continue;
         const auto& n = bvh.nodes[static_cast<size_t>(e.node)];
         if (n.left < 0) {
             const uint32_t start = static_cast<uint32_t>(-(n.left + 1));
@@ -283,18 +286,24 @@ std::pair<int32_t, double> bvh_nearest_item(
                     best_d = d;
                     best_sq = d * d;
                     best_idx = static_cast<int32_t>(idx);
-                    if (best_d == 0.0) return {best_idx, 0.0};
+                    best_key = tie_key_fn(idx);
+                } else if (d == best_d && best_idx >= 0) {
+                    const int64_t k = tie_key_fn(idx);
+                    if (k < best_key || (k == best_key && static_cast<int32_t>(idx) < best_idx)) {
+                        best_idx = static_cast<int32_t>(idx);
+                        best_key = k;
+                    }
                 }
             }
         } else {
             const double dl = bvh.nodes[static_cast<size_t>(n.left)].bbox.dist_sq_to_pt(x, y);
             const double dr = bvh.nodes[static_cast<size_t>(n.right)].bbox.dist_sq_to_pt(x, y);
             if (dl < dr) {
-                if (dr < best_sq) stack[sp++] = {n.right, dr};
-                if (dl < best_sq) stack[sp++] = {n.left, dl};
+                if (dr <= best_sq) stack[sp++] = {n.right, dr};
+                if (dl <= best_sq) stack[sp++] = {n.left, dl};
             } else {
-                if (dl < best_sq) stack[sp++] = {n.left, dl};
-                if (dr < best_sq) stack[sp++] = {n.right, dr};
+                if (dl <= best_sq) stack[sp++] = {n.left, dl};
+                if (dr <= best_sq) stack[sp++] = {n.right, dr};
             }
         }
     }
@@ -384,12 +393,15 @@ bool lookup_poly_by_fid(
 struct TrackKey128 {
     uint64_t lo;
     uint64_t hi;
-    bool operator==(const TrackKey128& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    uint8_t nbytes;
+    bool operator==(const TrackKey128& o) const noexcept {
+        return lo == o.lo && hi == o.hi && nbytes == o.nbytes;
+    }
 };
 
 struct TrackKey128Hash {
     size_t operator()(const TrackKey128& k) const noexcept {
-        uint64_t x = k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL);
+        uint64_t x = k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(k.nbytes) * 0x517cc1b727220a95ULL);
         x ^= x >> 30;
         x *= 0xbf58476d1ce4e5b9ULL;
         x ^= x >> 27;
@@ -510,7 +522,7 @@ nb::tuple extract_agents_features_from_views_py(
                 const auto& ob = last_frame.objs[k];
                 if (static_cast<uint8_t>(ob.type) != want_t) continue;
                 const uint32_t row = static_cast<uint32_t>(cur_state.size());
-                id_to_row[TrackKey128{ob.track_lo, ob.track_hi}] = row;
+                id_to_row[TrackKey128{ob.track_lo, ob.track_hi, ob.track_nbytes}] = row;
                 cur_state.push_back(AgentStateF64{
                     ob.cx, ob.cy, ob.yaw, ob.vx, ob.vy, ob.width, ob.length});
             }
@@ -534,7 +546,7 @@ nb::tuple extract_agents_features_from_views_py(
                     for (size_t k = 0; k < fr.count; ++k) {
                         const auto& ob = fr.objs[k];
                         if (static_cast<uint8_t>(ob.type) != want_t) continue;
-                        auto it = id_to_row.find(TrackKey128{ob.track_lo, ob.track_hi});
+                        auto it = id_to_row.find(TrackKey128{ob.track_lo, ob.track_hi, ob.track_nbytes});
                         if (it != id_to_row.end()) {
                             cur_state[it->second] = AgentStateF64{
                                 ob.cx, ob.cy, ob.yaw, ob.vx, ob.vy, ob.width, ob.length};
@@ -614,6 +626,9 @@ nb::object extract_raster_agents_quads_from_view_py(
     int bit_shift,
     const NativeBoxObj* objs,
     size_t n_objs) {
+    if (bit_shift < 0 || bit_shift >= 63) {
+        throw nb::value_error("polygon_bit_shift must be in [0, 62]");
+    }
     std::vector<int32_t> quads;
     quads.reserve(n_objs * 8U);
 
@@ -719,6 +734,9 @@ nb::object extract_vector_set_map_py(
     for (const auto& fn : map_features) {
         const int me = nb::cast<int>(max_elements_dict[fn.c_str()]);
         const int mp = nb::cast<int>(max_points_dict[fn.c_str()]);
+        if (me < 0 || mp < 0) {
+            throw nb::value_error("max_elements and max_points must be non-negative");
+        }
         if (fn == "LANE") {
             want_lane = true;
             max_el_lane = me;
@@ -800,7 +818,7 @@ nb::object extract_vector_set_map_py(
                 };
 
                 // 1. LANE (+ optional LEFT_BOUNDARY, RIGHT_BOUNDARY, traffic_light_data)
-                if (want_lane) {
+                if (want_lane || want_lb || want_rb) {
                     std::vector<uint32_t> prox_lanes, prox_lcs;
                     query_proximal_polys_rowid_order(
                         cmap->lane_bvh, core_av, minx, miny, maxx, maxy,
@@ -828,51 +846,53 @@ nb::object extract_vector_set_map_py(
                         return a.dist < b.dist;
                     });
 
-                    // Build traffic light lookup (exact upstream semantics: GREEN=0 -> [1,0,0,0], RED=2 -> [0,0,1,0], else UNKNOWN [0,0,0,1]; RED overrides GREEN if duplicated)
-                    std::unordered_map<int64_t, uint8_t> tl_map;
-                    if (!tl_lc_fids.empty() && tl_lc_fids.size() == tl_statuses.size()) {
-                        tl_map.reserve(tl_lc_fids.size() * 2 + 1);
-                        for (size_t i = 0; i < tl_lc_fids.size(); ++i) {
-                            if (tl_statuses[i] == 0U) tl_map[tl_lc_fids[i]] = 0U;  // GREEN
+                    if (want_lane) {
+                        // Build traffic light lookup (exact upstream semantics: GREEN=0 -> [1,0,0,0], RED=2 -> [0,0,1,0], else UNKNOWN [0,0,0,1]; RED overrides GREEN if duplicated)
+                        std::unordered_map<int64_t, uint8_t> tl_map;
+                        if (!tl_lc_fids.empty() && tl_lc_fids.size() == tl_statuses.size()) {
+                            tl_map.reserve(tl_lc_fids.size() * 2 + 1);
+                            for (size_t i = 0; i < tl_lc_fids.size(); ++i) {
+                                if (tl_statuses[i] == 0U) tl_map[tl_lc_fids[i]] = 0U;  // GREEN
+                            }
+                            for (size_t i = 0; i < tl_lc_fids.size(); ++i) {
+                                if (tl_statuses[i] == 2U) tl_map[tl_lc_fids[i]] = 2U;  // RED
+                            }
                         }
-                        for (size_t i = 0; i < tl_lc_fids.size(); ++i) {
-                            if (tl_statuses[i] == 2U) tl_map[tl_lc_fids[i]] = 2U;  // RED
-                        }
-                    }
 
-                    OutLayer ol_lane = alloc_layer("LANE", max_el_lane, max_pt_lane, true);
-                    const size_t n_lane_keep = std::min<size_t>(cands.size(), static_cast<size_t>(std::max(0, max_el_lane)));
-                    for (size_t e = 0; e < n_lane_keep && ok; ++e) {
-                        const auto& c = cands[e];
-                        const int32_t bl_idx = c.is_lc ? cmap->lane_connectors[c.idx].baseline_idx
-                                                       : cmap->lanes[c.idx].baseline_idx;
-                        if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= cmap->baselines.size()) {
-                            ok = false;
-                            break;
-                        }
-                        const auto& bl = cmap->baselines[static_cast<size_t>(bl_idx)];
-                        const double* xy = cmap->line_xy.data() + static_cast<size_t>(bl.pt_start) * 2U;
-                        float* dst_xy = ol_lane.coords.get() + e * static_cast<size_t>(max_pt_lane) * 2U;
-                        bool* dst_av = ol_lane.avails.get() + e * static_cast<size_t>(max_pt_lane);
-                        interpolate_and_to_local_f32(
-                            xy, bl.pt_count, max_pt_lane, mode_linear, ego_x, ego_y, cos_h, sin_h, dst_xy, dst_av);
+                        OutLayer ol_lane = alloc_layer("LANE", max_el_lane, max_pt_lane, true);
+                        const size_t n_lane_keep = std::min<size_t>(cands.size(), static_cast<size_t>(std::max(0, max_el_lane)));
+                        for (size_t e = 0; e < n_lane_keep && ok; ++e) {
+                            const auto& c = cands[e];
+                            const int32_t bl_idx = c.is_lc ? cmap->lane_connectors[c.idx].baseline_idx
+                                                           : cmap->lanes[c.idx].baseline_idx;
+                            if (bl_idx < 0 || static_cast<size_t>(bl_idx) >= cmap->baselines.size()) {
+                                ok = false;
+                                break;
+                            }
+                            const auto& bl = cmap->baselines[static_cast<size_t>(bl_idx)];
+                            const double* xy = cmap->line_xy.data() + static_cast<size_t>(bl.pt_start) * 2U;
+                            float* dst_xy = ol_lane.coords.get() + e * static_cast<size_t>(max_pt_lane) * 2U;
+                            bool* dst_av = ol_lane.avails.get() + e * static_cast<size_t>(max_pt_lane);
+                            interpolate_and_to_local_f32(
+                                xy, bl.pt_count, max_pt_lane, mode_linear, ego_x, ego_y, cos_h, sin_h, dst_xy, dst_av);
 
-                        // Traffic light one-hot
-                        const int64_t fid = c.is_lc ? cmap->lane_connectors[c.idx].fid : cmap->lanes[c.idx].fid;
-                        uint8_t st = 3U;  // UNKNOWN
-                        auto tlit = tl_map.find(fid);
-                        if (tlit != tl_map.end()) st = tlit->second;
-                        float tl4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        tl4[st < 4U ? st : 3U] = 1.0f;
-                        float* dst_tl = ol_lane.tl.get() + e * static_cast<size_t>(max_pt_lane) * 4U;
-                        for (int p = 0; p < max_pt_lane; ++p) {
-                            dst_tl[4 * p + 0] = tl4[0];
-                            dst_tl[4 * p + 1] = tl4[1];
-                            dst_tl[4 * p + 2] = tl4[2];
-                            dst_tl[4 * p + 3] = tl4[3];
+                            // Traffic light one-hot
+                            const int64_t fid = c.is_lc ? cmap->lane_connectors[c.idx].fid : cmap->lanes[c.idx].fid;
+                            uint8_t st = 3U;  // UNKNOWN
+                            auto tlit = tl_map.find(fid);
+                            if (tlit != tl_map.end()) st = tlit->second;
+                            float tl4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            tl4[st < 4U ? st : 3U] = 1.0f;
+                            float* dst_tl = ol_lane.tl.get() + e * static_cast<size_t>(max_pt_lane) * 4U;
+                            for (int p = 0; p < max_pt_lane; ++p) {
+                                dst_tl[4 * p + 0] = tl4[0];
+                                dst_tl[4 * p + 1] = tl4[1];
+                                dst_tl[4 * p + 2] = tl4[2];
+                                dst_tl[4 * p + 3] = tl4[3];
+                            }
                         }
+                        outputs.push_back(std::move(ol_lane));
                     }
-                    outputs.push_back(std::move(ol_lane));
 
                     if (ok && want_lb) {
                         OutLayer ol_lb = alloc_layer("LEFT_BOUNDARY", max_el_lb, max_pt_lb, false);
@@ -2661,8 +2681,8 @@ nb::object render_raster_from_view_py(
                     const double sh = std::sin(ego_ra_h);
                     constexpr int kAgShift = 9;
                     const double shift_mul = static_cast<double>(1LL << kAgShift);
-                    const double scale_px_x = (static_cast<double>(raster_rows) / (xmax - xmin)) * shift_mul;
-                    const double scale_px_y = (static_cast<double>(raster_cols) / (ymax - ymin)) * shift_mul;
+                    const double scale_px_x = (static_cast<double>(raster_cols) / (xmax - xmin)) * shift_mul;
+                    const double scale_px_y = (static_cast<double>(raster_rows) / (ymax - ymin)) * shift_mul;
                     int64_t qx[4], qy[4];
                     for (size_t i = 0; i < n_objs; ++i) {
                         const auto& ob = objs[i];
@@ -3272,19 +3292,28 @@ nb::tuple native_map_nearest_py(const std::string& gpkg_path, double x, double y
         if (!cmap) throw std::runtime_error("NativeCityMap unavailable");
         const PolyArenaView core_av = cmap->arena_view();
         if (layer_code == kLayerLane) {
-            auto [idx, d] = bvh_nearest_item(cmap->lane_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                return NativeCityMap::poly_distance_to_point_v(core_av, cmap->lanes[i].poly, x, y, ub);
-            });
+            auto [idx, d] = bvh_nearest_item(
+                cmap->lane_bvh, x, y,
+                [&](uint32_t i, double ub) noexcept {
+                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->lanes[i].poly, x, y, ub);
+                },
+                [&](uint32_t i) noexcept -> int64_t { return cmap->lanes[i].gpkg_rowid; });
             if (idx >= 0) { found = true; out_fid = cmap->lanes[static_cast<size_t>(idx)].fid; out_dist = d; }
         } else if (layer_code == kLayerIntersection) {
-            auto [idx, d] = bvh_nearest_item(cmap->intersection_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                return NativeCityMap::poly_distance_to_point_v(core_av, cmap->intersection_polys[i], x, y, ub);
-            });
+            auto [idx, d] = bvh_nearest_item(
+                cmap->intersection_bvh, x, y,
+                [&](uint32_t i, double ub) noexcept {
+                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->intersection_polys[i], x, y, ub);
+                },
+                [&](uint32_t i) noexcept -> int64_t { return static_cast<int64_t>(i); });
             if (idx >= 0) { found = true; out_fid = cmap->intersection_fids[static_cast<size_t>(idx)]; out_dist = d; }
         } else if (layer_code == kLayerDrivableArea) {
-            auto [idx, d] = bvh_nearest_item(cmap->drivable_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                return NativeCityMap::poly_distance_to_point_v(core_av, cmap->drivable_polys[i], x, y, ub);
-            });
+            auto [idx, d] = bvh_nearest_item(
+                cmap->drivable_bvh, x, y,
+                [&](uint32_t i, double ub) noexcept {
+                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->drivable_polys[i], x, y, ub);
+                },
+                [&](uint32_t i) noexcept -> int64_t { return static_cast<int64_t>(i); });
             if (idx >= 0) {
                 found = true;
                 out_fid = cmap->drivable_fids[static_cast<size_t>(idx)];
@@ -3295,44 +3324,65 @@ nb::tuple native_map_nearest_py(const std::string& gpkg_path, double x, double y
             if (!fl) throw std::runtime_error("NativeFeatureLayers unavailable");
             const PolyArenaView fl_av = fl->arena_view();
             if (layer_code == kLayerLaneConnector) {
-                auto [idx, d] = bvh_nearest_item(fl->lc_geom_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    const auto& lg = fl->lc_geoms[i];
-                    if (lg.pt_count >= 2) {
-                        const double* xy = fl->line_xy.data() + static_cast<size_t>(lg.pt_start) * 2U;
-                        return NativeCityMap::line_distance_to_point(xy, lg.pt_count, lg.bbox, x, y, ub);
-                    }
-                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->lane_connectors[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->lc_geom_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        const auto& lg = fl->lc_geoms[i];
+                        if (lg.pt_count >= 2) {
+                            const double* xy = fl->line_xy.data() + static_cast<size_t>(lg.pt_start) * 2U;
+                            return NativeCityMap::line_distance_to_point(xy, lg.pt_count, lg.bbox, x, y, ub);
+                        }
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->lane_connectors[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return cmap->lane_connectors[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = cmap->lane_connectors[static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerRoadblock) {
-                auto [idx, d] = bvh_nearest_item(fl->rb_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->roadblocks[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->rb_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->roadblocks[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return cmap->roadblocks[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = cmap->roadblocks[static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerRoadblockConnector) {
-                auto [idx, d] = bvh_nearest_item(fl->rbc_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->roadblocks[cmap->num_roadblocks + i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->rbc_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->roadblocks[cmap->num_roadblocks + i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return cmap->roadblocks[cmap->num_roadblocks + i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = cmap->roadblocks[cmap->num_roadblocks + static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerStopLine) {
-                auto [idx, d] = bvh_nearest_item(fl->sl_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(core_av, cmap->stop_lines[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->sl_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->stop_lines[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return cmap->stop_lines[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = cmap->stop_lines[static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerCrosswalk) {
-                auto [idx, d] = bvh_nearest_item(fl->cw_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(fl_av, fl->crosswalks[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->cw_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(fl_av, fl->crosswalks[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return fl->crosswalks[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = fl->crosswalks[static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerWalkways) {
-                auto [idx, d] = bvh_nearest_item(fl->wk_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(fl_av, fl->walkways[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->wk_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(fl_av, fl->walkways[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return fl->walkways[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = fl->walkways[static_cast<size_t>(idx)].fid; out_dist = d; }
             } else if (layer_code == kLayerCarparkArea) {
-                auto [idx, d] = bvh_nearest_item(fl->cp_bvh, x, y, [&](uint32_t i, double ub) noexcept {
-                    return NativeCityMap::poly_distance_to_point_v(fl_av, fl->carpark_areas[i].poly, x, y, ub);
-                });
+                auto [idx, d] = bvh_nearest_item(
+                    fl->cp_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(fl_av, fl->carpark_areas[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return fl->carpark_areas[i].gpkg_rowid; });
                 if (idx >= 0) { found = true; out_fid = fl->carpark_areas[static_cast<size_t>(idx)].fid; out_dist = d; }
             }
         }
@@ -3664,8 +3714,10 @@ inline void interp1d_linear_extrap(
     double* out) noexcept {
     if (n_src == 0 || n_dst == 0) return;
     if (n_src == 1) {
+        // Match SciPy interp1d(..., fill_value="extrapolate") and _fast_interp1d_axis0_extrap on 1-point input.
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
         for (size_t i = 0; i < n_dst; ++i) {
-            for (size_t d = 0; d < dim; ++d) out[i * dim + d] = ys[d];
+            for (size_t d = 0; d < dim; ++d) out[i * dim + d] = qnan;
         }
         return;
     }
@@ -4014,7 +4066,9 @@ inline bool read_ego_ra_and_time(
     PyObject* cf_dict = PyObject_GenericGetDict(cf, nullptr);
     if (cf_dict) {
         ra = PyDict_GetItem(cf_dict, math_exact ? a.s__exact_rear_axle : a.s_rear_axle);
-        if (ra) {
+        if (ra == Py_None) {
+            ra = nullptr;
+        } else if (ra) {
             Py_INCREF(ra);
             ra_owned = true;
         }

@@ -135,7 +135,7 @@ class NuPlanMap(AbstractMap):
         self._lazy_backend: Any = None
         self._lazy_backend_checked: bool = False
         self._fast_dispatch: Dict[SemanticMapLayer, Tuple[Any, ...]] = {}
-        self._native_gpkg_layer_sigs: Dict[str, Tuple[int, int]] = {}
+        self._native_gpkg_layer_sigs: Dict[str, Tuple[Any, ...]] = {}
 
     def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
         """
@@ -581,8 +581,10 @@ class NuPlanMap(AbstractMap):
                 self._vector_map[layer_name] = self._maps_db.load_vector_layer(self._map_name, layer_name)
             sigs = self.__dict__.get("_native_gpkg_layer_sigs")
             if sigs is not None:
+                from nuplan._fast.maps import gdf_live_signature
+
                 gdf = self._vector_map[layer_name]
-                sigs[layer_name] = (id(gdf), len(gdf))
+                sigs[layer_name] = gdf_live_signature(gdf)
         return self._vector_map[layer_name]
 
     def _get_all_map_objects(self, point: Point2D, layer: SemanticMapLayer) -> List[MapObject]:

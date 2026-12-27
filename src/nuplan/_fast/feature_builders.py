@@ -260,7 +260,10 @@ def _extract_agents_core_from_obs_list(
     if grp0 is not None and hasattr(grp0, "extract_agents_features"):
         idx0 = getattr(obs0, "_idx", None)
         if idx0 is not None and all(
-            getattr(o, "_group", None) is grp0 and getattr(o, "_idx", None) == idx0 for o in sampled_obs
+            getattr(o, "_group", None) is grp0
+            and getattr(o, "_idx", None) == idx0
+            and getattr(o, "_materialized", None) is None
+            for o in sampled_obs
         ):
             is_past_flags = [1 if o._is_past else 0 for o in sampled_obs]
             frame_indices = [int(o._frame_idx) for o in sampled_obs]
@@ -540,7 +543,11 @@ def fast_build_raster(
         grp = getattr(detections, "_group", None)
         icpp = getattr(detections, "_cpp", None)
         icap = getattr(detections, "_cap", None)
-        if grp is not None and hasattr(grp, "render_raster"):
+        if (
+            grp is not None
+            and getattr(detections, "_materialized", None) is None
+            and hasattr(grp, "render_raster")
+        ):
             collated = grp.render_raster(
                 int(detections._idx),
                 bool(detections._is_past),
@@ -698,7 +705,11 @@ def fast_build_raster(
     grp = getattr(detections, "_group", None)
     icpp = getattr(detections, "_cpp", None)
     icap = getattr(detections, "_cap", None)
-    if grp is not None and hasattr(grp, "extract_raster_agents_quads"):
+    if (
+        grp is not None
+        and getattr(detections, "_materialized", None) is None
+        and hasattr(grp, "extract_raster_agents_quads")
+    ):
         quads = grp.extract_raster_agents_quads(
             int(detections._idx),
             bool(detections._is_past),

@@ -397,6 +397,10 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
                 pk_int = int(desired_value)
             except ValueError:
                 return None
+            # Reject non-canonical integer strings (e.g. "00020000" or " 42 ") so behavior
+            # stays identical before and after _meta_loaded populates exact str(pk) dict.
+            if str(pk_int) != desired_value:
+                return None
             g = self.get_geom_by_pk(pk_int)
             if g is None:
                 return None
@@ -544,7 +548,7 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         self._ensure_meta()
         col_strs = self.get_col_str_list(column_label)
         pk_to_pos = self._pk_to_pos
-        return [col_strs[pk_to_pos[pk]] for pk in pks]
+        return [col_strs[pos] for pk in pks if (pos := pk_to_pos.get(pk)) is not None]
 
     def intersecting_fids_patch(self, patch: geom.Polygon) -> Optional[List[str]]:
         if self._rtree_table is None:
@@ -574,7 +578,9 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         self._ensure_meta()
         stop_types = self.get_col_list("stop_polygon_type_fid")
         pk_to_pos = self._pk_to_pos
-        matching_pks = [pk for pk in pks if stop_types[pk_to_pos[pk]] == target_type_val]
+        matching_pks = [
+            pk for pk in pks if (pos := pk_to_pos.get(pk)) is not None and stop_types[pos] == target_type_val
+        ]
         if not matching_pks:
             return False
         geoms = self.get_geoms_by_pks(matching_pks)

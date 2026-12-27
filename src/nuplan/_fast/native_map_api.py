@@ -90,9 +90,11 @@ def resolve_native_gpkg_path(map_api: Any) -> Optional[str]:
             sigs = getattr(map_api, "_native_gpkg_layer_sigs", None)
             if not isinstance(sigs, dict):
                 return None
+            from nuplan._fast.maps import gdf_live_signature
+
             for lname, gdf in vec_map.items():
                 expected = sigs.get(lname)
-                if expected is None or expected[0] != id(gdf) or expected[1] != len(gdf):
+                if expected is None or expected != gdf_live_signature(gdf):
                     return None
         map_root = getattr(maps_db, "_map_root", None)
         map_version = getattr(maps_db, "_map_version", None)
@@ -236,7 +238,9 @@ class _NativePolyMixin:
 
     def _native_exterior_xy(self) -> Optional[np.ndarray]:
         parts = self._cpp.native_map_get_poly_rings_c(self._gpkg_path, self._fid_int, self._layer_code)
-        if parts and parts[0]:
+        # Only return single-part Polygon exterior; MultiPolygon (len(parts) != 1) must fall
+        # through to .polygon.exterior so upstream AttributeError behavior is preserved.
+        if parts and len(parts) == 1 and parts[0]:
             return parts[0][0]
         return None
 
@@ -725,12 +729,7 @@ class _NativeBackedNuPlanMap(AbstractMap):
         self, point: Point2D, layer: SemanticMapLayer
     ) -> Tuple[Optional[str], Optional[float]]:
         code = LAYER_TO_CODE.get(layer)
-        if code is None or layer == SemanticMapLayer.DRIVABLE_AREA:
-            if layer == SemanticMapLayer.DRIVABLE_AREA:
-                res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(point.x), float(point.y), 9)
-                if res[0] is not None:
-                    return str(res[0]), float(res[1])
-                return None, None
+        if code is None or layer == SemanticMapLayer.TURN_STOP:
             return self._get_fallback_map().get_distance_to_nearest_map_object(point, layer)
         res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(point.x), float(point.y), code)
         if res[0] is None:
@@ -744,14 +743,14 @@ class _NativeBackedNuPlanMap(AbstractMap):
         self, points: List[Point2D], layer: SemanticMapLayer
     ) -> Optional[npt.NDArray[np.float64]]:
         code = LAYER_TO_CODE.get(layer)
-        if code is None:
+        if code is None or layer == SemanticMapLayer.TURN_STOP:
             return self._get_fallback_map().get_distances_matrix_to_nearest_map_object(points, layer)
         if not points:
             return np.empty(0, dtype=np.float64)
         out = np.empty(len(points), dtype=np.float64)
         for i, pt in enumerate(points):
             res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(pt.x), float(pt.y), code)
-            out[i] = float(res[1]) if res[1] is not None else float("inf")
+            out[i] = float(res[1]) if res[1] is not None else float("nan")
         return out
 
     def initialize_all_layers(self) -> None:
@@ -765,16 +764,29 @@ class _NativeBackedNuPlanMap(AbstractMap):
 _NATIVE_MAP_API_CACHE: Dict[Tuple[int, str], _NativeBackedNuPlanMap] = {}
 
 
+def _gpkg_stat_ident(gpkg_path: str) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        st = os.stat(gpkg_path)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def get_native_backed_map_api(
     gpkg_path: str, map_root: str, map_version: str, map_name: str
 ) -> _NativeBackedNuPlanMap:
-    """Return a per-process cached ``_NativeBackedNuPlanMap`` for ``gpkg_path``."""
+    """Return a per-process, file-identity-validated cached ``_NativeBackedNuPlanMap`` for ``gpkg_path``."""
+    ident = _gpkg_stat_ident(gpkg_path)
     key = (os.getpid(), gpkg_path)
     cached = _NATIVE_MAP_API_CACHE.get(key)
     if cached is not None:
-        return cached
+        if ident is not None and getattr(cached, "_cached_stat_ident", None) == ident:
+            return cached
+        _NATIVE_MAP_API_CACHE.pop(key, None)
     inst = _NativeBackedNuPlanMap(gpkg_path, map_root, map_version, map_name)
-    _NATIVE_MAP_API_CACHE[key] = inst
+    inst._cached_stat_ident = ident  # type: ignore[attr-defined]
+    if ident is not None:
+        _NATIVE_MAP_API_CACHE[key] = inst
     return inst
 
 

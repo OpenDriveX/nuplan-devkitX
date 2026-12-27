@@ -88,6 +88,18 @@ bool obb_exact_intersects_dd(
         !std::isfinite(h1) || !std::isfinite(h2)) [[unlikely]] {
         return false;
     }
+    if (std::isfinite(x1) && std::isfinite(y1) && std::isfinite(w1) && std::isfinite(l1) &&
+        std::isfinite(x2) && std::isfinite(y2) && std::isfinite(w2) && std::isfinite(l2)) [[likely]] {
+        const double max_mag = std::max({
+            std::fabs(x1), std::fabs(y1), std::fabs(w1), std::fabs(l1),
+            std::fabs(x2), std::fabs(y2), std::fabs(w2), std::fabs(l2)});
+        if (max_mag >= 1e300) [[unlikely]] {
+            // Exact power-of-2 downscale prevents float64/DD projection overflow (0 rounding error).
+            const double sc = std::ldexp(1.0, -32);
+            x1 *= sc; y1 *= sc; w1 *= sc; l1 *= sc;
+            x2 *= sc; y2 *= sc; w2 *= sc; l2 *= sc;
+        }
+    }
     const double tx = x2 - x1;
     const double ty = y2 - y1;
     if (std::isfinite(tx) && std::isfinite(ty) &&

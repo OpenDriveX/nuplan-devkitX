@@ -45,24 +45,18 @@ class Raster(AbstractModelFeature):
     def to_feature_tensor(self) -> AbstractModelFeature:
         """Implemented. See interface."""
         # Exact match to torchvision.transforms.ToTensor() for numpy arrays without importing torchvision (~1.6s).
-        # When backed by planar (4, H, W) memory with (H, W, 4) view strides, transpose((2, 0, 1)) is already
-        # C-contiguous and writeable -> 100% zero-copy torch.from_numpy!
+        # Copy the transposed array so mutating the returned tensor never aliases self.data.
         raw = self.data
         arr = raw if isinstance(raw, np.ndarray) else np.asarray(raw)
         if arr.ndim == 2:
             arr = arr[:, :, None]
-        if arr.ndim == 3:
-            arr_t = arr.transpose((2, 0, 1))
-            if not (arr_t.flags.c_contiguous and arr_t.flags.writeable):
-                arr_t = np.ascontiguousarray(arr_t)
-            t = torch.from_numpy(arr_t)
-        else:
-            if not (arr.flags.c_contiguous and arr.flags.writeable):
-                arr = np.ascontiguousarray(arr)
-            t = torch.from_numpy(arr)
+        if arr.ndim != 3:
+            raise ValueError(f"pic should be 2/3 dimensional. Got {arr.ndim} dimensions.")
+        arr_t = np.array(arr.transpose((2, 0, 1)), copy=True, order="C")
+        t = torch.from_numpy(arr_t)
         if t.dtype == torch.uint8:
             t = t.to(dtype=torch.get_default_dtype()).div(255)
-        if type(self) is Raster and t.ndim in (3, 4):
+        if type(self) is Raster:
             obj = object.__new__(Raster)
             obj.data = t
             obj.num_map_channels = self.num_map_channels
@@ -73,17 +67,15 @@ class Raster(AbstractModelFeature):
     @classmethod
     def collate(cls, batch: List[Raster]) -> Raster:
         """Zero-copy single-element collate matching default_collate semantics."""
-        if len(batch) == 1:
+        if len(batch) == 1 and cls is Raster and type(batch[0]) is Raster:
             b0 = batch[0]
             d = b0.data
-            if isinstance(d, torch.Tensor):
-                if cls is Raster and type(b0) is Raster and d.ndim == 3:
-                    obj = object.__new__(Raster)
-                    obj.data = d.unsqueeze(0)
-                    obj.num_map_channels = b0.num_map_channels
-                    obj.ego_agent_sep_channel_num = b0.ego_agent_sep_channel_num
-                    return obj
-                return cls(data=d.unsqueeze(0))
+            if isinstance(d, torch.Tensor) and d.ndim == 3:
+                obj = object.__new__(Raster)
+                obj.data = d.unsqueeze(0)
+                obj.num_map_channels = b0.num_map_channels
+                obj.ego_agent_sep_channel_num = b0.ego_agent_sep_channel_num
+                return obj
         serialized = [sample.serialize() for sample in batch]
         return cls.deserialize(default_collate(serialized))
 

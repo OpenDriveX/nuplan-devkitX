@@ -321,6 +321,8 @@ class IDMAgentManager:
                             not agent._requires_state_update
                             and agent._full_agent_state is not None
                             and agent._fast_state_exact == exact_mode
+                            and (not exact_mode or not (num_samples and sampling_time))
+                            and (agent._path is None or not agent._full_agent_state._predictions)
                         )
                         else agent.get_agent_with_planned_trajectory(num_samples, sampling_time)
                         for agent in self.agents.values()
