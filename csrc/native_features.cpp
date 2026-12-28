@@ -422,12 +422,16 @@ inline void unwrap_angles_1d(const double* in, double* out, size_t T) noexcept {
     double cum = 0.0;
     for (size_t t = 1; t < T; ++t) {
         const double dphi = in[t] - in[t - 1];
-        if (std::fabs(dphi) >= kPi) {
-            double rem = std::fmod(dphi + kPi, kTwoPi);
-            if (rem < 0.0) rem += kTwoPi;
-            double dphi_m = rem - kPi;
-            if (dphi_m == -kPi && dphi > 0.0) dphi_m = kPi;
-            cum += (dphi_m - dphi);
+        if (!(std::fabs(dphi) < kPi)) {
+            if (!std::isfinite(dphi)) {
+                cum = std::numeric_limits<double>::quiet_NaN();
+            } else {
+                double rem = std::fmod(dphi + kPi, kTwoPi);
+                if (rem < 0.0) rem += kTwoPi;
+                double dphi_m = rem - kPi;
+                if (dphi_m == -kPi && dphi > 0.0) dphi_m = kPi;
+                cum += (dphi_m - dphi);
+            }
         }
         out[t] = in[t] + cum;
     }
@@ -3998,6 +4002,408 @@ nb::object build_ml_trajectory_arrays_py(
         make_numpy_2d(std::move(out_abs), n_pred, 3U));
 }
 
+nb::object build_trajectory_from_ego_arrays_py(
+    nb::object current_ego_obj,
+    nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> future_times_us,
+    nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> future_poses_xyh,
+    nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> future_vel_body,
+    nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> future_acc_body,
+    double rear_axle_to_center,
+    bool math_exact) {
+    const size_t n_fut = future_poses_xyh.shape(0);
+    if (n_fut == 0 || future_poses_xyh.shape(1) < 3 ||
+        future_times_us.shape(0) != n_fut ||
+        future_vel_body.shape(0) != n_fut || future_vel_body.shape(1) < 2 ||
+        future_acc_body.shape(0) != n_fut || future_acc_body.shape(1) < 2 ||
+        !std::isfinite(rear_axle_to_center)) {
+        return nb::none();
+    }
+
+    const auto& a = get_ego_fast_attrs();
+    int64_t t0_us = 0;
+    double rx0 = 0.0, ry0 = 0.0, rh0 = 0.0;
+    double vx0 = 0.0, vy0 = 0.0, ax0 = 0.0, ay0 = 0.0, steer0 = 0.0;
+    if (!read_ego_ra_and_time(current_ego_obj.ptr(), a, math_exact, t0_us, rx0, ry0, rh0) ||
+        !read_ego_dyn(current_ego_obj.ptr(), a, vx0, vy0, ax0, ay0, &steer0)) {
+        return nb::none();
+    }
+
+    const size_t n = 1U + n_fut;
+    auto out_times_us = std::make_unique<int64_t[]>(n);
+    auto out_linear = std::make_unique<double[]>(n * 8U);
+    auto out_headings = std::make_unique<double[]>(n);
+    auto out_headings_unw = std::make_unique<double[]>(n);
+
+    out_times_us[0] = t0_us;
+    out_linear[0] = static_cast<double>(t0_us);
+    out_linear[1] = rx0;
+    out_linear[2] = ry0;
+    out_linear[3] = vx0;
+    out_linear[4] = vy0;
+    out_linear[5] = ax0;
+    out_linear[6] = ay0;
+    out_linear[7] = steer0;
+    out_headings[0] = rh0;
+
+    const int64_t* ft = future_times_us.data();
+    const double* fp = future_poses_xyh.data();
+    const size_t fp_stride = future_poses_xyh.shape(1);
+    const double* fv = future_vel_body.data();
+    const size_t fv_stride = future_vel_body.shape(1);
+    const double* fa = future_acc_body.data();
+    const size_t fa_stride = future_acc_body.shape(1);
+
+    for (size_t i = 0; i < n_fut; ++i) {
+        const int64_t ti = ft[i];
+        out_times_us[1U + i] = ti;
+        const double px = fp[i * fp_stride + 0];
+        const double py = fp[i * fp_stride + 1];
+        const double ph = fp[i * fp_stride + 2];
+        double* lrow = out_linear.get() + (1U + i) * 8U;
+        lrow[0] = static_cast<double>(ti);
+        if (math_exact) {
+            lrow[1] = px;
+            lrow[2] = py;
+        } else {
+            const double ch = std::cos(ph);
+            const double sh = std::sin(ph);
+            lrow[1] = (px + rear_axle_to_center * ch) + (-rear_axle_to_center) * ch;
+            lrow[2] = (py + rear_axle_to_center * sh) + (-rear_axle_to_center) * sh;
+        }
+        lrow[3] = fv[i * fv_stride + 0];
+        lrow[4] = fv[i * fv_stride + 1];
+        lrow[5] = fa[i * fa_stride + 0];
+        lrow[6] = fa[i * fa_stride + 1];
+        lrow[7] = 0.0;
+        out_headings[1U + i] = ph;
+    }
+
+    unwrap_angles_1d(out_headings.get(), out_headings_unw.get(), n);
+
+    PyObject* py_times_list = PyList_New(static_cast<Py_ssize_t>(n));
+    if (!py_times_list) throw nb::python_error();
+    for (size_t i = 0; i < n; ++i) {
+        PyObject* v = PyLong_FromLongLong(out_times_us[i]);
+        if (!v) {
+            Py_DECREF(py_times_list);
+            throw nb::python_error();
+        }
+        PyList_SET_ITEM(py_times_list, static_cast<Py_ssize_t>(i), v);
+    }
+
+    return nb::make_tuple(
+        make_numpy_1d(std::move(out_times_us), n),
+        nb::steal(py_times_list),
+        make_numpy_2d(std::move(out_linear), n, 8U),
+        make_numpy_1d(std::move(out_headings), n),
+        make_numpy_1d(std::move(out_headings_unw), n));
+}
+
+nb::object unwrap_1d_f64_py(nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> arr) {
+    const size_t n = arr.shape(0);
+    auto out = std::make_unique<double[]>(n);
+    unwrap_angles_1d(arr.data(), out.get(), n);
+    return make_numpy_1d(std::move(out), n);
+}
+
+// ---------------------------------------------------------------------------
+// Direct process-cached NativeCityMapHandle (zero mutex / string lookup per query)
+// ---------------------------------------------------------------------------
+class NativeCityMapHandle {
+public:
+    std::shared_ptr<const NativeCityMap> cmap;
+    mutable std::shared_ptr<const NativeFeatureLayers> fl;
+    std::string gpkg_path;
+
+    explicit NativeCityMapHandle(const std::string& path, int num_threads = 1) : gpkg_path(path) {
+        {
+            nb::gil_scoped_release release;
+            cmap = get_or_load_native_city_map(path, std::max(1, num_threads));
+        }
+        if (!cmap) {
+            throw std::runtime_error("NativeCityMap unavailable for " + path);
+        }
+    }
+
+    const NativeFeatureLayers& ensure_fl() const {
+        if (!fl) {
+            std::shared_ptr<const NativeFeatureLayers> loaded;
+            {
+                nb::gil_scoped_release release;
+                loaded = cmap->ensure_feature_layers(1);
+            }
+            if (!fl) {
+                fl = std::move(loaded);
+            }
+        }
+        if (!fl) {
+            throw std::runtime_error("NativeFeatureLayers unavailable for " + gpkg_path);
+        }
+        return *fl;
+    }
+
+    nb::list proximal_fids(double x, double y, double radius, const std::vector<int>& layer_codes) const {
+        const auto& fl_ref = ensure_fl();
+        std::vector<std::vector<int64_t>> out(layer_codes.size());
+        {
+            nb::gil_scoped_release release;
+            const double minx = x - radius, maxx = x + radius;
+            const double miny = y - radius, maxy = y + radius;
+            std::vector<uint32_t> hits;
+            for (size_t li = 0; li < layer_codes.size(); ++li) {
+                const int lc = layer_codes[li];
+                auto& dst = out[li];
+                if (lc == kLayerLaneConnector) {
+                    query_proximal_lcs_rowid_order(*cmap, fl_ref, minx, miny, maxx, maxy, hits);
+                    dst.reserve(hits.size());
+                    for (uint32_t i : hits) dst.push_back(cmap->lane_connectors[i].fid);
+                    continue;
+                }
+                visit_poly_layer(
+                    *cmap, &fl_ref, lc,
+                    [&](const NativeBvh* bvh, const PolyArenaView& av, const auto&, auto get_poly, auto get_rowid,
+                        auto get_fid, uint32_t base_off) {
+                        query_proximal_polys_rowid_order(
+                            *bvh, av, minx, miny, maxx, maxy,
+                            [&](uint32_t i) noexcept -> const NativePolygonRef& { return get_poly(base_off + i); },
+                            [&](uint32_t i) noexcept { return get_rowid(base_off + i); },
+                            hits);
+                        dst.reserve(hits.size());
+                        for (uint32_t i : hits) dst.push_back(get_fid(base_off + i));
+                        return true;
+                    });
+            }
+        }
+        nb::list res;
+        for (const auto& v : out) {
+            nb::list l;
+            for (int64_t fid : v) l.append(fid);
+            res.append(l);
+        }
+        return res;
+    }
+
+    bool is_in_layer(double x, double y, int layer_code) const {
+        if (layer_code == kLayerDrivableArea) return cmap->is_in_drivable_area(x, y);
+        if (layer_code == kLayerIntersection) return cmap->is_in_intersection(x, y);
+        if (layer_code == kLayerLane) return cmap->is_in_lanes(x, y);
+        const auto& fl_ref = ensure_fl();
+        nb::gil_scoped_release release;
+        bool hit = false;
+        if (layer_code == kLayerLaneConnector) {
+            fl_ref.lc_geom_bvh.query_point(x, y, [&](uint32_t idx) noexcept -> bool {
+                const auto& ln = fl_ref.lc_geoms[idx];
+                if (ln.pt_count < 2) return true;
+                const double* xy = fl_ref.line_xy.data() + static_cast<size_t>(ln.pt_start) * 2U;
+                const bool closed = (xy[0] == xy[2 * (ln.pt_count - 1)] && xy[1] == xy[2 * (ln.pt_count - 1) + 1]);
+                if (!closed && ((x == xy[0] && y == xy[1]) ||
+                                (x == xy[2 * (ln.pt_count - 1)] && y == xy[2 * (ln.pt_count - 1) + 1]))) {
+                    return true;
+                }
+                if (NativeCityMap::line_distance_to_point(xy, ln.pt_count, ln.bbox, x, y, 1e-12) == 0.0) {
+                    hit = true;
+                    return false;
+                }
+                return true;
+            });
+            return hit;
+        }
+        if (layer_code == kLayerTurnStop) {
+            const PolyArenaView core_av = cmap->arena_view();
+            fl_ref.sl_bvh.query_point(x, y, [&](uint32_t i) noexcept -> bool {
+                if (cmap->stop_lines[i].stop_line_type_fid == 3 &&
+                    NativeCityMap::poly_contains_point_v(core_av, cmap->stop_lines[i].poly, x, y)) {
+                    hit = true;
+                    return false;
+                }
+                return true;
+            });
+            return hit;
+        }
+        visit_poly_layer(
+            *cmap, &fl_ref, layer_code,
+            [&](const NativeBvh* bvh, const PolyArenaView& av, const auto&, auto get_poly, auto, auto, uint32_t base_off) {
+                bvh->query_point(x, y, [&](uint32_t i) noexcept -> bool {
+                    if (NativeCityMap::poly_contains_point_v(av, get_poly(base_off + i), x, y)) {
+                        hit = true;
+                        return false;
+                    }
+                    return true;
+                });
+                return true;
+            });
+        return hit;
+    }
+
+    nb::list all_fids_at(double x, double y, int layer_code) const {
+        std::vector<int64_t> fids;
+        const NativeFeatureLayers* fl_ptr = nullptr;
+        if (layer_code != kLayerLane && layer_code != kLayerLaneConnector && layer_code != kLayerIntersection) {
+            fl_ptr = &ensure_fl();
+        }
+        {
+            nb::gil_scoped_release release;
+            std::vector<uint32_t> hits;
+            if (layer_code == kLayerLane) {
+                cmap->get_all_lanes_at(x, y, hits);
+                std::sort(hits.begin(), hits.end(), [&](uint32_t a, uint32_t b) noexcept {
+                    return cmap->lanes[a].gpkg_rowid < cmap->lanes[b].gpkg_rowid;
+                });
+                for (uint32_t i : hits) fids.push_back(cmap->lanes[i].fid);
+            } else if (layer_code == kLayerLaneConnector) {
+                cmap->get_all_lcs_at(x, y, hits);
+                for (uint32_t i : hits) fids.push_back(cmap->lane_connectors[i].fid);
+            } else {
+                visit_poly_layer(
+                    *cmap, fl_ptr, layer_code,
+                    [&](const NativeBvh* bvh, const PolyArenaView& av, const auto&, auto get_poly, auto get_rowid,
+                        auto get_fid, uint32_t base_off) {
+                        bvh->query_point(x, y, [&](uint32_t i) -> bool {
+                            const uint32_t idx = base_off + i;
+                            if (NativeCityMap::poly_contains_point_v(av, get_poly(idx), x, y)) hits.push_back(idx);
+                            return true;
+                        });
+                        std::sort(hits.begin(), hits.end(), [&](uint32_t a, uint32_t b) noexcept {
+                            return get_rowid(a) < get_rowid(b);
+                        });
+                        for (uint32_t idx : hits) fids.push_back(get_fid(idx));
+                        return true;
+                    });
+            }
+        }
+        nb::list res;
+        for (int64_t fid : fids) res.append(fid);
+        return res;
+    }
+
+    nb::tuple nearest(double x, double y, int layer_code) const {
+        const NativeFeatureLayers* fl_ptr = nullptr;
+        if (layer_code != kLayerDrivableArea && layer_code != kLayerLane && layer_code != kLayerIntersection) {
+            fl_ptr = &ensure_fl();
+        }
+        int64_t out_fid = -1;
+        double out_dist = std::numeric_limits<double>::infinity();
+        bool found = false;
+        {
+            nb::gil_scoped_release release;
+            const PolyArenaView core_av = cmap->arena_view();
+            if (layer_code == kLayerDrivableArea) {
+                auto [idx, d] = bvh_nearest_item(
+                    cmap->drivable_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->drivable_polys[i], x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return static_cast<int64_t>(i); });
+                if (idx >= 0) { found = true; out_fid = cmap->drivable_fids[static_cast<size_t>(idx)]; out_dist = d; }
+            } else if (layer_code == kLayerLaneConnector) {
+                auto [idx, d] = bvh_nearest_item(
+                    fl_ptr->lc_geom_bvh, x, y,
+                    [&](uint32_t i, double ub) noexcept {
+                        const auto& lg = fl_ptr->lc_geoms[i];
+                        if (lg.pt_count >= 2) {
+                            const double* xy = fl_ptr->line_xy.data() + static_cast<size_t>(lg.pt_start) * 2U;
+                            return NativeCityMap::line_distance_to_point(xy, lg.pt_count, lg.bbox, x, y, ub);
+                        }
+                        return NativeCityMap::poly_distance_to_point_v(core_av, cmap->lane_connectors[i].poly, x, y, ub);
+                    },
+                    [&](uint32_t i) noexcept -> int64_t { return cmap->lane_connectors[i].gpkg_rowid; });
+                if (idx >= 0) { found = true; out_fid = cmap->lane_connectors[static_cast<size_t>(idx)].fid; out_dist = d; }
+            } else {
+                visit_poly_layer(
+                    *cmap, fl_ptr, layer_code,
+                    [&](const NativeBvh* bvh, const PolyArenaView& av, const auto&, auto get_poly, auto get_rowid,
+                        auto get_fid, uint32_t base_off) {
+                        auto [idx, d] = bvh_nearest_item(
+                            *bvh, x, y,
+                            [&](uint32_t i, double ub) noexcept {
+                                return NativeCityMap::poly_distance_to_point_v(av, get_poly(base_off + i), x, y, ub);
+                            },
+                            [&](uint32_t i) noexcept -> int64_t { return get_rowid(base_off + i); });
+                        if (idx >= 0) {
+                            found = true;
+                            out_fid = get_fid(base_off + static_cast<uint32_t>(idx));
+                            out_dist = d;
+                        }
+                        return true;
+                    });
+            }
+        }
+        if (!found) return nb::make_tuple(nb::none(), nb::none());
+        return nb::make_tuple(out_fid, out_dist);
+    }
+
+    bool poly_contains(int64_t fid, int layer_code, double x, double y) const {
+        const NativeFeatureLayers* fl_ptr = nullptr;
+        if (layer_code == kLayerCrosswalk || layer_code == kLayerWalkways || layer_code == kLayerCarparkArea) {
+            fl_ptr = &ensure_fl();
+        }
+        PolyArenaView av{};
+        NativePolygonRef pref{};
+        if (!lookup_poly_by_fid(*cmap, fl_ptr, layer_code, fid, av, pref)) return false;
+        return NativeCityMap::poly_contains_point_v(av, pref, x, y);
+    }
+
+    double poly_distance(int64_t fid, int layer_code, double x, double y) const {
+        const NativeFeatureLayers* fl_ptr = nullptr;
+        if (layer_code == kLayerCrosswalk || layer_code == kLayerWalkways || layer_code == kLayerCarparkArea) {
+            fl_ptr = &ensure_fl();
+        }
+        PolyArenaView av{};
+        NativePolygonRef pref{};
+        if (!lookup_poly_by_fid(*cmap, fl_ptr, layer_code, fid, av, pref)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        return NativeCityMap::poly_distance_to_point_v(av, pref, x, y);
+    }
+
+    nb::object baseline_query(int64_t id_val, int op, double a, double b = 0.0, int kind = 0) const {
+        const NativeBaseline* bl = nullptr;
+        const double* base_xy = nullptr;
+        const double* base_s = nullptr;
+        if (kind == 0) {
+            if (id_val < 0 || static_cast<size_t>(id_val) >= cmap->baselines.size()) return nb::none();
+            bl = &cmap->baselines[static_cast<size_t>(id_val)];
+            base_xy = cmap->line_xy.data();
+            base_s = cmap->line_cum_s.data();
+        } else if (kind == 1) {
+            const auto& fl_ref = ensure_fl();
+            auto it = fl_ref.boundary_fid_to_idx.find(id_val);
+            if (it == fl_ref.boundary_fid_to_idx.end()) return nb::none();
+            bl = &fl_ref.boundaries[it->second];
+            base_xy = fl_ref.line_xy.data();
+            base_s = fl_ref.line_cum_s.data();
+        } else {
+            return nb::none();
+        }
+        if (op == 0) {
+            double px = 0.0, py = 0.0, ph = 0.0, ps = 0.0;
+            NativeCityMap::polyline_nearest_pose_v(*bl, base_xy, base_s, a, b, px, py, ph, ps);
+            return nb::make_tuple(px, py, ph, ps);
+        }
+        if (op == 1) {
+            return nb::cast(NativeCityMap::polyline_project_point_v(*bl, base_xy, base_s, a, b));
+        }
+        if (op == 2) {
+            double px = 0.0, py = 0.0, x2 = 0.0, y2 = 0.0;
+            NativeCityMap::polyline_interpolate_v(*bl, base_xy, base_s, a, px, py);
+            constexpr double kDh = 0.5;
+            NativeCityMap::polyline_interpolate_v(*bl, base_xy, base_s, a + kDh, x2, y2);
+            double ph = 0.0;
+            if (x2 == px && y2 == py) {
+                NativeCityMap::polyline_interpolate_v(*bl, base_xy, base_s, a - kDh, x2, y2);
+                ph = std::atan2(py - y2, px - x2);
+            } else {
+                ph = std::atan2(y2 - py, x2 - px);
+            }
+            return nb::make_tuple(px, py, ph);
+        }
+        if (op == 3) {
+            return nb::cast(NativeCityMap::polyline_curvature_at_v(*bl, base_xy, base_s, a, b > 0.0 ? b : 2.0));
+        }
+        return nb::none();
+    }
+};
+
 }  // namespace
 
 void register_native_features(nb::module_& m) {
@@ -4157,6 +4563,31 @@ void register_native_features(nb::module_& m) {
           nb::arg("future_horizon"), nb::arg("step_interval"),
           nb::arg("rear_axle_to_center"), nb::arg("math_exact") = false,
           "Fused C-API + C++20 MLPlanner post-transform & InterpolatedTrajectory array builder.");
+    m.def("build_trajectory_from_ego_arrays_c", &build_trajectory_from_ego_arrays_py,
+          nb::arg("current_ego"), nb::arg("future_times_us"),
+          nb::arg("future_poses_xyh"), nb::arg("future_vel_body"), nb::arg("future_acc_body"),
+          nb::arg("rear_axle_to_center"), nb::arg("math_exact") = false,
+          "Fused C-API + C++20 InterpolatedTrajectory.from_ego_arrays builder (with inline C++ heading unwrap).");
+    m.def("unwrap_1d_f64_c", &unwrap_1d_f64_py,
+          nb::arg("angles"),
+          "Fast O(N) C++20 1D angle unwrap matching numpy.unwrap.");
+
+    nb::class_<NativeCityMapHandle>(m, "NativeCityMapHandle")
+        .def(nb::init<const std::string&, int>(), nb::arg("gpkg_path"), nb::arg("num_threads") = 1)
+        .def("proximal_fids", &NativeCityMapHandle::proximal_fids,
+             nb::arg("x"), nb::arg("y"), nb::arg("radius"), nb::arg("layer_codes"))
+        .def("is_in_layer", &NativeCityMapHandle::is_in_layer,
+             nb::arg("x"), nb::arg("y"), nb::arg("layer_code"))
+        .def("all_fids_at", &NativeCityMapHandle::all_fids_at,
+             nb::arg("x"), nb::arg("y"), nb::arg("layer_code"))
+        .def("nearest", &NativeCityMapHandle::nearest,
+             nb::arg("x"), nb::arg("y"), nb::arg("layer_code"))
+        .def("poly_contains", &NativeCityMapHandle::poly_contains,
+             nb::arg("fid"), nb::arg("layer_code"), nb::arg("x"), nb::arg("y"))
+        .def("poly_distance", &NativeCityMapHandle::poly_distance,
+             nb::arg("fid"), nb::arg("layer_code"), nb::arg("x"), nb::arg("y"))
+        .def("baseline_query", &NativeCityMapHandle::baseline_query,
+             nb::arg("id_val"), nb::arg("op"), nb::arg("a"), nb::arg("b") = 0.0, nb::arg("kind") = 0);
 }
 
 }  // namespace nuplan_fast

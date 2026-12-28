@@ -272,8 +272,11 @@ def gdf_live_signature(df: Any) -> Tuple[Any, ...]:
     blocks = getattr(mgr, "blocks", None)
     if blocks is None:
         return (id(df), len(df), idx_id, id(mgr))
-    b_sigs = tuple((id(b.values), id(getattr(b.values, "_data", None))) for b in blocks)
-    return (id(df), len(df), idx_id, id(mgr), b_sigs)
+    b_sigs: List[Tuple[int, int]] = []
+    for b in blocks:
+        bv = b.values
+        b_sigs.append((id(bv), id(getattr(bv, "_data", None))))
+    return (id(df), len(df), idx_id, id(mgr), tuple(b_sigs))
 
 
 def snapshot_gdf_cow_signature(df: Any) -> Tuple[Tuple[Any, ...], Any]:

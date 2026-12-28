@@ -1,9 +1,9 @@
 // C++20 Native External-Planner Closed-Loop Evaluation Session & Fast CPython C-API Builders.
 //
-// Enables ANY custom Python AbstractPlanner (PaSFlow, VNextPlanner, MLPlanner, SimplePlanner,
-// user neural models, etc.) to run DB loading, NativeCityMap, LQRTracker, KinematicBicycleModel,
-// IDMAgents (R mode), and all 18 stock metrics in GIL-free C++20 while calling the user's genuine
-// Python planner.initialize() and planner.compute_trajectory() at every step.
+// Enables ANY custom Python AbstractPlanner (MLPlanner, SimplePlanner, user neural models, etc.)
+// to run DB loading, NativeCityMap, LQRTracker, KinematicBicycleModel, IDMAgents (R mode), and
+// all 18 stock metrics in GIL-free C++20 while calling the user's genuine Python
+// planner.initialize() and planner.compute_trajectory() / compute_planner_trajectories().
 
 #include "native_eval.hpp"
 #include "native_eval_py_helpers.hpp"
@@ -18,6 +18,7 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +57,7 @@ struct ExtPyCache {
     GuardedPyType g_tracked_objs;
     GuardedPyType g_tl_data;
     GuardedPyType g_sim_iter;
+    GuardedPyType g_vehicle_params;
 
     // Enum members (borrowed immortal refs)
     PyObject* obj_types[8]{nullptr};
@@ -110,6 +112,12 @@ struct ExtPyCache {
     PyObject* s_past_trajectory{nullptr};
     PyObject* s_velocity{nullptr};
     PyObject* s_tracked_objects{nullptr};
+    PyObject* s__ranges_per_type{nullptr};
+
+    PyObject* s_width{nullptr};
+    PyObject* s_length{nullptr};
+    PyObject* s_height{nullptr};
+    PyObject* s_rear_length{nullptr};
 
     PyObject* s_status{nullptr};
     PyObject* s_lane_connector_id{nullptr};
@@ -137,7 +145,8 @@ inline bool refresh_ext_py_guards() noexcept {
            c.g_static.refresh() &&
            c.g_tracked_objs.refresh() &&
            c.g_tl_data.refresh() &&
-           c.g_sim_iter.refresh();
+           c.g_sim_iter.refresh() &&
+           c.g_vehicle_params.refresh();
 }
 
 bool ensure_ext_py_cache() {
@@ -164,6 +173,17 @@ bool ensure_ext_py_cache() {
         !c.g_sim_iter.init(
             "nuplan.planning.simulation.simulation_time_controller.simulation_iteration",
             "SimulationIteration",
+            false,
+            false,
+            0,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            true) ||
+        !c.g_vehicle_params.init(
+            "nuplan.common.actor_state.vehicle_parameters",
+            "VehicleParameters",
             false,
             false,
             0,
@@ -263,6 +283,12 @@ bool ensure_ext_py_cache() {
     c.s_past_trajectory = intern("past_trajectory");
     c.s_velocity = intern("velocity");
     c.s_tracked_objects = intern("tracked_objects");
+    c.s__ranges_per_type = intern("_ranges_per_type");
+
+    c.s_width = intern("width");
+    c.s_length = intern("length");
+    c.s_height = intern("height");
+    c.s_rear_length = intern("rear_length");
 
     c.s_status = intern("status");
     c.s_lane_connector_id = intern("lane_connector_id");
@@ -415,22 +441,52 @@ inline PyObject* make_py_iteration(int64_t ts_us, int64_t index) {
     return it;
 }
 
+struct ScenarioVpFloatCache {
+    PyObject* o_len{nullptr};
+    PyObject* o_wid{nullptr};
+    PyObject* o_hgt{nullptr};
+    PyObject* o_r{nullptr};
+
+    ~ScenarioVpFloatCache() { clear(); }
+    void clear() noexcept {
+        Py_XDECREF(o_len); o_len = nullptr;
+        Py_XDECREF(o_wid); o_wid = nullptr;
+        Py_XDECREF(o_hgt); o_hgt = nullptr;
+        Py_XDECREF(o_r); o_r = nullptr;
+    }
+    bool ensure(const NativeVehicleParams& vp) noexcept {
+        if (o_len && o_wid && o_hgt && o_r) [[likely]] return true;
+        clear();
+        o_len = PyFloat_FromDouble(vp.length);
+        o_wid = PyFloat_FromDouble(vp.width);
+        o_hgt = PyFloat_FromDouble(vp.height);
+        o_r = PyFloat_FromDouble(vp.rear_axle_to_center);
+        if (!o_len || !o_wid || !o_hgt || !o_r) {
+            clear();
+            return false;
+        }
+        return true;
+    }
+};
+
 PyObject* make_py_ego_state(
     const NativeEgoState& e,
     const NativeVehicleParams& vp,
     PyObject* py_vp,
-    bool math_exact) {
+    bool math_exact,
+    ScenarioVpFloatCache* vp_cache = nullptr) {
     const auto& c = g_ext_py;
 
     PyObject* center_se2 = make_py_se2(e.cx, e.cy, e.ra_h);
     PyObject* ra_se2 = make_py_se2(e.ra_x, e.ra_y, e.ra_h);
     PyObject* cf = nullptr;
     int cf_ok = 0;
+    const bool use_cache = (vp_cache != nullptr && vp_cache->ensure(vp));
     if (center_se2 && ra_se2) {
         if (c.g_car_fp.fast_ok) [[likely]] {
-            PyObject* o_len = PyFloat_FromDouble(vp.length);
-            PyObject* o_wid = PyFloat_FromDouble(vp.width);
-            PyObject* o_hgt = PyFloat_FromDouble(vp.height);
+            PyObject* o_len = use_cache ? (Py_INCREF(vp_cache->o_len), vp_cache->o_len) : PyFloat_FromDouble(vp.length);
+            PyObject* o_wid = use_cache ? (Py_INCREF(vp_cache->o_wid), vp_cache->o_wid) : PyFloat_FromDouble(vp.width);
+            PyObject* o_hgt = use_cache ? (Py_INCREF(vp_cache->o_hgt), vp_cache->o_hgt) : PyFloat_FromDouble(vp.height);
             cf = (o_len && o_wid && o_hgt) ? c.g_car_fp.alloc_fast() : nullptr;
             if (cf) {
                 if (math_exact) {
@@ -484,7 +540,7 @@ PyObject* make_py_ego_state(
         return nullptr;
     }
 
-    PyObject* o_r = PyFloat_FromDouble(vp.rear_axle_to_center);
+    PyObject* o_r = use_cache ? (Py_INCREF(vp_cache->o_r), vp_cache->o_r) : PyFloat_FromDouble(vp.rear_axle_to_center);
     PyObject* o_av = make_py_float_fast(e.ang_vel);
     PyObject* o_aa = make_py_float_fast(e.ang_acc);
     PyObject* o_sr = make_py_float_fast(e.tire_sr);
@@ -959,6 +1015,79 @@ PyObject* make_py_tracked_objects(
     if (c.g_tracked_objs.fast_ok) [[likely]] {
         tos = c.g_tracked_objs.alloc_fast();
         ok = tos != nullptr && PyObject_GenericSetAttr(tos, c.s_tracked_objects, lst) == 0;
+        if (ok) {
+            // Pre-populate TrackedObjects._ranges_per_type cached_property in C++ (eliminates O(N) Python scan!)
+            PyObject* ranges_dict = PyDict_New();
+            if (!ranges_dict) {
+                ok = 0;
+            } else {
+                if (n > 0) {
+                    uint8_t last_t = std::min<uint8_t>(static_cast<uint8_t>(objs[order[0]].type), 7U);
+                    size_t start_r = 0;
+                    bool seen[8]{};
+                    auto put_range = [&](uint8_t t, size_t a, size_t b) -> bool {
+                        PyObject* pa = PyLong_FromSize_t(a);
+                        PyObject* pb = PyLong_FromSize_t(b);
+                        if (!pa || !pb) {
+                            Py_XDECREF(pa);
+                            Py_XDECREF(pb);
+                            return false;
+                        }
+                        PyObject* tup = PyTuple_New(2);
+                        if (!tup) {
+                            Py_DECREF(pa);
+                            Py_DECREF(pb);
+                            return false;
+                        }
+                        PyTuple_SET_ITEM(tup, 0, pa);
+                        PyTuple_SET_ITEM(tup, 1, pb);
+                        const int rc = PyDict_SetItem(ranges_dict, c.obj_types[t], tup);
+                        Py_DECREF(tup);
+                        seen[t] = true;
+                        return rc == 0;
+                    };
+                    for (size_t idx = 0; idx < n && ok; ++idx) {
+                        const uint8_t cur_t = std::min<uint8_t>(static_cast<uint8_t>(objs[order[idx]].type), 7U);
+                        if (cur_t != last_t) {
+                            if (!put_range(last_t, start_r, idx)) ok = 0;
+                            start_r = idx;
+                            last_t = cur_t;
+                        }
+                    }
+                    if (ok && !put_range(last_t, start_r, n)) ok = 0;
+                    PyObject* end_tup = nullptr;
+                    for (uint8_t t = 0; t < 8 && ok; ++t) {
+                        if (!seen[t]) {
+                            if (!end_tup) {
+                                PyObject* pn0 = PyLong_FromSize_t(n);
+                                PyObject* pn1 = PyLong_FromSize_t(n);
+                                if (!pn0 || !pn1) {
+                                    Py_XDECREF(pn0);
+                                    Py_XDECREF(pn1);
+                                    ok = 0;
+                                    break;
+                                }
+                                end_tup = PyTuple_New(2);
+                                if (!end_tup) {
+                                    Py_DECREF(pn0);
+                                    Py_DECREF(pn1);
+                                    ok = 0;
+                                    break;
+                                }
+                                PyTuple_SET_ITEM(end_tup, 0, pn0);
+                                PyTuple_SET_ITEM(end_tup, 1, pn1);
+                            }
+                            if (PyDict_SetItem(ranges_dict, c.obj_types[t], end_tup) != 0) ok = 0;
+                        }
+                    }
+                    Py_XDECREF(end_tup);
+                }
+                if (ok && PyObject_GenericSetAttr(tos, c.s__ranges_per_type, ranges_dict) != 0) {
+                    ok = 0;
+                }
+                Py_DECREF(ranges_dict);
+            }
+        }
     } else {
         PyObject* cls_ref = c.g_tracked_objs.live_cls_newref();
         tos = cls_ref ? PyObject_CallOneArg(cls_ref, lst) : nullptr;
@@ -1068,6 +1197,7 @@ public:
     std::vector<NativeExternalSimSlot> slots;
     std::vector<NativeScenarioMetricsOut> metrics_out;
     std::vector<ScenarioTrackIntern> track_interns;
+    std::vector<ScenarioVpFloatCache> vp_caches;
 
     NativeExternalDbGroup(
         nb::list specs_list,
@@ -1126,6 +1256,7 @@ public:
         slots.resize(n);
         metrics_out.resize(n);
         track_interns.resize(n);
+        vp_caches.resize(n);
         ok = true;
     }
 
@@ -1167,7 +1298,7 @@ public:
         const size_t np = db.past_ego.size();
         nb::list past_egos;
         for (size_t pi = 0; pi < np; ++pi) {
-            PyObject* pe = make_py_ego_state(db.past_ego[pi], sp.vehicle, py_vp.ptr(), math_exact);
+            PyObject* pe = make_py_ego_state(db.past_ego[pi], sp.vehicle, py_vp.ptr(), math_exact, &vp_caches[idx]);
             if (!pe) throw nb::python_error();
             past_egos.append(nb::steal(pe));
         }
@@ -1187,7 +1318,7 @@ public:
             return nb::make_tuple(false, nb::str("Short scenario (<=3 frames) with metrics"), nb::none(), nb::none(), 0, nb::none(), 0, nb::none(), nb::none(), nb::none());
         }
 
-        PyObject* py_ego0 = make_py_ego_state(ego0, sp.vehicle, py_vp.ptr(), math_exact);
+        PyObject* py_ego0 = make_py_ego_state(ego0, sp.vehicle, py_vp.ptr(), math_exact, &vp_caches[idx]);
         if (!py_ego0) throw nb::python_error();
         PyObject* py_tl0 = make_py_tl_list(tl_ptr, n_tl, ego0.time_us);
         if (!py_tl0) {
@@ -1442,6 +1573,7 @@ public:
             db_vec[idx] = NativeDbScenarioData{};
         }
         track_interns[idx].clear();
+        vp_caches[idx].clear();
         return nb::make_tuple(met_ok, nb::str(err.c_str()));
     }
 
@@ -1450,6 +1582,7 @@ public:
         slots[idx].reset();
         db_vec[idx] = NativeDbScenarioData{};
         track_interns[idx].clear();
+        vp_caches[idx].clear();
     }
 
     nb::object pack_metrics(nb::list indices_list) {
@@ -1519,7 +1652,7 @@ private:
             throw std::runtime_error("Failed to refresh Python state class guards");
         }
 
-        PyObject* py_ego = make_py_ego_state(next_ego, specs[idx].vehicle, py_vp.ptr(), math_exact);
+        PyObject* py_ego = make_py_ego_state(next_ego, specs[idx].vehicle, py_vp.ptr(), math_exact, &vp_caches[idx]);
         if (!py_ego) throw nb::python_error();
         PyObject* py_tl = make_py_tl_list(tl_ptr, n_tl, next_ego.time_us);
         if (!py_tl) {
@@ -1541,6 +1674,411 @@ private:
             nb::steal(py_iter));
     }
 };
+
+// ---------------------------------------------------------------------------
+// Fast guarded C-API EgoState.build_from_rear_axle (10x+ faster for external planners!)
+// ---------------------------------------------------------------------------
+nb::object build_ego_state_from_rear_axle_py(
+    nb::object rear_axle_pose,
+    nb::object rear_axle_velocity_2d,
+    nb::object rear_axle_acceleration_2d,
+    nb::object tire_steering_angle,
+    nb::object time_point,
+    nb::object vehicle_parameters,
+    nb::object is_in_auto_mode,
+    nb::object angular_vel,
+    nb::object angular_accel,
+    nb::object tire_steering_rate,
+    bool math_exact) {
+    if (!g_ext_py.initialized) {
+        if (!ensure_ext_py_cache()) return nb::none();
+    } else {
+        auto& mut_c = g_ext_py;
+        if (!mut_c.g_ego_state.refresh() || !mut_c.g_car_fp.refresh() || !mut_c.g_dyn_car.refresh() ||
+            !mut_c.g_se2.refresh() || !mut_c.g_vehicle_params.refresh()) {
+            return nb::none();
+        }
+    }
+    const auto& c = g_ext_py;
+    if (!c.g_ego_state.fast_ok || !c.g_car_fp.fast_ok || !c.g_dyn_car.fast_ok ||
+        !c.g_se2.fast_ok || !c.g_vehicle_params.fast_ok) {
+        return nb::none();
+    }
+
+    PyObject* ra_obj = rear_axle_pose.ptr();
+    PyObject* vp_obj = vehicle_parameters.ptr();
+    if (Py_TYPE(ra_obj) != c.g_se2.fast_tp || Py_TYPE(vp_obj) != c.g_vehicle_params.fast_tp) {
+        return nb::none();
+    }
+
+    // Read StateSE2 slots directly; fall back to Python on non-float scalar types (e.g. Decimal/np.float32).
+    PyObject* ox = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ra_obj) + c.g_se2.slot_offsets[0]);
+    PyObject* oy = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ra_obj) + c.g_se2.slot_offsets[1]);
+    PyObject* oh = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ra_obj) + c.g_se2.slot_offsets[2]);
+    if (!ox || !oy || !oh || !PyFloat_CheckExact(ox) || !PyFloat_CheckExact(oy) || !PyFloat_CheckExact(oh)) {
+        return nb::none();
+    }
+    const double rx = PyFloat_AS_DOUBLE(ox);
+    const double ry = PyFloat_AS_DOUBLE(oy);
+    const double rh = PyFloat_AS_DOUBLE(oh);
+
+    // Read VehicleParameters fields directly from __dict__ (mutation-safe, zero property dispatch).
+    PyObject* vp_d = PyObject_GenericGetDict(vp_obj, nullptr);
+    if (!vp_d) {
+        PyErr_Clear();
+        return nb::none();
+    }
+    PyObject* o_wid = PyDict_GetItem(vp_d, c.s_width);
+    PyObject* o_len = PyDict_GetItem(vp_d, c.s_length);
+    PyObject* o_hgt = PyDict_GetItem(vp_d, c.s_height);
+    PyObject* o_rl = PyDict_GetItem(vp_d, c.s_rear_length);
+    if (!o_wid || !o_len || !o_hgt || !o_rl ||
+        !PyFloat_CheckExact(o_wid) || !PyFloat_CheckExact(o_len) || !PyFloat_CheckExact(o_rl) ||
+        !(PyFloat_CheckExact(o_hgt) || o_hgt == Py_None)) {
+        Py_DECREF(vp_d);
+        return nb::none();
+    }
+    const double r = (PyFloat_AS_DOUBLE(o_len) / 2.0) - PyFloat_AS_DOUBLE(o_rl);
+    Py_INCREF(o_wid);
+    Py_INCREF(o_len);
+    Py_INCREF(o_hgt);
+    Py_DECREF(vp_d);
+
+    double ch = std::numeric_limits<double>::quiet_NaN();
+    double sh = std::numeric_limits<double>::quiet_NaN();
+    if (std::isfinite(rh)) [[likely]] {
+        ch = std::cos(rh);
+        sh = std::sin(rh);
+    }
+    const double cx = rx + r * ch;
+    const double cy = ry + r * sh;
+
+    PyObject* center_se2 = make_py_se2(cx, cy, rh);
+    if (!center_se2) {
+        Py_DECREF(o_wid);
+        Py_DECREF(o_len);
+        Py_DECREF(o_hgt);
+        throw nb::python_error();
+    }
+
+    PyObject* cf = c.g_car_fp.alloc_fast();
+    int cf_ok = 0;
+    if (cf) {
+        if (math_exact) {
+            cf_ok =
+                PyObject_GenericSetAttr(cf, c.s__center, center_se2) == 0 &&
+                PyObject_GenericSetAttr(cf, c.s__length, o_len) == 0 &&
+                PyObject_GenericSetAttr(cf, c.s__width, o_wid) == 0 &&
+                PyObject_GenericSetAttr(cf, c.s__height, o_hgt) == 0 &&
+                PyObject_GenericSetAttr(cf, c.s__vehicle_parameters, vp_obj) == 0 &&
+                PyObject_GenericSetAttr(cf, c.s__exact_rear_axle, ra_obj) == 0;
+        } else {
+            // Exact match to fast_car_rear_axle(center, r) in algo_exact mode: cx + (-r)*cos(h)
+            const double d_neg = -r;
+            const double ra_rt_x = cx + d_neg * ch;
+            const double ra_rt_y = cy + d_neg * sh;
+            PyObject* ra_rt = nullptr;
+            bool owns_ra_rt = false;
+            if (std::memcmp(&ra_rt_x, &rx, sizeof(double)) == 0 &&
+                std::memcmp(&ra_rt_y, &ry, sizeof(double)) == 0) {
+                ra_rt = ra_obj;
+            } else {
+                ra_rt = make_py_se2(ra_rt_x, ra_rt_y, rh);
+                owns_ra_rt = true;
+            }
+            if (ra_rt) {
+                PyObject* cf_d = PyObject_GenericGetDict(cf, nullptr);
+                cf_ok =
+                    cf_d != nullptr &&
+                    PyDict_SetItem(cf_d, c.s__center, center_se2) == 0 &&
+                    PyDict_SetItem(cf_d, c.s__length, o_len) == 0 &&
+                    PyDict_SetItem(cf_d, c.s__width, o_wid) == 0 &&
+                    PyDict_SetItem(cf_d, c.s__height, o_hgt) == 0 &&
+                    PyDict_SetItem(cf_d, c.s__vehicle_parameters, vp_obj) == 0 &&
+                    PyDict_SetItem(cf_d, c.s__exact_rear_axle, ra_obj) == 0 &&
+                    PyDict_SetItem(cf_d, c.s_rear_axle, ra_rt) == 0;
+                Py_XDECREF(cf_d);
+                if (owns_ra_rt) Py_DECREF(ra_rt);
+            }
+        }
+    }
+    Py_DECREF(center_se2);
+    Py_DECREF(o_wid);
+    Py_DECREF(o_len);
+    Py_DECREF(o_hgt);
+    if (!cf_ok) {
+        Py_XDECREF(cf);
+        throw nb::python_error();
+    }
+
+    PyObject* o_r = PyFloat_FromDouble(r);
+    PyObject* dcs = o_r ? c.g_dyn_car.alloc_fast() : nullptr;
+    PyObject* dcs_d = dcs ? PyObject_GenericGetDict(dcs, nullptr) : nullptr;
+    int dcs_ok =
+        dcs_d != nullptr &&
+        PyDict_SetItem(dcs_d, c.s__rear_axle_to_center_dist, o_r) == 0 &&
+        PyDict_SetItem(dcs_d, c.s__angular_velocity, angular_vel.ptr()) == 0 &&
+        PyDict_SetItem(dcs_d, c.s__angular_acceleration, angular_accel.ptr()) == 0 &&
+        PyDict_SetItem(dcs_d, c.s__rear_axle_velocity_2d, rear_axle_velocity_2d.ptr()) == 0 &&
+        PyDict_SetItem(dcs_d, c.s__rear_axle_acceleration_2d, rear_axle_acceleration_2d.ptr()) == 0 &&
+        PyDict_SetItem(dcs_d, c.s__tire_steering_rate, tire_steering_rate.ptr()) == 0;
+    Py_XDECREF(dcs_d);
+    Py_XDECREF(o_r);
+    if (!dcs_ok) {
+        Py_XDECREF(dcs);
+        Py_DECREF(cf);
+        throw nb::python_error();
+    }
+
+    PyObject* ego = c.g_ego_state.alloc_fast();
+    PyObject* ego_d = ego ? PyObject_GenericGetDict(ego, nullptr) : nullptr;
+    int ego_ok =
+        ego_d != nullptr &&
+        PyDict_SetItem(ego_d, c.s__car_footprint, cf) == 0 &&
+        PyDict_SetItem(ego_d, c.s__tire_steering_angle, tire_steering_angle.ptr()) == 0 &&
+        PyDict_SetItem(ego_d, c.s__is_in_auto_mode, is_in_auto_mode.ptr()) == 0 &&
+        PyDict_SetItem(ego_d, c.s__time_point, time_point.ptr()) == 0 &&
+        PyDict_SetItem(ego_d, c.s__dynamic_car_state, dcs) == 0;
+    Py_XDECREF(ego_d);
+    Py_DECREF(cf);
+    Py_DECREF(dcs);
+    if (!ego_ok) {
+        Py_XDECREF(ego);
+        throw nb::python_error();
+    }
+    return nb::steal(ego);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-group GIL-free parallel wave stepper for batched external planners
+// Each job tuple: (group, local_idx, t_us, rx_or_lin, ry_or_none, rh, h_unw_or_none, vp)
+// ---------------------------------------------------------------------------
+struct ScopedPyBufExt {
+    Py_buffer view{};
+    bool active{false};
+    ScopedPyBufExt() = default;
+    ScopedPyBufExt(const ScopedPyBufExt&) = delete;
+    ScopedPyBufExt& operator=(const ScopedPyBufExt&) = delete;
+    ScopedPyBufExt(ScopedPyBufExt&& o) noexcept : view(o.view), active(o.active) {
+        o.active = false;
+    }
+    ~ScopedPyBufExt() {
+        if (active) PyBuffer_Release(&view);
+    }
+    bool acquire(PyObject* obj, int flags) noexcept {
+        if (PyObject_GetBuffer(obj, &view, flags) != 0) return false;
+        active = true;
+        return true;
+    }
+};
+
+nb::list step_batch_groups_py(nb::list jobs_list, int num_threads) {
+    const size_t m = nb::len(jobs_list);
+    nb::list out_list;
+    if (m == 0) return out_list;
+    if (!ensure_ext_py_cache()) {
+        throw std::runtime_error("Failed to initialize/refresh external Python class guards");
+    }
+
+    struct BatchJob {
+        NativeExternalDbGroup* grp{nullptr};
+        size_t idx{0};
+        const int64_t* t_us{nullptr};
+        const double* rx{nullptr};
+        const double* ry{nullptr};
+        const double* rh{nullptr};
+        const double* h_unw{nullptr};
+        size_t k_len{0};
+        size_t rx_stride{1};
+        size_t ry_stride{1};
+        PyObject* py_vp{nullptr};
+
+        ScopedPyBufExt b_t;
+        ScopedPyBufExt b_x;
+        ScopedPyBufExt b_y;
+        ScopedPyBufExt b_h;
+        ScopedPyBufExt b_hu;
+
+        bool step_ok{false};
+        std::string err;
+        size_t next_step{0};
+        size_t n_sim{0};
+        size_t n_obs{0};
+        size_t n_tl{0};
+        bool done{true};
+        NativeEgoState next_ego{};
+        const NativeBoxObj* obs_ptr{nullptr};
+        const NativeTlEntry* tl_ptr{nullptr};
+    };
+
+    std::vector<BatchJob> jobs(m);
+    std::unordered_set<uint64_t> seen_slots;
+    seen_slots.reserve(m * 2 + 1);
+
+    for (size_t i = 0; i < m; ++i) {
+        nb::tuple jt = nb::cast<nb::tuple>(jobs_list[i]);
+        if (nb::len(jt) != 8) {
+            throw nb::value_error("step_batch_groups_c job must be an 8-tuple");
+        }
+        auto* grp = nb::cast<NativeExternalDbGroup*>(jt[0]);
+        const size_t idx = nb::cast<size_t>(jt[1]);
+        if (!grp || !grp->ok || idx >= grp->specs.size()) {
+            throw std::out_of_range("Invalid group or scenario index in step_batch_groups_c");
+        }
+        const uint64_t skey = (reinterpret_cast<uintptr_t>(grp) * 0x9e3779b97f4a7c15ULL) ^ static_cast<uint64_t>(idx);
+        if (!seen_slots.insert(skey).second) {
+            // Double-check exact collision vs true duplicate
+            for (size_t prev = 0; prev < i; ++prev) {
+                if (jobs[prev].grp == grp && jobs[prev].idx == idx) {
+                    throw nb::value_error("Duplicate (group, idx) slot in step_batch_groups_c");
+                }
+            }
+        }
+        auto& job = jobs[i];
+        job.grp = grp;
+        job.idx = idx;
+        job.py_vp = jt[7].ptr();
+
+        PyObject* o_t = jt[2].ptr();
+        PyObject* o_x = jt[3].ptr();
+        PyObject* o_y = jt[4].ptr();
+        PyObject* o_h = jt[5].ptr();
+        PyObject* o_hu = jt[6].ptr();
+
+        constexpr int kCContig = PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+        auto is_i64_fmt = [](const char* f) noexcept -> bool {
+            if (!f) return false;
+            if (*f == '@' || *f == '=' || *f == '<') ++f;
+            return (*f == 'q' || *f == 'l') && f[1] == '\0';
+        };
+        auto is_f64_fmt = [](const char* f) noexcept -> bool {
+            if (!f) return false;
+            if (*f == '@' || *f == '=' || *f == '<') ++f;
+            return (*f == 'd') && f[1] == '\0';
+        };
+        if (!job.b_t.acquire(o_t, kCContig) || job.b_t.view.ndim != 1 ||
+            job.b_t.view.itemsize != sizeof(int64_t) || !is_i64_fmt(job.b_t.view.format)) {
+            throw nb::value_error("t_us must be 1D C-contiguous int64 array");
+        }
+        job.k_len = static_cast<size_t>(job.b_t.view.shape[0]);
+        job.t_us = static_cast<const int64_t*>(job.b_t.view.buf);
+
+        if (job.k_len > 0) {
+            if (!job.b_x.acquire(o_x, kCContig) || job.b_x.view.itemsize != sizeof(double) ||
+                !is_f64_fmt(job.b_x.view.format)) {
+                throw nb::value_error("rx_or_lin must be C-contiguous float64 array");
+            }
+            if (!job.b_h.acquire(o_h, kCContig) || job.b_h.view.ndim != 1 ||
+                static_cast<size_t>(job.b_h.view.shape[0]) != job.k_len ||
+                job.b_h.view.itemsize != sizeof(double) || !is_f64_fmt(job.b_h.view.format)) {
+                throw nb::value_error("rh must be 1D C-contiguous float64 array matching t_us");
+            }
+            job.rh = static_cast<const double*>(job.b_h.view.buf);
+
+            if (o_y == Py_None) {
+                if (job.b_x.view.ndim != 2 || static_cast<size_t>(job.b_x.view.shape[0]) != job.k_len ||
+                    job.b_x.view.shape[1] < 3) {
+                    throw nb::value_error("linear_2d must have shape (K, >=3)");
+                }
+                const size_t stride = static_cast<size_t>(job.b_x.view.shape[1]);
+                const auto* lp = static_cast<const double*>(job.b_x.view.buf);
+                job.rx = lp + 1;
+                job.ry = lp + 2;
+                job.rx_stride = stride;
+                job.ry_stride = stride;
+            } else {
+                if (job.b_x.view.ndim != 1 || static_cast<size_t>(job.b_x.view.shape[0]) != job.k_len) {
+                    throw nb::value_error("rx must be 1D float64 array matching t_us");
+                }
+                if (!job.b_y.acquire(o_y, kCContig) || job.b_y.view.ndim != 1 ||
+                    static_cast<size_t>(job.b_y.view.shape[0]) != job.k_len ||
+                    job.b_y.view.itemsize != sizeof(double) || !is_f64_fmt(job.b_y.view.format)) {
+                    throw nb::value_error("ry must be 1D C-contiguous float64 array matching t_us");
+                }
+                job.rx = static_cast<const double*>(job.b_x.view.buf);
+                job.ry = static_cast<const double*>(job.b_y.view.buf);
+                job.rx_stride = 1;
+                job.ry_stride = 1;
+            }
+            if (o_hu != Py_None) {
+                if (!job.b_hu.acquire(o_hu, kCContig) || job.b_hu.view.ndim != 1 ||
+                    static_cast<size_t>(job.b_hu.view.shape[0]) != job.k_len ||
+                    job.b_hu.view.itemsize != sizeof(double) || !is_f64_fmt(job.b_hu.view.format)) {
+                    throw nb::value_error("h_unw must be 1D C-contiguous float64 array matching t_us");
+                }
+                job.h_unw = static_cast<const double*>(job.b_hu.view.buf);
+            }
+        }
+    }
+
+    auto run_one = [&](size_t i) {
+        auto& job = jobs[i];
+        auto* grp = job.grp;
+        const size_t idx = job.idx;
+        job.step_ok = step_native_external_slot(
+            grp->slots[idx], grp->specs[idx], grp->db_vec[idx], *grp->cmap, grp->math_exact,
+            job.t_us, job.rx, job.ry, job.rh, job.k_len, job.err,
+            job.rx_stride, job.ry_stride, job.h_unw);
+        if (job.step_ok) {
+            (void)get_native_external_slot_view(
+                grp->slots[idx], grp->db_vec[idx],
+                job.next_step, job.n_sim, job.done, job.next_ego,
+                job.obs_ptr, job.n_obs, job.tl_ptr, job.n_tl);
+        }
+    };
+
+    {
+        nb::gil_scoped_release release;
+        const int n_th = std::min<int>(std::max(1, num_threads), static_cast<int>(m));
+        if (n_th <= 1 || m <= 2) {
+            for (size_t i = 0; i < m; ++i) run_one(i);
+        } else {
+            std::atomic<size_t> cursor{0};
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(n_th));
+            for (int t = 0; t < n_th; ++t) {
+                ths.emplace_back([&]() {
+                    while (true) {
+                        const size_t i = cursor.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= m) break;
+                        run_one(i);
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+        }
+    }
+
+    for (size_t i = 0; i < m; ++i) {
+        const auto& job = jobs[i];
+        if (!job.step_ok) {
+            out_list.append(nb::make_tuple(false, nb::str(job.err.c_str()), true, nb::none(), nb::none(), nb::none()));
+            continue;
+        }
+        if (job.done) {
+            out_list.append(nb::make_tuple(true, nb::str(""), true, nb::none(), nb::none(), nb::none()));
+            continue;
+        }
+        auto* grp = job.grp;
+        PyObject* py_ego = make_py_ego_state(
+            job.next_ego, grp->specs[job.idx].vehicle, job.py_vp, grp->math_exact, &grp->vp_caches[job.idx]);
+        if (!py_ego) throw nb::python_error();
+        PyObject* py_tl = make_py_tl_list(job.tl_ptr, job.n_tl, job.next_ego.time_us);
+        if (!py_tl) {
+            Py_DECREF(py_ego);
+            throw nb::python_error();
+        }
+        PyObject* py_iter = make_py_iteration(job.next_ego.time_us, static_cast<int64_t>(job.next_step));
+        if (!py_iter) {
+            Py_DECREF(py_ego);
+            Py_DECREF(py_tl);
+            throw nb::python_error();
+        }
+        out_list.append(
+            nb::make_tuple(true, nb::str(""), false, nb::steal(py_ego), nb::steal(py_tl), nb::steal(py_iter)));
+    }
+    return out_list;
+}
 
 nb::dict build_external_py_samples_for_test_py(nb::object py_vp, bool math_exact) {
     if (!ensure_ext_py_cache()) {
@@ -1657,6 +2195,29 @@ nb::dict build_external_py_samples_for_test_py(nb::object py_vp, bool math_exact
 }
 
 void register_native_external_eval(nb::module_& m) {
+    m.def(
+        "build_ego_state_from_rear_axle_c",
+        &build_ego_state_from_rear_axle_py,
+        nb::arg("rear_axle_pose"),
+        nb::arg("rear_axle_velocity_2d"),
+        nb::arg("rear_axle_acceleration_2d"),
+        nb::arg("tire_steering_angle"),
+        nb::arg("time_point"),
+        nb::arg("vehicle_parameters"),
+        nb::arg("is_in_auto_mode") = true,
+        nb::arg("angular_vel") = 0.0,
+        nb::arg("angular_accel") = 0.0,
+        nb::arg("tire_steering_rate") = 0.0,
+        nb::arg("math_exact") = false,
+        "Fast guarded C-API EgoState.build_from_rear_axle constructor (returns None to fall back on subclasses).");
+
+    m.def(
+        "step_batch_groups_c",
+        &step_batch_groups_py,
+        nb::arg("jobs"),
+        nb::arg("num_threads") = 1,
+        "GIL-free parallel C++20 wave stepper across one or multiple NativeExternalDbGroup slots.");
+
     m.def(
         "_build_external_py_samples_for_test_c",
         &build_external_py_samples_for_test_py,

@@ -131,9 +131,10 @@ def _build_shapely_polygon_from_rings(parts_rings: List[List[np.ndarray]]) -> An
 class _NativePolyline(PolylineMapObject):
     """C++20 NativeCityMap-backed ``PolylineMapObject`` (lazy Shapely LineString, cached discrete_path)."""
 
-    def __init__(self, cpp: Any, gpkg_path: str, id_val: int, kind: int) -> None:
+    def __init__(self, cpp: Any, gpkg_path: str, id_val: int, kind: int, handle: Any = None) -> None:
         # kind: 0 = baseline (id_val = bl_idx), 1 = boundary (id_val = boundary_fid)
         self._cpp = cpp
+        self._handle = handle
         self._gpkg_path = gpkg_path
         self._id_val = int(id_val)
         self._kind = int(kind)
@@ -177,9 +178,13 @@ class _NativePolyline(PolylineMapObject):
         return [StateSE2(x, y, h) for x, y, h in zip(xs, ys, hs)]
 
     def get_nearest_arc_length_from_position(self, point: Point2D) -> float:
-        res = self._cpp.native_map_baseline_query_c(
-            self._gpkg_path, self._id_val, 1, float(point.x), float(point.y), self._kind
-        )
+        h = self._handle
+        if h is not None:
+            res = h.baseline_query(self._id_val, 1, float(point.x), float(point.y), self._kind)
+        else:
+            res = self._cpp.native_map_baseline_query_c(
+                self._gpkg_path, self._id_val, 1, float(point.x), float(point.y), self._kind
+            )
         if res is not None:
             return float(res)
         from shapely.geometry import Point
@@ -187,9 +192,13 @@ class _NativePolyline(PolylineMapObject):
         return float(self.linestring.project(Point(point.x, point.y)))
 
     def get_nearest_pose_from_position(self, point: Point2D) -> StateSE2:
-        res = self._cpp.native_map_baseline_query_c(
-            self._gpkg_path, self._id_val, 0, float(point.x), float(point.y), self._kind
-        )
+        h = self._handle
+        if h is not None:
+            res = h.baseline_query(self._id_val, 0, float(point.x), float(point.y), self._kind)
+        else:
+            res = self._cpp.native_map_baseline_query_c(
+                self._gpkg_path, self._id_val, 0, float(point.x), float(point.y), self._kind
+            )
         if res is not None:
             return StateSE2(float(res[0]), float(res[1]), float(res[2]))
         from shapely.geometry import Point
@@ -198,24 +207,32 @@ class _NativePolyline(PolylineMapObject):
         return self.get_state_at_arc_length(s)
 
     def get_state_at_arc_length(self, arc_length: float) -> StateSE2:
-        res = self._cpp.native_map_baseline_query_c(
-            self._gpkg_path, self._id_val, 2, float(arc_length), 0.0, self._kind
-        )
+        h = self._handle
+        if h is not None:
+            res = h.baseline_query(self._id_val, 2, float(arc_length), 0.0, self._kind)
+        else:
+            res = self._cpp.native_map_baseline_query_c(
+                self._gpkg_path, self._id_val, 2, float(arc_length), 0.0, self._kind
+            )
         if res is not None:
             return StateSE2(float(res[0]), float(res[1]), float(res[2]))
         p1 = self.linestring.interpolate(arc_length)
         p2 = self.linestring.interpolate(arc_length + 0.5)
         if p2 == p1:
             p2 = self.linestring.interpolate(arc_length - 0.5)
-            h = math.atan2(p1.y - p2.y, p1.x - p2.x)
+            h_ang = math.atan2(p1.y - p2.y, p1.x - p2.x)
         else:
-            h = math.atan2(p2.y - p1.y, p2.x - p1.x)
-        return StateSE2(p1.x, p1.y, h)
+            h_ang = math.atan2(p2.y - p1.y, p2.x - p1.x)
+        return StateSE2(p1.x, p1.y, h_ang)
 
     def get_curvature_at_arc_length(self, arc_length: float) -> float:
-        res = self._cpp.native_map_baseline_query_c(
-            self._gpkg_path, self._id_val, 3, float(arc_length), 2.0, self._kind
-        )
+        h = self._handle
+        if h is not None:
+            res = h.baseline_query(self._id_val, 3, float(arc_length), 2.0, self._kind)
+        else:
+            res = self._cpp.native_map_baseline_query_c(
+                self._gpkg_path, self._id_val, 3, float(arc_length), 2.0, self._kind
+            )
         if res is not None:
             return float(res)
         from nuplan.common.maps.nuplan_map.utils import estimate_curvature_along_path
@@ -227,11 +244,15 @@ class _NativePolyMixin:
     """Shared C++20 polygon methods (zero-Shapely containment/distance, lazy Shapely ``.polygon``)."""
 
     _cpp: Any
+    _handle: Any
     _gpkg_path: str
     _fid_int: int
     _layer_code: int
 
     def contains_point(self, point: Point2D) -> bool:
+        h = self._handle
+        if h is not None:
+            return bool(h.poly_contains(self._fid_int, self._layer_code, float(point.x), float(point.y)))
         return bool(
             self._cpp.native_map_poly_contains_c(
                 self._gpkg_path, self._fid_int, self._layer_code, float(point.x), float(point.y)
@@ -239,6 +260,9 @@ class _NativePolyMixin:
         )
 
     def _native_distance_to_point(self, x: float, y: float) -> float:
+        h = self._handle
+        if h is not None:
+            return float(h.poly_distance(self._fid_int, self._layer_code, float(x), float(y)))
         return float(
             self._cpp.native_map_poly_distance_c(self._gpkg_path, self._fid_int, self._layer_code, float(x), float(y))
         )
@@ -260,9 +284,10 @@ class _NativePolyMixin:
 class _NativePolygonObject(_NativePolyMixin, PolygonMapObject):
     """Generic C++20-backed ``PolygonMapObject`` (Crosswalk, Walkway, CarparkArea)."""
 
-    def __init__(self, cpp: Any, gpkg_path: str, fid: int, layer_code: int) -> None:
+    def __init__(self, cpp: Any, gpkg_path: str, fid: int, layer_code: int, handle: Any = None) -> None:
         super().__init__(str(fid))
         self._cpp = cpp
+        self._handle = handle
         self._gpkg_path = gpkg_path
         self._fid_int = int(fid)
         self._layer_code = int(layer_code)
@@ -271,9 +296,10 @@ class _NativePolygonObject(_NativePolyMixin, PolygonMapObject):
 class _NativeIntersection(_NativePolyMixin, Intersection):
     """C++20-backed ``Intersection``."""
 
-    def __init__(self, cpp: Any, gpkg_path: str, fid: int) -> None:
+    def __init__(self, cpp: Any, gpkg_path: str, fid: int, handle: Any = None) -> None:
         super().__init__(str(fid), IntersectionType.DEFAULT)
         self._cpp = cpp
+        self._handle = handle
         self._gpkg_path = gpkg_path
         self._fid_int = int(fid)
         self._layer_code = 6
@@ -298,13 +324,14 @@ class _NativeIntersection(_NativePolyMixin, Intersection):
 class _NativeStopLine(_NativePolyMixin, StopLine):
     """C++20-backed ``StopLine``."""
 
-    def __init__(self, cpp: Any, gpkg_path: str, fid: int, stop_line_type: int) -> None:
+    def __init__(self, cpp: Any, gpkg_path: str, fid: int, stop_line_type: int, handle: Any = None) -> None:
         try:
             st_enum: Any = StopLineType(stop_line_type)
         except ValueError:
             st_enum = stop_line_type
         super().__init__(str(fid), st_enum)
         self._cpp = cpp
+        self._handle = handle
         self._gpkg_path = gpkg_path
         self._fid_int = int(fid)
         self._layer_code = 4
@@ -329,6 +356,7 @@ class _NativeLane(_NativePolyMixin, Lane):
         super().__init__(str(fid))
         self._map = map_ref
         self._cpp = map_ref._cpp
+        self._handle = map_ref._handle
         self._gpkg_path = map_ref._native_gpkg_path
         self._fid_int = int(fid)
         self._layer_code = 0
@@ -350,7 +378,7 @@ class _NativeLane(_NativePolyMixin, Lane):
         return [
             obj
             for fid in self._in_lc_fids
-            if (obj := self._map.get_map_object(str(fid), SemanticMapLayer.LANE_CONNECTOR)) is not None
+            if (obj := self._map._get_map_object_int(fid, SemanticMapLayer.LANE_CONNECTOR)) is not None
         ]  # type: ignore[misc]
 
     @cached_property
@@ -358,7 +386,7 @@ class _NativeLane(_NativePolyMixin, Lane):
         return [
             obj
             for fid in self._out_lc_fids
-            if (obj := self._map.get_map_object(str(fid), SemanticMapLayer.LANE_CONNECTOR)) is not None
+            if (obj := self._map._get_map_object_int(fid, SemanticMapLayer.LANE_CONNECTOR)) is not None
         ]  # type: ignore[misc]
 
     @cached_property
@@ -382,7 +410,7 @@ class _NativeLane(_NativePolyMixin, Lane):
 
     @cached_property
     def parent(self) -> RoadBlockGraphEdgeMapObject:
-        return self._map.get_map_object(str(self._rb_fid), SemanticMapLayer.ROADBLOCK)  # type: ignore[return-value]
+        return self._map._get_map_object_int(self._rb_fid, SemanticMapLayer.ROADBLOCK)  # type: ignore[return-value]
 
     @property
     def speed_limit_mps(self) -> Optional[float]:
@@ -403,12 +431,12 @@ class _NativeLane(_NativePolyMixin, Lane):
     @cached_property
     def adjacent_edges(self) -> Tuple[Optional[LaneGraphEdgeMapObject], Optional[LaneGraphEdgeMapObject]]:
         left = (
-            self._map.get_map_object(str(self._left_adj_fid), SemanticMapLayer.LANE)
+            self._map._get_map_object_int(self._left_adj_fid, SemanticMapLayer.LANE)
             if self._left_adj_fid is not None
             else None
         )
         right = (
-            self._map.get_map_object(str(self._right_adj_fid), SemanticMapLayer.LANE)
+            self._map._get_map_object_int(self._right_adj_fid, SemanticMapLayer.LANE)
             if self._right_adj_fid is not None
             else None
         )
@@ -428,6 +456,7 @@ class _NativeLaneConnector(_NativePolyMixin, LaneConnector):
         super().__init__(str(fid))
         self._map = map_ref
         self._cpp = map_ref._cpp
+        self._handle = map_ref._handle
         self._gpkg_path = map_ref._native_gpkg_path
         self._fid_int = int(fid)
         self._layer_code = 1
@@ -447,14 +476,14 @@ class _NativeLaneConnector(_NativePolyMixin, LaneConnector):
     def incoming_edges(self) -> List[LaneGraphEdgeMapObject]:
         if self._in_lane_fid is None:
             return []
-        obj = self._map.get_map_object(str(self._in_lane_fid), SemanticMapLayer.LANE)
+        obj = self._map._get_map_object_int(self._in_lane_fid, SemanticMapLayer.LANE)
         return [obj] if obj is not None else []  # type: ignore[list-item]
 
     @cached_property
     def outgoing_edges(self) -> List[LaneGraphEdgeMapObject]:
         if self._out_lane_fid is None:
             return []
-        obj = self._map.get_map_object(str(self._out_lane_fid), SemanticMapLayer.LANE)
+        obj = self._map._get_map_object_int(self._out_lane_fid, SemanticMapLayer.LANE)
         return [obj] if obj is not None else []  # type: ignore[list-item]
 
     @cached_property
@@ -478,7 +507,7 @@ class _NativeLaneConnector(_NativePolyMixin, LaneConnector):
 
     @cached_property
     def parent(self) -> RoadBlockGraphEdgeMapObject:
-        return self._map.get_map_object(str(self._rbc_fid), SemanticMapLayer.ROADBLOCK_CONNECTOR)  # type: ignore[return-value]
+        return self._map._get_map_object_int(self._rbc_fid, SemanticMapLayer.ROADBLOCK_CONNECTOR)  # type: ignore[return-value]
 
     @property
     def speed_limit_mps(self) -> Optional[float]:
@@ -492,7 +521,7 @@ class _NativeLaneConnector(_NativePolyMixin, LaneConnector):
         return [
             obj
             for fid in self._sl_fids
-            if (obj := self._map.get_map_object(str(fid), SemanticMapLayer.STOP_LINE)) is not None
+            if (obj := self._map._get_map_object_int(fid, SemanticMapLayer.STOP_LINE)) is not None
         ]  # type: ignore[misc]
 
     def is_left_of(self, other: LaneConnector) -> bool:
@@ -519,6 +548,7 @@ class _NativeRoadBlock(_NativePolyMixin, RoadBlockGraphEdgeMapObject):
         super().__init__(str(fid))
         self._map = map_ref
         self._cpp = map_ref._cpp
+        self._handle = map_ref._handle
         self._gpkg_path = map_ref._native_gpkg_path
         self._fid_int = int(fid)
         self._is_connector = bool(is_connector)
@@ -531,7 +561,7 @@ class _NativeRoadBlock(_NativePolyMixin, RoadBlockGraphEdgeMapObject):
         return [
             obj
             for fid in self._in_fids
-            if (obj := self._map.get_map_object(str(fid), target_layer)) is not None
+            if (obj := self._map._get_map_object_int(fid, target_layer)) is not None
         ]  # type: ignore[misc]
 
     @cached_property
@@ -540,7 +570,7 @@ class _NativeRoadBlock(_NativePolyMixin, RoadBlockGraphEdgeMapObject):
         return [
             obj
             for fid in self._out_fids
-            if (obj := self._map.get_map_object(str(fid), target_layer)) is not None
+            if (obj := self._map._get_map_object_int(fid, target_layer)) is not None
         ]  # type: ignore[misc]
 
     @cached_property
@@ -549,7 +579,7 @@ class _NativeRoadBlock(_NativePolyMixin, RoadBlockGraphEdgeMapObject):
         return [
             obj
             for fid in self._interior_fids
-            if (obj := self._map.get_map_object(str(fid), target_layer)) is not None
+            if (obj := self._map._get_map_object_int(fid, target_layer)) is not None
         ]  # type: ignore[misc]
 
     @cached_property
@@ -564,7 +594,7 @@ class _NativeRoadBlock(_NativePolyMixin, RoadBlockGraphEdgeMapObject):
     def intersection(self) -> Optional[Intersection]:
         if not self._is_connector or self._inter_fid < 0:
             return None
-        return self._map.get_map_object(str(self._inter_fid), SemanticMapLayer.INTERSECTION)  # type: ignore[return-value]
+        return self._map._get_map_object_int(self._inter_fid, SemanticMapLayer.INTERSECTION)  # type: ignore[return-value]
 
 
 def _reconstruct_native_backed_map(
@@ -580,15 +610,22 @@ class _NativeBackedNuPlanMap(AbstractMap):
         cpp = get_fast_sim_cpp_raw()
         if cpp is None or not hasattr(cpp, "native_map_proximal_fids_c"):
             raise RuntimeError("C++20 NativeCityMap bindings unavailable")
-        if hasattr(cpp, "preload_native_city_maps_c") and not cpp.preload_native_city_maps_c([gpkg_path], 1, False):
+        handle_cls = getattr(cpp, "NativeCityMapHandle", None)
+        handle: Any = None
+        if handle_cls is not None:
+            handle = handle_cls(gpkg_path, 1)
+        elif hasattr(cpp, "preload_native_city_maps_c") and not cpp.preload_native_city_maps_c([gpkg_path], 1, False):
             raise RuntimeError(f"C++20 NativeCityMap does not support {gpkg_path}")
         self._cpp = cpp
+        self._handle = handle
         self._native_gpkg_path = gpkg_path
         self._map_root = map_root
         self._map_version = map_version
         self._map_name = map_name
         self._fallback_nuplan_map: Optional[Any] = None
         self._obj_cache: Dict[SemanticMapLayer, Dict[str, Optional[MapObject]]] = defaultdict(dict)
+        self._obj_cache_int: Dict[SemanticMapLayer, Dict[int, Optional[MapObject]]] = defaultdict(dict)
+        self._layers_codes_cache: Dict[Tuple[SemanticMapLayer, ...], List[int]] = {}
         self._baseline_cache: Dict[int, _NativePolyline] = {}
         self._boundary_cache: Dict[int, _NativePolyline] = {}
 
@@ -612,14 +649,14 @@ class _NativeBackedNuPlanMap(AbstractMap):
     def _get_baseline(self, bl_idx: int) -> _NativePolyline:
         pl = self._baseline_cache.get(bl_idx)
         if pl is None:
-            pl = _NativePolyline(self._cpp, self._native_gpkg_path, bl_idx, 0)
+            pl = _NativePolyline(self._cpp, self._native_gpkg_path, bl_idx, 0, self._handle)
             self._baseline_cache[bl_idx] = pl
         return pl
 
     def _get_boundary(self, bnd_fid: int) -> _NativePolyline:
         pl = self._boundary_cache.get(bnd_fid)
         if pl is None:
-            pl = _NativePolyline(self._cpp, self._native_gpkg_path, bnd_fid, 1)
+            pl = _NativePolyline(self._cpp, self._native_gpkg_path, bnd_fid, 1, self._handle)
             self._boundary_cache[bnd_fid] = pl
         return pl
 
@@ -643,16 +680,29 @@ class _NativeBackedNuPlanMap(AbstractMap):
         code = LAYER_TO_CODE.get(layer)
         if code is None:
             return bool(self._get_fallback_map().is_in_layer(point, layer))
+        h = self._handle
+        if h is not None:
+            return bool(h.is_in_layer(float(point.x), float(point.y), code))
         return bool(self._cpp.native_map_is_in_layer_c(self._native_gpkg_path, float(point.x), float(point.y), code))
 
     def get_all_map_objects(self, point: Point2D, layer: SemanticMapLayer) -> List[MapObject]:
         if layer not in _AVAILABLE_SET:
             raise ValueError(f"Object representation for layer: {layer.name} is unavailable")
         code = LAYER_TO_CODE[layer]
-        fids = self._cpp.native_map_all_fids_at_c(self._native_gpkg_path, float(point.x), float(point.y), code)
+        h = self._handle
+        if h is not None:
+            fids = h.all_fids_at(float(point.x), float(point.y), code)
+        else:
+            fids = self._cpp.native_map_all_fids_at_c(self._native_gpkg_path, float(point.x), float(point.y), code)
+        icache = self._obj_cache_int[layer]
         out: List[MapObject] = []
         for fid in fids:
-            obj = self.get_map_object(str(fid), layer)
+            obj = icache.get(fid)
+            if obj is None and fid not in icache:
+                sfid = str(fid)
+                obj = self._build_map_object(fid, sfid, layer)
+                icache[fid] = obj
+                self._obj_cache[layer][sfid] = obj
             if obj is not None:
                 out.append(obj)
         return out
@@ -668,22 +718,33 @@ class _NativeBackedNuPlanMap(AbstractMap):
     def get_proximal_map_objects(
         self, point: Point2D, radius: float, layers: List[SemanticMapLayer]
     ) -> Dict[SemanticMapLayer, List[MapObject]]:
-        unsupported = [layer for layer in layers if layer not in _AVAILABLE_SET]
-        assert len(unsupported) == 0, f"Object representation for layer(s): {unsupported} is unavailable"
-        codes = [LAYER_TO_CODE[layer] for layer in layers]
-        fid_lists = self._cpp.native_map_proximal_fids_c(
-            self._native_gpkg_path, float(point.x), float(point.y), float(radius), codes
-        )
+        layers_key = tuple(layers)
+        codes = self._layers_codes_cache.get(layers_key)
+        if codes is None:
+            unsupported = [layer for layer in layers_key if layer not in _AVAILABLE_SET]
+            assert len(unsupported) == 0, f"Object representation for layer(s): {unsupported} is unavailable"
+            codes = [LAYER_TO_CODE[layer] for layer in layers_key]
+            self._layers_codes_cache[layers_key] = codes
+        h = self._handle
+        if h is not None:
+            fid_lists = h.proximal_fids(float(point.x), float(point.y), float(radius), codes)
+        else:
+            fid_lists = self._cpp.native_map_proximal_fids_c(
+                self._native_gpkg_path, float(point.x), float(point.y), float(radius), codes
+            )
         result: Dict[SemanticMapLayer, List[MapObject]] = defaultdict(list)
-        for layer, fids in zip(layers, fid_lists):
-            cache = self._obj_cache[layer]
+        obj_cache_int = self._obj_cache_int
+        obj_cache_str = self._obj_cache
+        for layer, fids in zip(layers_key, fid_lists):
+            icache = obj_cache_int[layer]
             layer_objs: List[MapObject] = []
             for fid in fids:
-                sfid = str(fid)
-                obj = cache.get(sfid)
-                if obj is None and sfid not in cache:
+                obj = icache.get(fid)
+                if obj is None and fid not in icache:
+                    sfid = str(fid)
                     obj = self._build_map_object(fid, sfid, layer)
-                    cache[sfid] = obj
+                    icache[fid] = obj
+                    obj_cache_str[layer][sfid] = obj
                 if obj is not None:
                     layer_objs.append(obj)
             result[layer] = layer_objs
@@ -706,15 +767,25 @@ class _NativeBackedNuPlanMap(AbstractMap):
             if not self._cpp.native_map_has_fid_c(self._native_gpkg_path, fid_int, 4):
                 return None
             stype = int(self._cpp.native_map_get_stop_line_type_c(self._native_gpkg_path, fid_int))
-            return _NativeStopLine(self._cpp, self._native_gpkg_path, fid_int, stype)
+            return _NativeStopLine(self._cpp, self._native_gpkg_path, fid_int, stype, self._handle)
         if layer == SemanticMapLayer.INTERSECTION:
             if not self._cpp.native_map_has_fid_c(self._native_gpkg_path, fid_int, 6):
                 return None
-            return _NativeIntersection(self._cpp, self._native_gpkg_path, fid_int)
+            return _NativeIntersection(self._cpp, self._native_gpkg_path, fid_int, self._handle)
         code = LAYER_TO_CODE.get(layer)
         if code is not None and self._cpp.native_map_has_fid_c(self._native_gpkg_path, fid_int, code):
-            return _NativePolygonObject(self._cpp, self._native_gpkg_path, fid_int, code)
+            return _NativePolygonObject(self._cpp, self._native_gpkg_path, fid_int, code, self._handle)
         return None
+
+    def _get_map_object_int(self, fid_int: int, layer: SemanticMapLayer) -> Optional[MapObject]:
+        icache = self._obj_cache_int[layer]
+        obj = icache.get(fid_int)
+        if obj is None and fid_int not in icache:
+            sfid = str(fid_int)
+            obj = self._build_map_object(fid_int, sfid, layer)
+            icache[fid_int] = obj
+            self._obj_cache[layer][sfid] = obj
+        return obj
 
     def get_map_object(self, object_id: str, layer: SemanticMapLayer) -> Optional[MapObject]:
         if layer not in _AVAILABLE_SET:
@@ -728,7 +799,13 @@ class _NativeBackedNuPlanMap(AbstractMap):
         except (TypeError, ValueError):
             cache[sfid] = None
             return None
+        icache = self._obj_cache_int[layer]
+        if fid_int in icache:
+            obj = icache[fid_int]
+            cache[sfid] = obj
+            return obj
         obj = self._build_map_object(fid_int, sfid, layer)
+        icache[fid_int] = obj
         cache[sfid] = obj
         return obj
 
@@ -738,7 +815,11 @@ class _NativeBackedNuPlanMap(AbstractMap):
         code = LAYER_TO_CODE.get(layer)
         if code is None or layer == SemanticMapLayer.TURN_STOP:
             return self._get_fallback_map().get_distance_to_nearest_map_object(point, layer)
-        res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(point.x), float(point.y), code)
+        h = self._handle
+        if h is not None:
+            res = h.nearest(float(point.x), float(point.y), code)
+        else:
+            res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(point.x), float(point.y), code)
         if res[0] is None:
             return None, None
         return str(res[0]), float(res[1])
@@ -755,9 +836,15 @@ class _NativeBackedNuPlanMap(AbstractMap):
         if not points:
             return np.empty(0, dtype=np.float64)
         out = np.empty(len(points), dtype=np.float64)
-        for i, pt in enumerate(points):
-            res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(pt.x), float(pt.y), code)
-            out[i] = float(res[1]) if res[1] is not None else float("nan")
+        h = self._handle
+        if h is not None:
+            for i, pt in enumerate(points):
+                res = h.nearest(float(pt.x), float(pt.y), code)
+                out[i] = float(res[1]) if res[1] is not None else float("nan")
+        else:
+            for i, pt in enumerate(points):
+                res = self._cpp.native_map_nearest_c(self._native_gpkg_path, float(pt.x), float(pt.y), code)
+                out[i] = float(res[1]) if res[1] is not None else float("nan")
         return out
 
     def initialize_all_layers(self) -> None:
@@ -769,6 +856,7 @@ class _NativeBackedNuPlanMap(AbstractMap):
 
 
 _NATIVE_MAP_API_CACHE: Dict[Tuple[int, str], _NativeBackedNuPlanMap] = {}
+_UNSUPPORTED_GPKG_CACHE: Dict[Tuple[int, str], Tuple[int, int, int, int]] = {}
 
 
 def _gpkg_stat_ident(gpkg_path: str) -> Optional[Tuple[int, int, int, int]]:
@@ -790,7 +878,16 @@ def get_native_backed_map_api(
         if ident is not None and getattr(cached, "_cached_stat_ident", None) == ident:
             return cached
         _NATIVE_MAP_API_CACHE.pop(key, None)
-    inst = _NativeBackedNuPlanMap(gpkg_path, map_root, map_version, map_name)
+    if ident is not None and _UNSUPPORTED_GPKG_CACHE.get(key) == ident:
+        raise RuntimeError(f"C++20 NativeCityMap does not support {gpkg_path}")
+    _UNSUPPORTED_GPKG_CACHE.pop(key, None)
+    try:
+        inst = _NativeBackedNuPlanMap(gpkg_path, map_root, map_version, map_name)
+    except RuntimeError:
+        cpp = get_fast_sim_cpp_raw()
+        if ident is not None and cpp is not None and hasattr(cpp, "native_map_proximal_fids_c"):
+            _UNSUPPORTED_GPKG_CACHE[key] = ident
+        raise
     inst._cached_stat_ident = ident  # type: ignore[attr-defined]
     if ident is not None:
         _NATIVE_MAP_API_CACHE[key] = inst
@@ -799,3 +896,4 @@ def get_native_backed_map_api(
 
 def clear_native_backed_map_api_cache() -> None:
     _NATIVE_MAP_API_CACHE.clear()
+    _UNSUPPORTED_GPKG_CACHE.clear()

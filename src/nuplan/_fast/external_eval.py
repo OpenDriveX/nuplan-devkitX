@@ -1,13 +1,15 @@
 """C++20 Native External-Planner Closed-Loop Evaluation Engine.
 
-Accelerates ANY custom Python ``AbstractPlanner`` (PaSFlow, VNextPlanner, MLPlanner,
-SimplePlanner, user neural networks, etc.) running under stock ``NuPlanScenario`` +
+Accelerates ANY custom Python ``AbstractPlanner`` (MLPlanner, SimplePlanner,
+user PyTorch/JAX/NumPy neural networks, etc.) running under stock ``NuPlanScenario`` +
 ``TwoStageController`` (``LQRTracker`` + ``KinematicBicycleModel``) +
 ``TracksObservation`` / ``IDMAgents`` + ``MetricsEngine`` by executing:
   - City-grouped / DB-grouped pread SQLite loading (each ``.db`` opened once)
   - Immutable read-only ``NativeCityMap`` (preloaded pre-fork via OS CoW on Linux)
   - Lazy, per-frame cached C-API ``EgoState`` / ``DetectionsTracks`` / ``TrafficLightStatusData``
   - GIL-free C++20 ``LQRTracker``, ``KinematicBicycleModel``, and ``IDMAgents`` (R mode)
+  - Batched wave inference (``consume_batched_inputs=True`` + ``compute_planner_trajectories``)
+    with parallel C++20 cross-DB wave stepping and pipelined C++20/GPU execution
   - GIL-free C++20 computation of all 18 stock metrics (+ hybrid Python execution for any
     independent user custom metrics)
   - Zero-copy columnar PyArrow handoff to ``MetricFileCallback`` / ``MetricAggregatorCallback``
@@ -72,7 +74,8 @@ from nuplan.planning.simulation.history.simulation_history_buffer import Simulat
 from nuplan.planning.simulation.observation.idm_agents import IDMAgents
 from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
 from nuplan.planning.simulation.observation.tracks_observation import TracksObservation
-from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
+from nuplan.planning.simulation.planner.abstract_planner import AbstractPlanner, PlannerInitialization, PlannerInput
+from nuplan.planning.simulation.planner.planner_report import PlannerReport
 from nuplan.planning.simulation.runner.runner_report import RunnerReport
 from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
 from nuplan.planning.simulation.simulation_setup import SimulationSetup
@@ -142,6 +145,10 @@ class _NativeHistoryBuffer(SimulationHistoryBuffer):
 # Trajectory extraction -> C++20 step dispatch
 # ---------------------------------------------------------------------------
 _INTERP_OVERRIDE_ATTRS = ("get_state_at_time", "get_state_at_times", "get_sampled_trajectory")
+_EMPTY_I64 = np.empty(0, dtype=np.int64)
+_EMPTY_I64.setflags(write=False)
+_EMPTY_F64 = np.empty(0, dtype=np.float64)
+_EMPTY_F64.setflags(write=False)
 
 
 def _is_standard_interpolated_trajectory(trajectory: Any) -> bool:
@@ -160,25 +167,45 @@ def _is_standard_interpolated_trajectory(trajectory: Any) -> bool:
     )
 
 
-def _step_external_trajectory(
-    group: Any,
-    local_idx: int,
+def _extract_external_step_arrays(
     trajectory: Any,
-    vp: Any,
     is_final_step: bool,
     *,
     cur_time_us: Optional[int] = None,
     discretization_time: float = 0.1,
-) -> Tuple[bool, str, bool, Any, Any, Any]:
-    """Advance one C++20 step from an external planner's returned ``AbstractTrajectory``."""
+    math_exact: Optional[bool] = None,
+) -> Tuple[bool, np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray, Optional[np.ndarray]]:
+    """Extract contiguous arrays for C++20 stepping.
+
+    Returns ``(is_linear, t_us, rx_or_lin, ry_or_none, rh, h_unw_or_none)``.
+    """
     if is_final_step:
-        empty_i64 = np.empty(0, dtype=np.int64)
-        empty_f64 = np.empty(0, dtype=np.float64)
-        return group.step_arrays(local_idx, empty_i64, empty_f64, empty_f64, empty_f64, vp)
+        return False, _EMPTY_I64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, None
+
+    # Hot path: stock InterpolatedTrajectory with fast ego arrays already built
+    if type(trajectory) is InterpolatedTrajectory and getattr(trajectory, "_fast_ego_enabled", False):
+        inst_dict = trajectory.__dict__
+        if not any(k in inst_dict for k in _INTERP_OVERRIDE_ATTRS):
+            if math_exact is None or inst_dict.get("_fast_init_exact") != math_exact:
+                _sync_traj_mode(trajectory)
+            t_us = inst_dict["_fast_times_us"]
+            lin = inst_dict["_fast_linear"]
+            h_raw = inst_dict["_fast_heading_raw"]
+            h_unw = inst_dict["_fast_heading_unwrapped"]
+            if not (t_us.flags.c_contiguous and t_us.dtype == np.int64):
+                t_us = np.ascontiguousarray(t_us, dtype=np.int64)
+            if not (lin.flags.c_contiguous and lin.dtype == np.float64):
+                lin = np.ascontiguousarray(lin, dtype=np.float64)
+            if not (h_raw.flags.c_contiguous and h_raw.dtype == np.float64):
+                h_raw = np.ascontiguousarray(h_raw, dtype=np.float64)
+            if not (h_unw.flags.c_contiguous and h_unw.dtype == np.float64):
+                h_unw = np.ascontiguousarray(h_unw, dtype=np.float64)
+            return True, t_us, lin, None, h_raw, h_unw
 
     if _is_standard_interpolated_trajectory(trajectory):
         if getattr(trajectory, "_fast_ego_enabled", False):
-            _sync_traj_mode(trajectory)
+            if math_exact is None or getattr(trajectory, "_fast_init_exact", None) != math_exact:
+                _sync_traj_mode(trajectory)
             t_us = trajectory._fast_times_us
             lin = trajectory._fast_linear
             h_raw = trajectory._fast_heading_raw
@@ -191,7 +218,7 @@ def _step_external_trajectory(
                 h_raw = np.ascontiguousarray(h_raw, dtype=np.float64)
             if not (h_unw.flags.c_contiguous and h_unw.dtype == np.float64):
                 h_unw = np.ascontiguousarray(h_unw, dtype=np.float64)
-            return group.step_linear(local_idx, t_us, lin, h_raw, h_unw, vp)
+            return True, t_us, lin, None, h_raw, h_unw
         sampled = trajectory.get_sampled_trajectory()
     else:
         # Custom non-linear AbstractTrajectory: resample at LQRTracker's exact discretization grid
@@ -235,7 +262,31 @@ def _step_external_trajectory(
         rx[i] = float(ra.x)
         ry[i] = float(ra.y)
         rh[i] = float(ra.heading)
-    return group.step_arrays(local_idx, t_us, rx, ry, rh, vp)
+    return False, t_us, rx, ry, rh, None
+
+
+def _step_external_trajectory(
+    group: Any,
+    local_idx: int,
+    trajectory: Any,
+    vp: Any,
+    is_final_step: bool,
+    *,
+    cur_time_us: Optional[int] = None,
+    discretization_time: float = 0.1,
+    math_exact: Optional[bool] = None,
+) -> Tuple[bool, str, bool, Any, Any, Any]:
+    """Advance one C++20 step from an external planner's returned ``AbstractTrajectory``."""
+    is_linear, t_us, rx_or_lin, ry_or_none, rh, h_unw = _extract_external_step_arrays(
+        trajectory,
+        is_final_step,
+        cur_time_us=cur_time_us,
+        discretization_time=discretization_time,
+        math_exact=math_exact,
+    )
+    if is_linear:
+        return group.step_linear(local_idx, t_us, rx_or_lin, rh, h_unw, vp)
+    return group.step_arrays(local_idx, t_us, rx_or_lin, ry_or_none, rh, vp)
 
 
 # ---------------------------------------------------------------------------
@@ -301,36 +352,226 @@ def _merge_raw_metric_dicts(dicts: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Worker-side batch executor (runs in Sequential, Forked Process, Thread, or Ray!)
+# Worker-side helpers: map resolution, extra metrics, batched & pipelined engines
 # ---------------------------------------------------------------------------
-def _run_native_external_worker_batch(
+def _resolve_worker_map_api(
+    cpp: Any,
+    gpkg_path: str,
+    map_meta_by_gpkg: Dict[str, Tuple[str, str, str]],
+    use_native_map: bool,
+    local_map_cache: Dict[str, Any],
+) -> Any:
+    cached = local_map_cache.get(gpkg_path)
+    if cached is not None:
+        return cached
+    map_root, map_version, map_name = map_meta_by_gpkg[gpkg_path]
+    map_api: Any = None
+    if use_native_map:
+        try:
+            map_api = get_native_backed_map_api(gpkg_path, map_root, map_version, map_name)
+        except RuntimeError:
+            map_api = None
+    if map_api is None:
+        map_api = get_maps_api(map_root, map_version, map_name)
+    local_map_cache[gpkg_path] = map_api
+    return map_api
+
+
+def _run_extra_metrics_for_scenario(
+    extra_metrics_list: Sequence[Any],
+    map_api: Any,
+    mission_goal: Any,
+    py_samples: List[SimulationHistorySample],
+    scen_for_extra: Any,
+    lname: str,
+    sname: str,
+    stype: str,
+    pname: str,
+) -> List[Dict[str, Any]]:
+    sim_hist = SimulationHistory(map_api, mission_goal)
+    sim_hist.data = py_samples
+    scen_recs: List[Dict[str, Any]] = []
+    for em in extra_metrics_list:
+        mstats = em.compute(sim_hist, scenario=scen_for_extra)
+        for ms in mstats:
+            scen_recs.append(
+                construct_dataframe(
+                    log_name=lname,
+                    scenario_name=sname,
+                    scenario_type=stype,
+                    planner_name=pname,
+                    metric_statistics=ms,
+                )
+            )
+    return scen_recs
+
+
+def _log_sim_failure(lname: str, sname: str, exc: BaseException) -> None:
+    logger.warning("----------- Simulation failed: with the following trace:")
+    traceback.print_exc()
+    logger.warning("Simulation failed with error:\n %s", exc)
+    logger.warning("\nFailed simulation [log,token]:\n [%s, %s]\n", lname, sname)
+    logger.warning("----------- Simulation failed!")
+
+
+def _resolve_batched_planner_config(
+    batch_items: Sequence[Tuple[int, Tuple[Any, ...], Any, Any, Optional[Any], float]],
+) -> Tuple[bool, Any, bool, bool, int]:
+    """Detect whether ``batch_items`` can safely execute in batched waves.
+
+    Returns ``(enabled, planner0, has_init_batch, stateless_batched, wave_batch_size)``.
+    """
+    if len(batch_items) < 2 or os.environ.get("NUPLAN_EXTERNAL_BATCH_EVAL", "1") == "0":
+        return False, None, False, False, 1
+    p0 = batch_items[0][2]
+    if not (
+        bool(getattr(p0, "consume_batched_inputs", False))
+        and callable(getattr(p0, "compute_planner_trajectories", None))
+    ):
+        return False, None, False, False, 1
+    p0_id = id(p0)
+    if any(id(it[2]) != p0_id for it in batch_items):
+        return False, None, False, False, 1
+    has_init_batch = callable(getattr(p0, "initialize_batch", None))
+    stateless_batched = bool(getattr(p0, "stateless_batched_inference", False))
+    env_bs = os.environ.get("NUPLAN_EXTERNAL_BATCH_SIZE", "").strip()
+    target_bs: Optional[int] = None
+    if env_bs:
+        try:
+            v = int(env_bs)
+            if v >= 1:
+                target_bs = v
+        except ValueError:
+            pass
+    if target_bs is None:
+        target_bs = 32 if _planner_uses_cuda(p0) else 16
+    target_bs = max(1, min(len(batch_items), target_bs))
+    return True, p0, has_init_batch, stateless_batched, target_bs
+
+
+class _OpenDbGroupRec:
+    __slots__ = ("group", "remaining", "succeeded_local", "succeeded_orig", "pending_finishes")
+
+    def __init__(self, group: Any, total_slots: int) -> None:
+        self.group = group
+        self.remaining = total_slots
+        self.succeeded_local: List[int] = []
+        self.succeeded_orig: List[int] = []
+        self.pending_finishes: List[Tuple[int, int, str, str, str, float, float, Any, Any]] = []
+
+
+class _WaveSlot:
+    __slots__ = (
+        "orig_idx",
+        "local_idx",
+        "db_rec",
+        "lname",
+        "sname",
+        "stype",
+        "gpkg_path",
+        "pname",
+        "vp",
+        "scen_for_extra",
+        "map_api",
+        "mission_goal",
+        "init_obj",
+        "init_sig",
+        "hist_buf",
+        "py_samples",
+        "cur_iter",
+        "cur_tl",
+        "cur_ego",
+        "cur_obs",
+        "step",
+        "n_sim",
+        "disc_dt",
+        "t_start",
+        "runtimes",
+        "planner",
+        "pending_step_fut",
+    )
+
+    def __init__(
+        self,
+        *,
+        orig_idx: int,
+        local_idx: int,
+        db_rec: _OpenDbGroupRec,
+        lname: str,
+        sname: str,
+        stype: str,
+        gpkg_path: str,
+        pname: str,
+        vp: Any,
+        scen_for_extra: Any,
+        map_api: Any,
+        mission_goal: Any,
+        init_obj: PlannerInitialization,
+        init_sig: Tuple[Any, ...],
+        hist_buf: _NativeHistoryBuffer,
+        py_samples: Optional[List[SimulationHistorySample]],
+        cur_iter: Any,
+        cur_tl: Any,
+        cur_ego: Any,
+        cur_obs: Any,
+        n_sim: int,
+        disc_dt: float,
+        t_start: float,
+        planner: Any = None,
+    ) -> None:
+        self.orig_idx = orig_idx
+        self.local_idx = local_idx
+        self.db_rec = db_rec
+        self.lname = lname
+        self.sname = sname
+        self.stype = stype
+        self.gpkg_path = gpkg_path
+        self.pname = pname
+        self.vp = vp
+        self.scen_for_extra = scen_for_extra
+        self.map_api = map_api
+        self.mission_goal = mission_goal
+        self.init_obj = init_obj
+        self.init_sig = init_sig
+        self.hist_buf = hist_buf
+        self.py_samples = py_samples
+        self.cur_iter = cur_iter
+        self.cur_tl = cur_tl
+        self.cur_ego = cur_ego
+        self.cur_obs = cur_obs
+        self.step = 0
+        self.n_sim = n_sim
+        self.disc_dt = disc_dt
+        self.t_start = t_start
+        self.runtimes: List[float] = []
+        self.planner = planner
+        self.pending_step_fut: Any = None
+
+
+def _run_native_external_batched_worker_batch(
     batch_items: List[Tuple[int, Tuple[Any, ...], Any, Any, Optional[Any], float]],
+    cpp: Any,
+    db_group_cls: Any,
+    step_batch_fn: Any,
+    planner0: Any,
+    has_init_batch: bool,
+    stateless_batched: bool,
+    wave_batch_size: int,
     mcfg: Dict[str, Any],
     math_exact: bool,
     exit_on_failure: bool,
     map_meta_by_gpkg: Dict[str, Tuple[str, str, str]],
     extra_metrics_list: Optional[Sequence[Any]],
+    use_native_map: bool,
+    cpp_threads: int,
+    enable_pipeline: bool,
 ) -> Tuple[
     List[Tuple[int, RunnerReport]],
     List[Tuple[List[int], Dict[str, Any]]],
     List[Tuple[int, List[Dict[str, Any]]]],
     List[int],
 ]:
-    """Execute a city-grouped batch of external-planner scenarios using C++20 ``NativeExternalDbGroup``.
-
-    Returns:
-        ``(reports_with_idx, packed_metrics_chunks, extra_metric_records_with_idx, fallback_orig_indices)``
-    """
-    cpp = get_fast_sim_cpp()
-    db_group_cls = getattr(cpp, "NativeExternalDbGroup", None) if cpp is not None else None
-    if db_group_cls is None:
-        return [], [], [], [it[0] for it in batch_items]
-
-    # Group items inside this batch by log_file so every .db is opened ONCE
-    by_db: Dict[str, List[int]] = defaultdict(list)
-    for bi, item in enumerate(batch_items):
-        by_db[item[1][0]].append(bi)
-
+    """Run a shared batched planner in lockstep waves using GIL-free ``step_batch_groups_c``."""
     reports_out: List[Tuple[int, RunnerReport]] = []
     packed_chunks_out: List[Tuple[List[int], Dict[str, Any]]] = []
     extra_records_out: List[Tuple[int, List[Dict[str, Any]]]] = []
@@ -338,26 +579,763 @@ def _run_native_external_worker_batch(
 
     has_native_metrics = bool(mcfg.get("compute_metrics", False))
     has_extra_metrics = bool(extra_metrics_list)
+    local_map_cache: Dict[str, Any] = {}
+    stock_report_method = type(planner0).generate_planner_report is AbstractPlanner.generate_planner_report
 
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
+    # Group by (gpkg_path, log_file) so every .db is opened once and waves stay city-compact
+    by_db: Dict[str, List[int]] = defaultdict(list)
+    db_gpkg: Dict[str, str] = {}
+    for bi, item in enumerate(batch_items):
+        lf = item[1][0]
+        by_db[lf].append(bi)
+        db_gpkg[lf] = item[1][4]
+
+    ordered_dbs = sorted(by_db.keys(), key=lambda lf: (db_gpkg[lf], lf))
+    queue: deque[Tuple[str, int, int]] = deque()
+    for lf in ordered_dbs:
+        for local_idx, bi in enumerate(by_db[lf]):
+            queue.append((lf, local_idx, bi))
+
+    open_dbs: Dict[str, Optional[_OpenDbGroupRec]] = {}
+    enforce_same_init = (not has_init_batch) and (not stateless_batched)
+    finish_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, cpp_threads)))
+        if (enable_pipeline and cpp_threads >= 2 and has_native_metrics)
+        else None
+    )
+
+    def _get_or_open_db(lf: str) -> Optional[_OpenDbGroupRec]:
+        if lf in open_dbs:
+            return open_dbs[lf]
+        bi_list = by_db[lf]
+        group_specs = [batch_items[bi][1] for bi in bi_list]
+        grp = db_group_cls(group_specs, mcfg, math_exact, 1)
+        if not grp.ok:
+            for bi in bi_list:
+                fallback_indices.append(batch_items[bi][0])
+                batch_items[bi] = None  # type: ignore[call-overload]
+            del grp
+            open_dbs[lf] = None
+            return None
+        rec = _OpenDbGroupRec(grp, len(bi_list))
+        open_dbs[lf] = rec
+        return rec
+
+    def _finalize_db_if_done(lf: str, rec: _OpenDbGroupRec) -> None:
+        if rec.remaining > 0:
+            return
+        try:
+            for orig_idx, lidx, lname, sname, pname, t_start, t_end, p_rep, fut in rec.pending_finishes:
+                try:
+                    met_ok, met_err = fut.result()
+                    if not met_ok:
+                        raise RuntimeError(met_err)
+                except Exception as exc:
+                    err_tb = traceback.format_exc()
+                    _log_sim_failure(lname, sname, exc)
+                    rec.group.release_scenario(lidx)
+                    if exit_on_failure:
+                        raise RuntimeError("Simulation failed") from exc
+                    reports_out.append(
+                        (
+                            orig_idx,
+                            RunnerReport(
+                                succeeded=False,
+                                error_message=err_tb,
+                                start_time=t_start,
+                                end_time=time.perf_counter(),
+                                planner_report=None,
+                                scenario_name=sname,
+                                planner_name=pname,
+                                log_name=lname,
+                            ),
+                        )
+                    )
+                    continue
+                reports_out.append(
+                    (
+                        orig_idx,
+                        RunnerReport(
+                            succeeded=True,
+                            error_message=None,
+                            start_time=t_start,
+                            end_time=t_end,
+                            planner_report=p_rep,
+                            scenario_name=sname,
+                            planner_name=pname,
+                            log_name=lname,
+                        ),
+                    )
+                )
+                rec.succeeded_local.append(lidx)
+                rec.succeeded_orig.append(orig_idx)
+            rec.pending_finishes.clear()
+            if has_native_metrics and rec.succeeded_local:
+                packed = rec.group.pack_metrics(rec.succeeded_local)
+                if packed is not None:
+                    packed_chunks_out.append((rec.succeeded_orig, packed))
+        finally:
+            rec.group = None
+            open_dbs.pop(lf, None)
+
+    slot_lf_map: Dict[int, str] = {}
+
+    def _mark_slot_failed(slot: _WaveSlot, exc: BaseException, err_tb: str) -> None:
+        _log_sim_failure(slot.lname, slot.sname, exc)
+        slot.db_rec.group.release_scenario(slot.local_idx)
+        slot.db_rec.remaining -= 1
+        lf = slot_lf_map.pop(slot.orig_idx, "")
+        if not exit_on_failure:
+            reports_out.append(
+                (
+                    slot.orig_idx,
+                    RunnerReport(
+                        succeeded=False,
+                        error_message=err_tb,
+                        start_time=slot.t_start,
+                        end_time=time.perf_counter(),
+                        planner_report=None,
+                        scenario_name=slot.sname,
+                        planner_name=slot.pname,
+                        log_name=slot.lname,
+                    ),
+                )
+            )
+            if lf:
+                _finalize_db_if_done(lf, slot.db_rec)
+
+    def _complete_slot(slot: _WaveSlot) -> None:
+        t_end = time.perf_counter()
+        if has_extra_metrics and extra_metrics_list is not None and slot.py_samples is not None:
+            scen_recs = _run_extra_metrics_for_scenario(
+                extra_metrics_list,
+                slot.map_api,
+                slot.mission_goal,
+                slot.py_samples,
+                slot.scen_for_extra,
+                slot.lname,
+                slot.sname,
+                slot.stype,
+                slot.pname,
+            )
+            if scen_recs:
+                extra_records_out.append((slot.orig_idx, scen_recs))
+        p_rep = (
+            PlannerReport(compute_trajectory_runtimes=list(slot.runtimes))
+            if stock_report_method
+            else planner0.generate_planner_report()
+        )
+        if finish_pool is not None:
+            lf = slot_lf_map.pop(slot.orig_idx, "")
+            fut = finish_pool.submit(slot.db_rec.group.finish_scenario, slot.local_idx, has_native_metrics)
+            slot.db_rec.pending_finishes.append(
+                (
+                    slot.orig_idx,
+                    slot.local_idx,
+                    slot.lname,
+                    slot.sname,
+                    slot.pname,
+                    slot.t_start,
+                    t_end,
+                    p_rep,
+                    fut,
+                )
+            )
+            slot.db_rec.remaining -= 1
+            if lf:
+                _finalize_db_if_done(lf, slot.db_rec)
+        else:
+            met_ok, met_err = slot.db_rec.group.finish_scenario(slot.local_idx, compute_metrics=has_native_metrics)
+            if not met_ok:
+                raise RuntimeError(met_err)
+            lf = slot_lf_map.pop(slot.orig_idx, "")
+            reports_out.append(
+                (
+                    slot.orig_idx,
+                    RunnerReport(
+                        succeeded=True,
+                        error_message=None,
+                        start_time=slot.t_start,
+                        end_time=t_end,
+                        planner_report=p_rep,
+                        scenario_name=slot.sname,
+                        planner_name=slot.pname,
+                        log_name=slot.lname,
+                    ),
+                )
+            )
+            slot.db_rec.succeeded_local.append(slot.local_idx)
+            slot.db_rec.succeeded_orig.append(slot.orig_idx)
+            slot.db_rec.remaining -= 1
+            if lf:
+                _finalize_db_if_done(lf, slot.db_rec)
+
+    def _run_wave(wave_slots: List[_WaveSlot]) -> None:
+        if not wave_slots:
+            return
+        active = list(wave_slots)
+        try:
+            if has_init_batch:
+                planner0.initialize_batch([s.init_obj for s in active])
+            else:
+                planner0.initialize(active[0].init_obj)
+        except Exception as exc:
+            err_tb = traceback.format_exc()
+            for s in active:
+                _mark_slot_failed(s, exc, err_tb)
+            if exit_on_failure:
+                raise RuntimeError("Simulation failed") from exc
+            return
+
+        last_active_key: Tuple[int, ...] = tuple(s.orig_idx for s in active)
+        while active:
+            cur_key = tuple(s.orig_idx for s in active)
+            if has_init_batch and cur_key != last_active_key:
+                try:
+                    planner0.initialize_batch([s.init_obj for s in active])
+                except Exception as exc:
+                    err_tb = traceback.format_exc()
+                    for s in active:
+                        _mark_slot_failed(s, exc, err_tb)
+                    if exit_on_failure:
+                        raise RuntimeError("Simulation failed") from exc
+                    return
+                last_active_key = cur_key
+
+            planner_inputs = [
+                PlannerInput(iteration=s.cur_iter, history=s.hist_buf, traffic_light_data=s.cur_tl)
+                for s in active
+            ]
+            trajectories: Optional[List[Any]] = None
+            t_b0 = time.perf_counter()
+            try:
+                trajectories = list(planner0.compute_planner_trajectories(planner_inputs))
+                if len(trajectories) != len(active):
+                    raise ValueError(
+                        f"compute_planner_trajectories returned {len(trajectories)} trajectories for {len(active)} inputs"
+                    )
+                dt_per = (time.perf_counter() - t_b0) / len(active)
+                for s in active:
+                    s.runtimes.append(dt_per)
+            except Exception as exc:
+                err_tb = traceback.format_exc()
+                if exit_on_failure:
+                    for s in active:
+                        _mark_slot_failed(s, exc, err_tb)
+                    raise RuntimeError("Simulation failed") from exc
+                if len(active) == 1:
+                    _mark_slot_failed(active[0], exc, err_tb)
+                    return
+                # Isolate per-scenario failure so surviving scenarios in the wave still succeed
+                surviving_slots: List[_WaveSlot] = []
+                surviving_trajs: List[Any] = []
+                for s, p_in in zip(active, planner_inputs):
+                    try:
+                        if has_init_batch:
+                            planner0.initialize_batch([s.init_obj])
+                        t_s0 = time.perf_counter()
+                        sub_trajs = list(planner0.compute_planner_trajectories([p_in]))
+                        if len(sub_trajs) != 1:
+                            raise ValueError(
+                                f"compute_planner_trajectories returned {len(sub_trajs)} trajectories for 1 input"
+                            )
+                        s.runtimes.append(time.perf_counter() - t_s0)
+                        surviving_slots.append(s)
+                        surviving_trajs.append(sub_trajs[0])
+                    except Exception as s_exc:
+                        _mark_slot_failed(s, s_exc, traceback.format_exc())
+                active = surviving_slots
+                trajectories = surviving_trajs
+                last_active_key = ()
+                if not active:
+                    return
+
+            assert trajectories is not None
+            step_jobs: List[Tuple[Any, ...]] = []
+            step_slots: List[_WaveSlot] = []
+            for s, traj in zip(active, trajectories):
+                if s.py_samples is not None:
+                    s.py_samples.append(
+                        SimulationHistorySample(s.cur_iter, s.cur_ego, traj, s.cur_obs, s.cur_tl)
+                    )
+                is_final = (s.step + 1) >= s.n_sim
+                try:
+                    _, t_us, rx_or_lin, ry_or_none, rh, h_unw = _extract_external_step_arrays(
+                        traj,
+                        is_final,
+                        cur_time_us=int(s.cur_iter.time_point.time_us),
+                        discretization_time=s.disc_dt,
+                        math_exact=math_exact,
+                    )
+                except Exception as exc:
+                    err_tb = traceback.format_exc()
+                    _mark_slot_failed(s, exc, err_tb)
+                    if exit_on_failure:
+                        for rem_s in active:
+                            if rem_s is not s and rem_s.orig_idx in slot_lf_map:
+                                _mark_slot_failed(rem_s, exc, err_tb)
+                        raise RuntimeError("Simulation failed") from exc
+                    continue
+                step_jobs.append((s.db_rec.group, s.local_idx, t_us, rx_or_lin, ry_or_none, rh, h_unw, s.vp))
+                step_slots.append(s)
+
+            if not step_jobs:
+                return
+
+            step_results = step_batch_fn(step_jobs, max(1, int(cpp_threads)))
+            next_active: List[_WaveSlot] = []
+            for s, (ok_s, err_s, done, next_ego, next_tl, next_iter) in zip(step_slots, step_results):
+                if not ok_s:
+                    exc = RuntimeError(err_s)
+                    err_tb = "".join(traceback.format_exception_only(RuntimeError, exc))
+                    _mark_slot_failed(s, exc, err_tb)
+                    if exit_on_failure:
+                        for rem_s in step_slots:
+                            if rem_s is not s and rem_s.orig_idx in slot_lf_map:
+                                _mark_slot_failed(rem_s, exc, err_tb)
+                        raise RuntimeError("Simulation failed") from exc
+                    continue
+                s.step += 1
+                if done:
+                    try:
+                        _complete_slot(s)
+                    except Exception as exc:
+                        err_tb = traceback.format_exc()
+                        _mark_slot_failed(s, exc, err_tb)
+                        if exit_on_failure:
+                            for rem_s in step_slots:
+                                if rem_s is not s and rem_s.orig_idx in slot_lf_map:
+                                    _mark_slot_failed(rem_s, exc, err_tb)
+                            raise RuntimeError("Simulation failed") from exc
+                    continue
+                next_obs = _NativeDetectionsTracks(s.db_rec.group, s.local_idx, False, s.step)
+                s.hist_buf._push_native(next_ego, next_obs)
+                s.cur_ego = next_ego
+                s.cur_obs = next_obs
+                s.cur_tl = next_tl
+                s.cur_iter = next_iter
+                next_active.append(s)
+            active = next_active
+
     try:
-        for _log_file, bi_list in by_db.items():
-            group_specs = [batch_items[bi][1] for bi in bi_list]
-            group = db_group_cls(group_specs, mcfg, math_exact, 1)
-            if not group.ok:
-                for bi in bi_list:
-                    fallback_indices.append(batch_items[bi][0])
-                del group
+        while queue:
+            window_slots: List[_WaveSlot] = []
+            wave_gpkg: Optional[str] = None
+            while queue and len(window_slots) < wave_batch_size:
+                lf, local_idx, bi = queue[0]
+                item = batch_items[bi]
+                if item is None:
+                    queue.popleft()
+                    continue
+                gpkg_path = item[1][4]
+                if (not has_init_batch) and wave_gpkg is not None and gpkg_path != wave_gpkg:
+                    break
+                queue.popleft()
+                db_rec = _get_or_open_db(lf)
+                if db_rec is None:
+                    continue
+                orig_idx, spec_tuple, _planner, vp, scen_for_extra, db_interval = item
+                batch_items[bi] = None  # type: ignore[call-overload]
+                lname = spec_tuple[1]
+                sname = spec_tuple[2]
+                stype = spec_tuple[3]
+                pname = spec_tuple[5]
+                hist_buf_size = int(spec_tuple[15])
+                t_start = time.perf_counter()
+                try:
+                    init_res = db_rec.group.init_scenario(local_idx, vp)
+                except Exception:
+                    db_rec.group.release_scenario(local_idx)
+                    fallback_indices.append(orig_idx)
+                    db_rec.remaining -= 1
+                    _finalize_db_if_done(lf, db_rec)
+                    continue
+                init_ok, _init_err, route_rbs, mission_goal, n_sim, past_egos, n_past, ego0, tl0, iter0 = init_res
+                if not init_ok:
+                    db_rec.group.release_scenario(local_idx)
+                    fallback_indices.append(orig_idx)
+                    db_rec.remaining -= 1
+                    _finalize_db_if_done(lf, db_rec)
+                    continue
+                try:
+                    map_api = _resolve_worker_map_api(cpp, gpkg_path, map_meta_by_gpkg, use_native_map, local_map_cache)
+                    ego_deque: deque = deque(past_egos, maxlen=hist_buf_size)
+                    obs_deque: deque = deque(
+                        (_NativeDetectionsTracks(db_rec.group, local_idx, True, pi) for pi in range(int(n_past))),
+                        maxlen=hist_buf_size,
+                    )
+                    obs0 = _NativeDetectionsTracks(db_rec.group, local_idx, False, 0)
+                    ego_deque.append(ego0)
+                    obs_deque.append(obs0)
+                    hist_buf = _NativeHistoryBuffer(
+                        ego_state_buffer=ego_deque,
+                        observations_buffer=obs_deque,
+                        sample_interval=db_interval,
+                    )
+                    init_obj = PlannerInitialization(
+                        route_roadblock_ids=route_rbs,
+                        mission_goal=mission_goal,
+                        map_api=map_api,
+                    )
+                    mg_sig = (
+                        (float(mission_goal.x), float(mission_goal.y), float(mission_goal.heading))
+                        if mission_goal is not None
+                        else None
+                    )
+                    init_sig = (gpkg_path, tuple(route_rbs), mg_sig)
+                except Exception as exc:
+                    err_tb = traceback.format_exc()
+                    _log_sim_failure(lname, sname, exc)
+                    db_rec.group.release_scenario(local_idx)
+                    db_rec.remaining -= 1
+                    if exit_on_failure:
+                        raise RuntimeError("Simulation failed") from exc
+                    reports_out.append(
+                        (
+                            orig_idx,
+                            RunnerReport(
+                                succeeded=False,
+                                error_message=err_tb,
+                                start_time=t_start,
+                                end_time=time.perf_counter(),
+                                planner_report=None,
+                                scenario_name=sname,
+                                planner_name=pname,
+                                log_name=lname,
+                            ),
+                        )
+                    )
+                    _finalize_db_if_done(lf, db_rec)
+                    continue
+
+                wave_gpkg = gpkg_path
+                slot_lf_map[orig_idx] = lf
+                window_slots.append(
+                    _WaveSlot(
+                        orig_idx=orig_idx,
+                        local_idx=local_idx,
+                        db_rec=db_rec,
+                        lname=lname,
+                        sname=sname,
+                        stype=stype,
+                        gpkg_path=gpkg_path,
+                        pname=pname,
+                        vp=vp,
+                        scen_for_extra=scen_for_extra,
+                        map_api=map_api,
+                        mission_goal=mission_goal,
+                        init_obj=init_obj,
+                        init_sig=init_sig,
+                        hist_buf=hist_buf,
+                        py_samples=[] if has_extra_metrics else None,
+                        cur_iter=iter0,
+                        cur_tl=tl0,
+                        cur_ego=ego0,
+                        cur_obs=obs0,
+                        n_sim=int(n_sim),
+                        disc_dt=float(spec_tuple[13][6]),
+                        t_start=t_start,
+                    )
+                )
+
+            if not window_slots:
                 continue
+            if enforce_same_init:
+                buckets: Dict[Tuple[Any, ...], List[_WaveSlot]] = defaultdict(list)
+                for s in window_slots:
+                    buckets[s.init_sig].append(s)
+                for sub_wave in buckets.values():
+                    _run_wave(sub_wave)
+            else:
+                _run_wave(window_slots)
+    finally:
+        if finish_pool is not None:
+            finish_pool.shutdown(wait=True)
+        for rec in list(open_dbs.values()):
+            if rec is not None and rec.group is not None:
+                rec.group = None
+        open_dbs.clear()
 
-            succeeded_local: List[int] = []
-            succeeded_orig: List[int] = []
+    return reports_out, packed_chunks_out, extra_records_out, fallback_indices
 
+
+def _run_native_external_pipelined_group(
+    group: Any,
+    bi_list: List[int],
+    batch_items: List[Tuple[int, Tuple[Any, ...], Any, Any, Optional[Any], float]],
+    cpp: Any,
+    math_exact: bool,
+    exit_on_failure: bool,
+    map_meta_by_gpkg: Dict[str, Tuple[str, str, str]],
+    extra_metrics_list: Optional[Sequence[Any]],
+    has_native_metrics: bool,
+    use_native_map: bool,
+    local_map_cache: Dict[str, Any],
+    cpp_threads: int,
+    reports_out: List[Tuple[int, RunnerReport]],
+    extra_records_out: List[Tuple[int, List[Dict[str, Any]]]],
+    fallback_indices: List[int],
+) -> Tuple[List[int], List[int]]:
+    """Overlap GIL-free C++20 init/step/metrics on background threads with main-thread GPU inference."""
+    has_extra_metrics = bool(extra_metrics_list)
+    succeeded_local: List[int] = []
+    succeeded_orig: List[int] = []
+    planner_ids = {id(batch_items[bi][2]) for bi in bi_list}
+    distinct_planners = len(planner_ids) == len(bi_list)
+    pending_finishes: List[Tuple[int, int, str, str, str, float, float, Any, Any]] = []
+
+    def _submit_step(lidx: int, is_lin: bool, t_us: Any, rx_or_lin: Any, ry_or_none: Any, rh: Any, h_unw: Any, vp: Any) -> Any:
+        if is_lin:
+            return group.step_linear(lidx, t_us, rx_or_lin, rh, h_unw, vp)
+        return group.step_arrays(lidx, t_us, rx_or_lin, ry_or_none, rh, vp)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(2, cpp_threads))) as pool:
+        if distinct_planners:
+            # Interleaved ring of up to 4 scenarios: C++20 step of slot k overlaps GPU inference of slot k+1
+            ring_depth = min(len(bi_list), 4)
+            next_lidx = 0
+            ring: deque[_WaveSlot] = deque()
+
+            def _try_enqueue_one() -> None:
+                nonlocal next_lidx
+                while next_lidx < len(bi_list) and len(ring) < ring_depth:
+                    lidx = next_lidx
+                    next_lidx += 1
+                    bi = bi_list[lidx]
+                    orig_idx, spec_tuple, planner, vp, scen_for_extra, db_interval = batch_items[bi]
+                    batch_items[bi] = None  # type: ignore[call-overload]
+                    lname = spec_tuple[1]
+                    sname = spec_tuple[2]
+                    stype = spec_tuple[3]
+                    gpkg_path = spec_tuple[4]
+                    pname = spec_tuple[5]
+                    hist_buf_size = int(spec_tuple[15])
+                    t_start = time.perf_counter()
+                    try:
+                        init_res = group.init_scenario(lidx, vp)
+                    except Exception:
+                        group.release_scenario(lidx)
+                        fallback_indices.append(orig_idx)
+                        del planner
+                        continue
+                    init_ok, _init_err, route_rbs, mission_goal, n_sim, past_egos, n_past, ego0, tl0, iter0 = init_res
+                    if not init_ok:
+                        group.release_scenario(lidx)
+                        fallback_indices.append(orig_idx)
+                        del planner
+                        continue
+                    try:
+                        map_api = _resolve_worker_map_api(
+                            cpp, gpkg_path, map_meta_by_gpkg, use_native_map, local_map_cache
+                        )
+                        ego_deque: deque = deque(past_egos, maxlen=hist_buf_size)
+                        obs_deque: deque = deque(
+                            (_NativeDetectionsTracks(group, lidx, True, pi) for pi in range(int(n_past))),
+                            maxlen=hist_buf_size,
+                        )
+                        obs0 = _NativeDetectionsTracks(group, lidx, False, 0)
+                        ego_deque.append(ego0)
+                        obs_deque.append(obs0)
+                        hist_buf = _NativeHistoryBuffer(
+                            ego_state_buffer=ego_deque,
+                            observations_buffer=obs_deque,
+                            sample_interval=db_interval,
+                        )
+                        init_obj = PlannerInitialization(
+                            route_roadblock_ids=route_rbs,
+                            mission_goal=mission_goal,
+                            map_api=map_api,
+                        )
+                        planner.initialize(init_obj)
+                    except Exception as exc:
+                        err_tb = traceback.format_exc()
+                        _log_sim_failure(lname, sname, exc)
+                        group.release_scenario(lidx)
+                        del planner
+                        if exit_on_failure:
+                            raise RuntimeError("Simulation failed") from exc
+                        reports_out.append(
+                            (
+                                orig_idx,
+                                RunnerReport(
+                                    succeeded=False,
+                                    error_message=err_tb,
+                                    start_time=t_start,
+                                    end_time=time.perf_counter(),
+                                    planner_report=None,
+                                    scenario_name=sname,
+                                    planner_name=pname,
+                                    log_name=lname,
+                                ),
+                            )
+                        )
+                        continue
+                    ring.append(
+                        _WaveSlot(
+                            orig_idx=orig_idx,
+                            local_idx=lidx,
+                            db_rec=None,  # type: ignore[arg-type]
+                            lname=lname,
+                            sname=sname,
+                            stype=stype,
+                            gpkg_path=gpkg_path,
+                            pname=pname,
+                            vp=vp,
+                            scen_for_extra=scen_for_extra,
+                            map_api=map_api,
+                            mission_goal=mission_goal,
+                            init_obj=init_obj,
+                            init_sig=(),
+                            hist_buf=hist_buf,
+                            py_samples=[] if has_extra_metrics else None,
+                            cur_iter=iter0,
+                            cur_tl=tl0,
+                            cur_ego=ego0,
+                            cur_obs=obs0,
+                            n_sim=int(n_sim),
+                            disc_dt=float(spec_tuple[13][6]),
+                            t_start=t_start,
+                            planner=planner,
+                        )
+                    )
+
+            _try_enqueue_one()
+            while ring:
+                slot = ring.popleft()
+                try:
+                    if slot.pending_step_fut is not None:
+                        ok_s, err_s, done, next_ego, next_tl, next_iter = slot.pending_step_fut.result()
+                        slot.pending_step_fut = None
+                        if not ok_s:
+                            raise RuntimeError(err_s)
+                        slot.step += 1
+                        if done or slot.step >= slot.n_sim:
+                            t_end = time.perf_counter()
+                            if has_extra_metrics and extra_metrics_list is not None and slot.py_samples is not None:
+                                scen_recs = _run_extra_metrics_for_scenario(
+                                    extra_metrics_list,
+                                    slot.map_api,
+                                    slot.mission_goal,
+                                    slot.py_samples,
+                                    slot.scen_for_extra,
+                                    slot.lname,
+                                    slot.sname,
+                                    slot.stype,
+                                    slot.pname,
+                                )
+                                if scen_recs:
+                                    extra_records_out.append((slot.orig_idx, scen_recs))
+                            p_rep = slot.planner.generate_planner_report()
+                            slot.planner = None
+                            fut_fin = pool.submit(group.finish_scenario, slot.local_idx, has_native_metrics)
+                            pending_finishes.append(
+                                (
+                                    slot.orig_idx,
+                                    slot.local_idx,
+                                    slot.lname,
+                                    slot.sname,
+                                    slot.pname,
+                                    slot.t_start,
+                                    t_end,
+                                    p_rep,
+                                    fut_fin,
+                                )
+                            )
+                            _try_enqueue_one()
+                            continue
+                        next_obs = _NativeDetectionsTracks(group, slot.local_idx, False, slot.step)
+                        slot.hist_buf._push_native(next_ego, next_obs)
+                        slot.cur_ego = next_ego
+                        slot.cur_obs = next_obs
+                        slot.cur_tl = next_tl
+                        slot.cur_iter = next_iter
+
+                    if slot.step >= slot.n_sim:
+                        t_end = time.perf_counter()
+                        p_rep = slot.planner.generate_planner_report()
+                        slot.planner = None
+                        fut_fin = pool.submit(group.finish_scenario, slot.local_idx, has_native_metrics)
+                        pending_finishes.append(
+                            (
+                                slot.orig_idx,
+                                slot.local_idx,
+                                slot.lname,
+                                slot.sname,
+                                slot.pname,
+                                slot.t_start,
+                                t_end,
+                                p_rep,
+                                fut_fin,
+                            )
+                        )
+                        _try_enqueue_one()
+                        continue
+
+                    planner_input = PlannerInput(
+                        iteration=slot.cur_iter,
+                        history=slot.hist_buf,
+                        traffic_light_data=slot.cur_tl,
+                    )
+                    trajectory = slot.planner.compute_trajectory(planner_input)
+                    if slot.py_samples is not None:
+                        slot.py_samples.append(
+                            SimulationHistorySample(slot.cur_iter, slot.cur_ego, trajectory, slot.cur_obs, slot.cur_tl)
+                        )
+                    is_final = (slot.step + 1) >= slot.n_sim
+                    is_lin, t_us, rx_or_lin, ry_or_none, rh, h_unw = _extract_external_step_arrays(
+                        trajectory,
+                        is_final,
+                        cur_time_us=int(slot.cur_iter.time_point.time_us),
+                        discretization_time=slot.disc_dt,
+                        math_exact=math_exact,
+                    )
+                    slot.pending_step_fut = pool.submit(
+                        _submit_step, slot.local_idx, is_lin, t_us, rx_or_lin, ry_or_none, rh, h_unw, slot.vp
+                    )
+                    ring.append(slot)
+                except Exception as exc:
+                    err_tb = traceback.format_exc()
+                    _log_sim_failure(slot.lname, slot.sname, exc)
+                    if slot.pending_step_fut is not None:
+                        try:
+                            slot.pending_step_fut.result()
+                        except Exception:
+                            pass
+                    group.release_scenario(slot.local_idx)
+                    slot.planner = None
+                    if exit_on_failure:
+                        for rem in ring:
+                            if rem.pending_step_fut is not None:
+                                try:
+                                    rem.pending_step_fut.result()
+                                except Exception:
+                                    pass
+                            group.release_scenario(rem.local_idx)
+                            rem.planner = None
+                        raise RuntimeError("Simulation failed") from exc
+                    reports_out.append(
+                        (
+                            slot.orig_idx,
+                            RunnerReport(
+                                succeeded=False,
+                                error_message=err_tb,
+                                start_time=slot.t_start,
+                                end_time=time.perf_counter(),
+                                planner_report=None,
+                                scenario_name=slot.sname,
+                                planner_name=slot.pname,
+                                log_name=slot.lname,
+                            ),
+                        )
+                    )
+                    _try_enqueue_one()
+        else:
+            # Shared/aliased planner: prefetch next init_scenario + offload finish_scenario asynchronously
+            next_init_fut: Optional[concurrent.futures.Future[Any]] = pool.submit(
+                group.init_scenario, 0, batch_items[bi_list[0]][3]
+            )
             for local_idx, bi in enumerate(bi_list):
                 orig_idx, spec_tuple, planner, vp, scen_for_extra, db_interval = batch_items[bi]
-                # Release planner reference from batch_items immediately after binding locally
                 batch_items[bi] = None  # type: ignore[call-overload]
                 lname = spec_tuple[1]
                 sname = spec_tuple[2]
@@ -366,39 +1344,33 @@ def _run_native_external_worker_batch(
                 pname = spec_tuple[5]
                 hist_buf_size = int(spec_tuple[15])
 
+                cur_init_fut = next_init_fut
+                if local_idx + 1 < len(bi_list):
+                    next_init_fut = pool.submit(group.init_scenario, local_idx + 1, batch_items[bi_list[local_idx + 1]][3])
+                else:
+                    next_init_fut = None
+
                 t_start = time.perf_counter()
                 try:
-                    init_res = group.init_scenario(local_idx, vp)
+                    assert cur_init_fut is not None
+                    init_res = cur_init_fut.result()
                 except Exception:
                     group.release_scenario(local_idx)
                     fallback_indices.append(orig_idx)
                     del planner
                     continue
-
                 init_ok, _init_err, route_rbs, mission_goal, n_sim, past_egos, n_past, ego0, tl0, iter0 = init_res
                 if not init_ok:
                     group.release_scenario(local_idx)
                     fallback_indices.append(orig_idx)
                     del planner
                     continue
-
                 try:
-                    map_root, map_version, map_name = map_meta_by_gpkg[gpkg_path]
-                    map_api: Any = None
-                    if (
-                        hasattr(cpp, "native_map_proximal_fids_c")
-                        and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
-                        and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
-                    ):
-                        try:
-                            map_api = get_native_backed_map_api(gpkg_path, map_root, map_version, map_name)
-                        except RuntimeError:
-                            map_api = None
-                    if map_api is None:
-                        map_api = get_maps_api(map_root, map_version, map_name)
-
-                    ego_deque: deque = deque(past_egos, maxlen=hist_buf_size)
-                    obs_deque: deque = deque(
+                    map_api = _resolve_worker_map_api(
+                        cpp, gpkg_path, map_meta_by_gpkg, use_native_map, local_map_cache
+                    )
+                    ego_deque = deque(past_egos, maxlen=hist_buf_size)
+                    obs_deque = deque(
                         (_NativeDetectionsTracks(group, local_idx, True, pi) for pi in range(int(n_past))),
                         maxlen=hist_buf_size,
                     )
@@ -410,7 +1382,6 @@ def _run_native_external_worker_batch(
                         observations_buffer=obs_deque,
                         sample_interval=db_interval,
                     )
-
                     planner.initialize(
                         PlannerInitialization(
                             route_roadblock_ids=route_rbs,
@@ -418,7 +1389,6 @@ def _run_native_external_worker_batch(
                             map_api=map_api,
                         )
                     )
-
                     py_samples: Optional[List[SimulationHistorySample]] = [] if has_extra_metrics else None
                     cur_iter = iter0
                     cur_tl = tl0
@@ -448,6 +1418,7 @@ def _run_native_external_worker_batch(
                             is_final,
                             cur_time_us=int(cur_iter.time_point.time_us),
                             discretization_time=disc_dt,
+                            math_exact=math_exact,
                         )
                         if not ok_s:
                             raise RuntimeError(err_s)
@@ -462,58 +1433,36 @@ def _run_native_external_worker_batch(
                         cur_iter = next_iter
 
                     t_end = time.perf_counter()
-
-                    # Run any independent extra custom Python metrics BEFORE finish_scenario frees DB/slot buffers
                     if has_extra_metrics and extra_metrics_list is not None and py_samples is not None:
-                        sim_hist = SimulationHistory(map_api, mission_goal)
-                        sim_hist.data = py_samples
-                        scen_recs: List[Dict[str, Any]] = []
-                        for em in extra_metrics_list:
-                            mstats = em.compute(sim_hist, scenario=scen_for_extra)
-                            for ms in mstats:
-                                scen_recs.append(
-                                    construct_dataframe(
-                                        log_name=lname,
-                                        scenario_name=sname,
-                                        scenario_type=stype,
-                                        planner_name=pname,
-                                        metric_statistics=ms,
-                                    )
-                                )
+                        scen_recs = _run_extra_metrics_for_scenario(
+                            extra_metrics_list,
+                            map_api,
+                            mission_goal,
+                            py_samples,
+                            scen_for_extra,
+                            lname,
+                            sname,
+                            stype,
+                            pname,
+                        )
                         if scen_recs:
                             extra_records_out.append((orig_idx, scen_recs))
 
-                    met_ok, met_err = group.finish_scenario(local_idx, compute_metrics=has_native_metrics)
-                    if not met_ok:
-                        raise RuntimeError(met_err)
-
-                    planner_report = planner.generate_planner_report()
-                    reports_out.append(
-                        (
-                            orig_idx,
-                            RunnerReport(
-                                succeeded=True,
-                                error_message=None,
-                                start_time=t_start,
-                                end_time=t_end,
-                                planner_report=planner_report,
-                                scenario_name=sname,
-                                planner_name=pname,
-                                log_name=lname,
-                            ),
-                        )
+                    p_rep = planner.generate_planner_report()
+                    fut_fin = pool.submit(group.finish_scenario, local_idx, has_native_metrics)
+                    pending_finishes.append(
+                        (orig_idx, local_idx, lname, sname, pname, t_start, t_end, p_rep, fut_fin)
                     )
-                    succeeded_local.append(local_idx)
-                    succeeded_orig.append(orig_idx)
                 except Exception as exc:
                     err_tb = traceback.format_exc()
-                    logger.warning("----------- Simulation failed: with the following trace:")
-                    traceback.print_exc()
-                    logger.warning("Simulation failed with error:\n %s", exc)
-                    logger.warning("\nFailed simulation [log,token]:\n [%s, %s]\n", lname, sname)
-                    logger.warning("----------- Simulation failed!")
+                    _log_sim_failure(lname, sname, exc)
                     group.release_scenario(local_idx)
                     if exit_on_failure:
+                        if next_init_fut is not None:
+                            try:
+                                next_init_fut.result()
+                            except Exception:
+                                pass
                         raise RuntimeError("Simulation failed") from exc
                     reports_out.append(
                         (
@@ -532,6 +1481,323 @@ def _run_native_external_worker_batch(
                     )
                 finally:
                     del planner
+
+        # Drain all deferred C++20 metric finishes before returning to pack_metrics
+        for orig_idx, lidx, lname, sname, pname, t_start, t_end, p_rep, fut_fin in pending_finishes:
+            try:
+                met_ok, met_err = fut_fin.result()
+                if not met_ok:
+                    raise RuntimeError(met_err)
+            except Exception as exc:
+                err_tb = traceback.format_exc()
+                _log_sim_failure(lname, sname, exc)
+                group.release_scenario(lidx)
+                if exit_on_failure:
+                    raise RuntimeError("Simulation failed") from exc
+                reports_out.append(
+                    (
+                        orig_idx,
+                        RunnerReport(
+                            succeeded=False,
+                            error_message=err_tb,
+                            start_time=t_start,
+                            end_time=time.perf_counter(),
+                            planner_report=None,
+                            scenario_name=sname,
+                            planner_name=pname,
+                            log_name=lname,
+                        ),
+                    )
+                )
+                continue
+            reports_out.append(
+                (
+                    orig_idx,
+                    RunnerReport(
+                        succeeded=True,
+                        error_message=None,
+                        start_time=t_start,
+                        end_time=t_end,
+                        planner_report=p_rep,
+                        scenario_name=sname,
+                        planner_name=pname,
+                        log_name=lname,
+                    ),
+                )
+            )
+            succeeded_local.append(lidx)
+            succeeded_orig.append(orig_idx)
+
+    return succeeded_local, succeeded_orig
+
+
+# ---------------------------------------------------------------------------
+# Worker-side batch executor (runs in Sequential, Forked Process, Thread, or Ray!)
+# ---------------------------------------------------------------------------
+def _run_native_external_worker_batch(
+    batch_items: List[Tuple[int, Tuple[Any, ...], Any, Any, Optional[Any], float]],
+    mcfg: Dict[str, Any],
+    math_exact: bool,
+    exit_on_failure: bool,
+    map_meta_by_gpkg: Dict[str, Tuple[str, str, str]],
+    extra_metrics_list: Optional[Sequence[Any]],
+    cpp_threads: int = 1,
+    enable_pipeline: bool = False,
+) -> Tuple[
+    List[Tuple[int, RunnerReport]],
+    List[Tuple[List[int], Dict[str, Any]]],
+    List[Tuple[int, List[Dict[str, Any]]]],
+    List[int],
+]:
+    """Execute a city-grouped batch of external-planner scenarios using C++20 ``NativeExternalDbGroup``.
+
+    Returns:
+        ``(reports_with_idx, packed_metrics_chunks, extra_metric_records_with_idx, fallback_orig_indices)``
+    """
+    cpp = get_fast_sim_cpp()
+    db_group_cls = getattr(cpp, "NativeExternalDbGroup", None) if cpp is not None else None
+    if db_group_cls is None:
+        return [], [], [], [it[0] for it in batch_items]
+
+    use_native_map = (
+        hasattr(cpp, "native_map_proximal_fids_c")
+        and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
+        and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
+    )
+
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        # Fast path 1: Batched external planner (consume_batched_inputs=True + compute_planner_trajectories)
+        step_batch_fn = getattr(cpp, "step_batch_groups_c", None)
+        if step_batch_fn is not None:
+            is_batched, p0, has_init_batch, stateless_batched, wave_bs = _resolve_batched_planner_config(batch_items)
+            if is_batched:
+                return _run_native_external_batched_worker_batch(
+                    batch_items,
+                    cpp,
+                    db_group_cls,
+                    step_batch_fn,
+                    p0,
+                    has_init_batch,
+                    stateless_batched,
+                    wave_bs,
+                    mcfg,
+                    math_exact,
+                    exit_on_failure,
+                    map_meta_by_gpkg,
+                    extra_metrics_list,
+                    use_native_map,
+                    cpp_threads,
+                    enable_pipeline,
+                )
+
+        # Group items inside this batch by log_file so every .db is opened ONCE
+        by_db: Dict[str, List[int]] = defaultdict(list)
+        for bi, item in enumerate(batch_items):
+            by_db[item[1][0]].append(bi)
+
+        reports_out: List[Tuple[int, RunnerReport]] = []
+        packed_chunks_out: List[Tuple[List[int], Dict[str, Any]]] = []
+        extra_records_out: List[Tuple[int, List[Dict[str, Any]]]] = []
+        fallback_indices: List[int] = []
+        local_map_cache: Dict[str, Any] = {}
+
+        has_native_metrics = bool(mcfg.get("compute_metrics", False))
+        has_extra_metrics = bool(extra_metrics_list)
+
+        for _log_file, bi_list in by_db.items():
+            group_specs = [batch_items[bi][1] for bi in bi_list]
+            group = db_group_cls(group_specs, mcfg, math_exact, 1)
+            if not group.ok:
+                for bi in bi_list:
+                    fallback_indices.append(batch_items[bi][0])
+                del group
+                continue
+
+            if enable_pipeline and cpp_threads >= 2 and len(bi_list) >= 2:
+                succeeded_local, succeeded_orig = _run_native_external_pipelined_group(
+                    group,
+                    bi_list,
+                    batch_items,
+                    cpp,
+                    math_exact,
+                    exit_on_failure,
+                    map_meta_by_gpkg,
+                    extra_metrics_list,
+                    has_native_metrics,
+                    use_native_map,
+                    local_map_cache,
+                    cpp_threads,
+                    reports_out,
+                    extra_records_out,
+                    fallback_indices,
+                )
+            else:
+                succeeded_local = []
+                succeeded_orig = []
+
+                for local_idx, bi in enumerate(bi_list):
+                    orig_idx, spec_tuple, planner, vp, scen_for_extra, db_interval = batch_items[bi]
+                    # Release planner reference from batch_items immediately after binding locally
+                    batch_items[bi] = None  # type: ignore[call-overload]
+                    lname = spec_tuple[1]
+                    sname = spec_tuple[2]
+                    stype = spec_tuple[3]
+                    gpkg_path = spec_tuple[4]
+                    pname = spec_tuple[5]
+                    hist_buf_size = int(spec_tuple[15])
+
+                    t_start = time.perf_counter()
+                    try:
+                        init_res = group.init_scenario(local_idx, vp)
+                    except Exception:
+                        group.release_scenario(local_idx)
+                        fallback_indices.append(orig_idx)
+                        del planner
+                        continue
+
+                    init_ok, _init_err, route_rbs, mission_goal, n_sim, past_egos, n_past, ego0, tl0, iter0 = init_res
+                    if not init_ok:
+                        group.release_scenario(local_idx)
+                        fallback_indices.append(orig_idx)
+                        del planner
+                        continue
+
+                    try:
+                        map_api = _resolve_worker_map_api(
+                            cpp, gpkg_path, map_meta_by_gpkg, use_native_map, local_map_cache
+                        )
+
+                        ego_deque: deque = deque(past_egos, maxlen=hist_buf_size)
+                        obs_deque: deque = deque(
+                            (_NativeDetectionsTracks(group, local_idx, True, pi) for pi in range(int(n_past))),
+                            maxlen=hist_buf_size,
+                        )
+                        obs0 = _NativeDetectionsTracks(group, local_idx, False, 0)
+                        ego_deque.append(ego0)
+                        obs_deque.append(obs0)
+                        hist_buf = _NativeHistoryBuffer(
+                            ego_state_buffer=ego_deque,
+                            observations_buffer=obs_deque,
+                            sample_interval=db_interval,
+                        )
+
+                        planner.initialize(
+                            PlannerInitialization(
+                                route_roadblock_ids=route_rbs,
+                                mission_goal=mission_goal,
+                                map_api=map_api,
+                            )
+                        )
+
+                        py_samples: Optional[List[SimulationHistorySample]] = [] if has_extra_metrics else None
+                        cur_iter = iter0
+                        cur_tl = tl0
+                        cur_ego = ego0
+                        cur_obs = obs0
+                        step = 0
+                        n_sim_i = int(n_sim)
+                        disc_dt = float(spec_tuple[13][6])
+
+                        while step < n_sim_i:
+                            planner_input = PlannerInput(
+                                iteration=cur_iter,
+                                history=hist_buf,
+                                traffic_light_data=cur_tl,
+                            )
+                            trajectory = planner.compute_trajectory(planner_input)
+                            if py_samples is not None:
+                                py_samples.append(
+                                    SimulationHistorySample(cur_iter, cur_ego, trajectory, cur_obs, cur_tl)
+                                )
+                            is_final = (step + 1) >= n_sim_i
+                            ok_s, err_s, done, next_ego, next_tl, next_iter = _step_external_trajectory(
+                                group,
+                                local_idx,
+                                trajectory,
+                                vp,
+                                is_final,
+                                cur_time_us=int(cur_iter.time_point.time_us),
+                                discretization_time=disc_dt,
+                                math_exact=math_exact,
+                            )
+                            if not ok_s:
+                                raise RuntimeError(err_s)
+                            step += 1
+                            if done:
+                                break
+                            next_obs = _NativeDetectionsTracks(group, local_idx, False, step)
+                            hist_buf._push_native(next_ego, next_obs)
+                            cur_ego = next_ego
+                            cur_obs = next_obs
+                            cur_tl = next_tl
+                            cur_iter = next_iter
+
+                        t_end = time.perf_counter()
+
+                        # Run any independent extra custom Python metrics BEFORE finish_scenario frees DB/slot buffers
+                        if has_extra_metrics and extra_metrics_list is not None and py_samples is not None:
+                            scen_recs = _run_extra_metrics_for_scenario(
+                                extra_metrics_list,
+                                map_api,
+                                mission_goal,
+                                py_samples,
+                                scen_for_extra,
+                                lname,
+                                sname,
+                                stype,
+                                pname,
+                            )
+                            if scen_recs:
+                                extra_records_out.append((orig_idx, scen_recs))
+
+                        met_ok, met_err = group.finish_scenario(local_idx, compute_metrics=has_native_metrics)
+                        if not met_ok:
+                            raise RuntimeError(met_err)
+
+                        planner_report = planner.generate_planner_report()
+                        reports_out.append(
+                            (
+                                orig_idx,
+                                RunnerReport(
+                                    succeeded=True,
+                                    error_message=None,
+                                    start_time=t_start,
+                                    end_time=t_end,
+                                    planner_report=planner_report,
+                                    scenario_name=sname,
+                                    planner_name=pname,
+                                    log_name=lname,
+                                ),
+                            )
+                        )
+                        succeeded_local.append(local_idx)
+                        succeeded_orig.append(orig_idx)
+                    except Exception as exc:
+                        err_tb = traceback.format_exc()
+                        _log_sim_failure(lname, sname, exc)
+                        group.release_scenario(local_idx)
+                        if exit_on_failure:
+                            raise RuntimeError("Simulation failed") from exc
+                        reports_out.append(
+                            (
+                                orig_idx,
+                                RunnerReport(
+                                    succeeded=False,
+                                    error_message=err_tb,
+                                    start_time=t_start,
+                                    end_time=time.perf_counter(),
+                                    planner_report=None,
+                                    scenario_name=sname,
+                                    planner_name=pname,
+                                    log_name=lname,
+                                ),
+                            )
+                        )
+                    finally:
+                        del planner
 
             if has_native_metrics and succeeded_local:
                 packed = group.pack_metrics(succeeded_local)
@@ -1701,6 +2967,8 @@ def try_fast_execute_external_planner_runners(
     if is_seq or n_specs == 1 or (is_ray and bool(getattr(worker, "_local_mode", False))):
         if preload_fn is not None and len(unique_gpkgs) >= 1:
             preload_fn(unique_gpkgs, min(len(unique_gpkgs), 4), preload_map_features)
+        seq_cpp_threads = min(8, max(1, os.cpu_count() or 1)) if n_specs >= 2 else 1
+        seq_pipe = os.environ.get("NUPLAN_EXTERNAL_PIPELINE", "0").strip().lower() in ("1", "true", "yes", "on")
         batch_results.append(
             _run_native_external_worker_batch(
                 items,
@@ -1709,6 +2977,8 @@ def try_fast_execute_external_planner_runners(
                 exit_on_failure,
                 map_meta_by_gpkg,
                 extra_metrics_arg,
+                cpp_threads=seq_cpp_threads,
+                enable_pipeline=seq_pipe,
             )
         )
     elif is_par:
@@ -1775,11 +3045,19 @@ def try_fast_execute_external_planner_runners(
                         assigned_gpus = []
                     if pool_workers >= 2:
                         spawn_ctx = multiprocessing.get_context("spawn")
+                        is_batched_gpu, _, _, _, gpu_wave_bs = _resolve_batched_planner_config(items)
                         if assigned_gpus:
-                            # Use small balanced dynamic batches (1-4 scenarios each) so multi-GPU
-                            # workers achieve ~99% GPU utilization with zero straggler starvation
-                            # while reusing each worker's cached model & C++ city maps across tasks.
-                            n_gpu_batches = min(n_specs, max(pool_workers * 4, (n_specs + 3) // 4))
+                            if is_batched_gpu:
+                                # Keep GPU batches large enough for full batched wave inference
+                                n_gpu_batches = max(
+                                    pool_workers,
+                                    min(n_specs, (n_specs + max(1, gpu_wave_bs) - 1) // max(1, gpu_wave_bs)),
+                                )
+                            else:
+                                # Use small balanced dynamic batches (1-4 scenarios each) so multi-GPU
+                                # workers achieve ~99% GPU utilization with zero straggler starvation
+                                # while reusing each worker's cached model & C++ city maps across tasks.
+                                n_gpu_batches = min(n_specs, max(pool_workers * 4, (n_specs + 3) // 4))
                             batches = _build_city_db_batches(items, n_gpu_batches, group_by_city=False)
                         else:
                             batches = _build_city_db_batches(
@@ -1802,6 +3080,8 @@ def try_fast_execute_external_planner_runners(
                                     if plan.single_thread_blas
                                     else None
                                 )
+                                worker_cpp_threads = max(1, min(8, gpu_cpu_threads or 2))
+                                worker_pipe = worker_cpp_threads >= 2
                                 gpu_pools: List[concurrent.futures.ProcessPoolExecutor] = []
                                 pending_map: Dict[concurrent.futures.Future[Any], int] = {}
                                 next_bi = 0
@@ -1825,6 +3105,8 @@ def try_fast_execute_external_planner_runners(
                                                     exit_on_failure,
                                                     map_meta_by_gpkg,
                                                     extra_metrics_arg,
+                                                    worker_cpp_threads,
+                                                    worker_pipe,
                                                 )
                                                 pending_map[fut] = w_idx
                                                 next_bi += 1
@@ -1850,6 +3132,8 @@ def try_fast_execute_external_planner_runners(
                                                     exit_on_failure,
                                                     map_meta_by_gpkg,
                                                     extra_metrics_arg,
+                                                    worker_cpp_threads,
+                                                    worker_pipe,
                                                 )
                                                 pending_map[nfut] = w_idx
                                                 next_bi += 1
@@ -1892,6 +3176,7 @@ def try_fast_execute_external_planner_runners(
                 if not batch_results:
                     if preload_fn is not None:
                         preload_fn(unique_gpkgs, min(len(unique_gpkgs) * 4, 32), preload_map_features)
+                    inproc_cpp_threads = min(8, max(2, int(plan.profile.effective_physical_cpus)))
                     batch_results.append(
                         _run_native_external_worker_batch(
                             items,
@@ -1900,6 +3185,8 @@ def try_fast_execute_external_planner_runners(
                             exit_on_failure,
                             map_meta_by_gpkg,
                             extra_metrics_arg,
+                            cpp_threads=inproc_cpp_threads,
+                            enable_pipeline=True,
                         )
                     )
             else:

@@ -640,7 +640,7 @@ def test_zero_copy_fork_batch_by_index_avoids_pickling(monkeypatch: pytest.Monke
 # 8. Regression tests for Bugs C1-C9 (trajectory resampling, GPU routing, Ray, callbacks, lazy pandas)
 # ---------------------------------------------------------------------------
 class _DebugInterpolatedTrajectory(InterpolatedTrajectory):
-    """Subclass adding metadata without overriding interpolation (like PaSFlow DebugInterpolatedTrajectory)."""
+    """Subclass adding metadata without overriding interpolation (e.g. a debug trajectory wrapper)."""
 
     def __init__(self, states: List[EgoState], meta: dict[str, Any]) -> None:
         super().__init__(states)

@@ -3,6 +3,7 @@ from typing import Optional, Union
 
 import torch
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
 from nuplan.planning.training.modeling.torch_module_wrapper import TorchModuleWrapper
 from nuplan.planning.training.modeling.types import FeaturesType, TargetsType
@@ -90,6 +91,23 @@ class ModelLoader:
             builder.get_feature_unique_name(): builder.get_features_from_simulation(current_input, initialization)
             for builder in self.feature_builders
         }
+        if is_fast_enabled():
+            is_cpu = self.device.type == "cpu"
+            out: FeaturesType = {}
+            for name, feature in features.items():
+                ft = feature.to_feature_tensor()
+                if not is_cpu:
+                    ft = ft.to_device(self.device)
+                # Stock list-batched features (VectorSetMap/VectorMap/Agents/GenericAgents) already
+                # have batch_size == 1 after to_feature_tensor(); skip redundant collate+__post_init__!
+                ft_cls_name = type(ft).__name__
+                if ft_cls_name in ("VectorSetMap", "VectorMap", "Agents", "GenericAgents") and (
+                    type(ft).__module__.startswith("nuplan.planning.training.preprocessing.features.")
+                ):
+                    out[name] = ft
+                else:
+                    out[name] = ft.collate([ft])
+            return out
         features = {name: feature.to_feature_tensor() for name, feature in features.items()}
         features = {name: feature.to_device(self.device) for name, feature in features.items()}
         features = {name: feature.collate([feature]) for name, feature in features.items()}

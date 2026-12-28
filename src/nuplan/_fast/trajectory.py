@@ -402,7 +402,11 @@ def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState], validate
         traj_obj._fast_times_list = times_list
         traj_obj._fast_linear = linear
         traj_obj._fast_heading_raw = headings
-        traj_obj._fast_heading_unwrapped = np.unwrap(headings) if needs_unwrap else headings
+        if needs_unwrap:
+            unwrap_c = getattr(cpp, "unwrap_1d_f64_c", None)
+            traj_obj._fast_heading_unwrapped = unwrap_c(headings) if unwrap_c is not None else np.unwrap(headings)
+        else:
+            traj_obj._fast_heading_unwrapped = headings
         traj_obj._fixed_state = [trajectory[0].car_footprint.vehicle_parameters]
         traj_obj._start_time = trajectory[0].time_point
         traj_obj._end_time = trajectory[-1].time_point
@@ -510,9 +514,58 @@ def build_trajectory_from_ego_arrays(
     """
     n_fut = int(future_poses_xyh.shape[0])
     assert n_fut >= 1, "Need at least 1 future pose!"
-    n = n_fut + 1
     vp = current_ego.car_footprint.vehicle_parameters
     r = float(vp.rear_axle_to_center)
+    exact = is_exact_math_mode()
+
+    from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw
+
+    cpp = get_fast_sim_cpp_raw()
+    build_c = getattr(cpp, "build_trajectory_from_ego_arrays_c", None) if cpp is not None else None
+    if (
+        build_c is not None
+        and isinstance(future_times_us, np.ndarray)
+        and isinstance(future_poses_xyh, np.ndarray)
+        and isinstance(future_vel_body, np.ndarray)
+        and isinstance(future_acc_body, np.ndarray)
+        and future_times_us.dtype == np.int64
+        and future_poses_xyh.dtype == np.float64
+        and future_vel_body.dtype == np.float64
+        and future_acc_body.dtype == np.float64
+        and future_times_us.flags.c_contiguous
+        and future_poses_xyh.flags.c_contiguous
+        and future_vel_body.flags.c_contiguous
+        and future_acc_body.flags.c_contiguous
+    ):
+        c_res = build_c(current_ego, future_times_us, future_poses_xyh, future_vel_body, future_acc_body, r, exact)
+        if c_res is not None:
+            times_us, times_list, linear, headings, headings_unwrapped = c_res
+            obj = cls.__new__(cls)
+            obj._trajectory_class = EgoState
+            obj._trajectory = None
+            obj._fast_ego_enabled = True
+            obj._fast_times_us = times_us
+            obj._fast_times_f64 = linear[:, 0]
+            obj._fast_times_list = times_list
+            obj._fast_linear = linear
+            obj._fast_heading_raw = headings
+            obj._fast_heading_unwrapped = headings_unwrapped
+            obj._fixed_state = [vp]
+            obj._start_time = current_ego.time_point
+            obj._end_time = TimePoint(times_list[-1])
+            obj._lazy_ego_args = (
+                current_ego,
+                future_times_us,
+                future_poses_xyh,
+                future_vel_body,
+                future_acc_body,
+            )
+            obj._function_interp_linear = None
+            obj._angular_interpolator = None
+            obj._fast_init_exact = exact
+            return obj
+
+    n = n_fut + 1
 
     times_us = np.empty(n, dtype=np.int64)
     times_us[0] = int(current_ego._time_point.time_us)
@@ -537,7 +590,7 @@ def build_trajectory_from_ego_arrays(
 
     fh = future_poses_xyh[:, 2]
     linear[1:, 0] = future_times_us.astype(np.float64)
-    if is_exact_math_mode():
+    if exact:
         linear[1:, 1] = future_poses_xyh[:, 0]
         linear[1:, 2] = future_poses_xyh[:, 1]
     else:
@@ -573,7 +626,7 @@ def build_trajectory_from_ego_arrays(
     )
     obj._function_interp_linear = None
     obj._angular_interpolator = None
-    obj._fast_init_exact = is_exact_math_mode()
+    obj._fast_init_exact = exact
     return obj
 
 
