@@ -1343,3 +1343,129 @@ def test_batched_wave_init_batch_isolation_and_live_cuda_model_loader_detection(
     assert _planners_hold_live_cuda_tensors([p_cpu]) is False
     assert _planners_hold_live_cuda_tensors([p_cuda_param]) is True
     assert _planners_hold_live_cuda_tensors([p_cuda_buf]) is True
+
+
+def test_cuda_ordinal_nested_live_cuda_and_unpicklable_spawn_guards(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nuplan._fast import external_eval as ee
+    from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
+
+    if get_fast_sim_cpp() is None:
+        pytest.skip("C++ extension unavailable")
+
+    # 1. Explicit non-zero CUDA ordinal detection (string & torch.device-like, direct & nested)
+    assert ee._device_spec_has_explicit_nonzero_cuda_index("cuda:1") is True
+    assert ee._device_spec_has_explicit_nonzero_cuda_index("cuda:2") is True
+    assert ee._device_spec_has_explicit_nonzero_cuda_index("cuda:0") is False
+    assert ee._device_spec_has_explicit_nonzero_cuda_index("cuda") is False
+    assert ee._device_spec_has_explicit_nonzero_cuda_index("cpu") is False
+    assert ee._device_spec_has_explicit_nonzero_cuda_index(None) is False
+    assert ee._device_spec_has_explicit_nonzero_cuda_index(types.SimpleNamespace(type="cuda", index=1)) is True
+    assert ee._device_spec_has_explicit_nonzero_cuda_index(types.SimpleNamespace(type="cuda", index=0)) is False
+    assert ee._device_spec_has_explicit_nonzero_cuda_index(types.SimpleNamespace(type="cuda", index=None)) is False
+
+    p_c0 = types.SimpleNamespace(_device="cuda:0")
+    p_c1 = types.SimpleNamespace(_device="cuda:1")
+    p_nested_c1 = types.SimpleNamespace(_predictor=types.SimpleNamespace(_device_spec="cuda:1"))
+    assert ee._planners_target_explicit_nonzero_cuda_ordinal([p_c0]) is False
+    assert ee._planners_target_explicit_nonzero_cuda_ordinal([p_c1]) is True
+    assert ee._planners_target_explicit_nonzero_cuda_ordinal([p_nested_c1]) is True
+
+    # 2. Nested helper, container (list/dict), and __slots__ live CUDA tensor/module detection
+    class _MockTensor:
+        def __init__(self, is_cuda: bool) -> None:
+            self.is_cuda = is_cuda
+
+    class _MockMod:
+        def __init__(self, params: List[_MockTensor], buffers: List[_MockTensor]) -> None:
+            self._p = params
+            self._b = buffers
+
+        def parameters(self) -> List[_MockTensor]:
+            return self._p
+
+        def buffers(self) -> List[_MockTensor]:
+            return self._b
+
+    class _SlottedCudaPlanner:
+        __slots__ = ("_helper",)
+
+        def __init__(self, helper: Any) -> None:
+            self._helper = helper
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _MockTensor  # type: ignore[attr-defined]
+    fake_torch.nn = types.SimpleNamespace(Module=_MockMod)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    cuda_mod = _MockMod([_MockTensor(True)], [])
+    cpu_mod = _MockMod([_MockTensor(False)], [_MockTensor(False)])
+    p_nested_helper = types.SimpleNamespace(_predictor=types.SimpleNamespace(net=cuda_mod))
+    p_list_mod = types.SimpleNamespace(models=[cpu_mod, cuda_mod])
+    p_dict_tensor = types.SimpleNamespace(_state={"buf": _MockTensor(True)})
+    p_slotted = _SlottedCudaPlanner(types.SimpleNamespace(net=cuda_mod))
+    p_all_cpu = types.SimpleNamespace(_predictor=types.SimpleNamespace(net=cpu_mod), models=[cpu_mod])
+    assert ee._planners_hold_live_cuda_tensors([p_nested_helper]) is True
+    assert ee._planners_hold_live_cuda_tensors([p_list_mod]) is True
+    assert ee._planners_hold_live_cuda_tensors([p_dict_tensor]) is True
+    assert ee._planners_hold_live_cuda_tensors([p_slotted]) is True
+    assert ee._planners_hold_live_cuda_tensors([p_all_cpu]) is False
+    assert ee._planner_uses_cuda(p_nested_helper) is True
+
+    # 3. Explicit cuda:1 and unpicklable GPU planners MUST bypass 1-GPU-pinned ProcessPoolExecutor(spawn)
+    #    and execute cleanly in-process without ever invoking spawn!
+    _gpkg, map_root, map_version, map_name, x0, y0 = _write_epsg4326_gpkg(tmp_path)
+    db1 = tmp_path / "log_c1_guard.db"
+    toks = _create_synthetic_db(db1, "log_c1_guard", map_name, map_version, x0, y0, [(12, 5.0, 2), (12, 20.0, 2)])
+    db_specs = [(db1, "log_c1_guard", toks, 1.0)]
+
+    class _ForbidSpawnPool:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            raise AssertionError("ProcessPoolExecutor(spawn) must not be launched for cuda:1 or unpicklable planners")
+
+    class _Cuda1SimulatedPlanner(_StandaloneNeuralPlanner):
+        def __init__(self) -> None:
+            super().__init__(batched=False)
+            self._device = "cuda:1"
+
+    class _UnpicklableCudaPlanner(_StandaloneNeuralPlanner):
+        def __init__(self) -> None:
+            super().__init__(batched=False)
+            self._device = "cuda:0"
+            self._unpicklable_hook = lambda x: x
+
+    monkeypatch.setattr(ee, "_probe_visible_gpus_without_cuda_init", lambda: [("GPU-A", 20.0), ("GPU-B", 20.0)])
+    monkeypatch.setattr(ee.concurrent.futures, "ProcessPoolExecutor", _ForbidSpawnPool)
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_EXTERNAL", "1")
+    w_proc = SingleMachineParallelExecutor(use_process_pool=True, max_workers=2)
+
+    p_cuda1 = _Cuda1SimulatedPlanner()
+    reps_c1 = try_fast_execute_external_planner_runners(
+        _make_runners(db_specs, map_root, map_version, map_name, [p_cuda1, p_cuda1], tmp_path / "m_c1"),
+        worker=w_proc,
+        exit_on_failure=True,
+    )
+    assert reps_c1 is not None and len(reps_c1) == 2 and all(r.succeeded for r in reps_c1)
+
+    p_unpick = _UnpicklableCudaPlanner()
+    assert ee._planners_picklable_for_spawn([p_unpick]) is False
+    reps_up = try_fast_execute_external_planner_runners(
+        _make_runners(db_specs, map_root, map_version, map_name, [p_unpick, p_unpick], tmp_path / "m_up"),
+        worker=w_proc,
+        exit_on_failure=True,
+    )
+    assert reps_up is not None and len(reps_up) == 2 and all(r.succeeded for r in reps_up)
+
+    # 4. _is_main_module_spawn_safe rejects <stdin> and __main__ planners under python -c,
+    #    while allowing importable planners under python -c
+    orig_main = sys.modules["__main__"]
+    try:
+        sys.modules["__main__"] = types.SimpleNamespace(__spec__=None, __file__="<stdin>")  # type: ignore[assignment]
+        assert ee._is_main_module_spawn_safe([p_c0]) is False
+        sys.modules["__main__"] = types.SimpleNamespace(__spec__=None, __file__=None)  # type: ignore[assignment]
+        assert ee._is_main_module_spawn_safe([p_c0]) is True
+        MainCls = type("MainPlanner", (), {"__module__": "__main__"})
+        assert ee._is_main_module_spawn_safe([MainCls()]) is False
+    finally:
+        sys.modules["__main__"] = orig_main

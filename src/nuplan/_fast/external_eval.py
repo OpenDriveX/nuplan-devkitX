@@ -2023,6 +2023,27 @@ def _device_spec_is_cuda(dev: Any) -> bool:
     return False
 
 
+def _device_spec_has_explicit_nonzero_cuda_index(dev: Any) -> bool:
+    """Return True if ``dev`` pins a non-zero CUDA ordinal (e.g. 'cuda:1' or torch.device('cuda', 1))."""
+    if dev is None:
+        return False
+    dev_type = getattr(dev, "type", None)
+    if isinstance(dev_type, str):
+        if dev_type.lower() != "cuda":
+            return False
+        idx = getattr(dev, "index", None)
+        return idx is not None and int(idx) != 0
+    if isinstance(dev, str):
+        cleaned = dev.strip().lower()
+        if cleaned.startswith("cuda:"):
+            suffix = cleaned.split(":", 1)[1].strip()
+            try:
+                return int(suffix) != 0
+            except ValueError:
+                return True
+    return False
+
+
 def _device_spec_is_auto(dev: Any) -> bool:
     if dev is None:
         return True
@@ -2030,6 +2051,116 @@ def _device_spec_is_auto(dev: Any) -> bool:
         cleaned = dev.strip().lower()
         return cleaned == "" or cleaned == "auto"
     return False
+
+
+def _iter_planner_attr_children(cur: Any) -> List[Any]:
+    """Yield direct attribute/container children of ``cur`` (supporting ``__dict__``, ``__slots__``, containers)."""
+    if isinstance(cur, dict):
+        return list(cur.values()) if len(cur) <= 64 else []
+    if isinstance(cur, (list, tuple)):
+        return list(cur) if len(cur) <= 64 else []
+    if isinstance(cur, (str, bytes, bytearray, int, float, bool, type(None), np.ndarray)):
+        return []
+    out: List[Any] = []
+    d = getattr(cur, "__dict__", None)
+    if isinstance(d, dict):
+        out.extend(d.values())
+    cls = type(cur)
+    if hasattr(cls, "__mro__"):
+        for base in cls.__mro__:
+            slots = getattr(base, "__dict__", {}).get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for sname in slot_names:
+                if sname in ("__dict__", "__weakref__"):
+                    continue
+                try:
+                    out.append(getattr(cur, sname))
+                except AttributeError:
+                    pass
+    return out
+
+
+def _planners_target_explicit_nonzero_cuda_ordinal(planners: Sequence[Any]) -> bool:
+    """Return True if any planner targets an explicit non-zero CUDA ordinal (incompatible with 1-GPU pinning)."""
+    seen_planners: set[int] = set()
+    for planner in planners:
+        pid = id(planner)
+        if pid in seen_planners:
+            continue
+        seen_planners.add(pid)
+        seen_objs: set[int] = set()
+        stack: List[Tuple[Any, int]] = [(planner, 0)]
+        visited = 0
+        while stack and visited < 256:
+            cur, depth = stack.pop()
+            if cur is None or isinstance(cur, (str, bytes, bytearray, int, float, bool, np.ndarray)):
+                continue
+            cid = id(cur)
+            if cid in seen_objs:
+                continue
+            seen_objs.add(cid)
+            visited += 1
+            for attr in ("_device_spec", "_device", "device"):
+                if hasattr(cur, attr):
+                    try:
+                        val = getattr(cur, attr, None)
+                    except Exception:
+                        val = None
+                    if _device_spec_has_explicit_nonzero_cuda_index(val):
+                        return True
+            if depth >= 3:
+                continue
+            for child in _iter_planner_attr_children(cur):
+                stack.append((child, depth + 1))
+    return False
+
+
+def _is_main_module_spawn_safe(planners: Sequence[Any] = ()) -> bool:
+    """Return False when multiprocessing.spawn would crash or recursively re-execute ``__main__``."""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is None:
+        return False
+    if getattr(getattr(main_mod, "__spec__", None), "name", None) is not None:
+        return True
+    main_file = getattr(main_mod, "__file__", None)
+    if main_file is None:
+        # Under `python -c` / Jupyter / REPL, spawn skips init_main_from_path; safe iff no planner lives in __main__.
+        return not any(type(p).__module__ == "__main__" for p in planners)
+    if not isinstance(main_file, str) or not main_file or main_file in ("<stdin>", "<string>"):
+        return False
+    if not os.path.isfile(main_file):
+        return False
+    try:
+        with open(main_file, encoding="utf-8", errors="ignore") as f:
+            return "__main__" in f.read()
+    except OSError:
+        return False
+
+
+class _NullPickleSink:
+    """Zero-allocation writable sink for verifying picklability without retaining serialized bytes."""
+
+    __slots__ = ()
+
+    def write(self, data: Any) -> int:
+        return len(data)
+
+
+def _planners_picklable_for_spawn(planners: Sequence[Any]) -> bool:
+    """Verify every distinct planner instance is picklable before paying spawn startup cost."""
+    seen: set[int] = set()
+    for p in planners:
+        pid = id(p)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            pickle.Pickler(_NullPickleSink(), protocol=pickle.HIGHEST_PROTOCOL).dump(p)  # type: ignore[arg-type]
+        except Exception:
+            return False
+    return True
 
 
 def _planner_may_use_auto_cuda(planner: Any) -> bool:
@@ -2059,26 +2190,7 @@ def _planner_uses_cuda(planner: Any, *, has_visible_gpus: bool = False) -> bool:
                 return True
     if has_visible_gpus and _planner_may_use_auto_cuda(planner):
         return True
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        nn_mod = getattr(torch_mod, "nn", None)
-        nn_module_cls = getattr(nn_mod, "Module", None)
-        if nn_module_cls is not None:
-            core = getattr(planner, "_core", None)
-            ml_loader = getattr(planner, "_model_loader", None)
-            for container in (planner, core, ml_loader):
-                if container is None:
-                    continue
-                for attr in ("_model", "model", "_planner", "_torch_module_wrapper"):
-                    obj = getattr(container, attr, None)
-                    if isinstance(obj, nn_module_cls):
-                        try:
-                            p0 = next(obj.parameters(), None)
-                            if p0 is not None and bool(getattr(p0, "is_cuda", False)):
-                                return True
-                        except Exception:
-                            pass
-    return False
+    return _planners_hold_live_cuda_tensors([planner])
 
 
 def _planners_hold_live_cuda_tensors(planners: Sequence[Any]) -> bool:
@@ -2091,34 +2203,43 @@ def _planners_hold_live_cuda_tensors(planners: Sequence[Any]) -> bool:
     tensor_cls = getattr(torch_mod, "Tensor", None)
     if nn_module_cls is None and tensor_cls is None:
         return False
-    seen_ids: set[int] = set()
+    seen_planners: set[int] = set()
     for planner in planners:
         pid = id(planner)
-        if pid in seen_ids:
+        if pid in seen_planners:
             continue
-        seen_ids.add(pid)
-        containers = [planner]
-        for attr in ("_core", "_model_loader"):
-            sub = getattr(planner, attr, None)
-            if sub is not None:
-                containers.append(sub)
-        for cont in containers:
-            d = getattr(cont, "__dict__", None)
-            if not d:
+        seen_planners.add(pid)
+        seen_objs: set[int] = set()
+        stack: List[Tuple[Any, int]] = [(planner, 0)]
+        visited = 0
+        while stack and visited < 256:
+            cur, depth = stack.pop()
+            if cur is None or isinstance(cur, (str, bytes, bytearray, int, float, bool, np.ndarray)):
                 continue
-            for val in d.values():
-                if tensor_cls is not None and isinstance(val, tensor_cls) and bool(getattr(val, "is_cuda", False)):
+            cid = id(cur)
+            if cid in seen_objs:
+                continue
+            seen_objs.add(cid)
+            visited += 1
+            if tensor_cls is not None and isinstance(cur, tensor_cls):
+                if bool(getattr(cur, "is_cuda", False)):
                     return True
-                if nn_module_cls is not None and isinstance(val, nn_module_cls):
-                    try:
-                        for param in val.parameters():
-                            if bool(getattr(param, "is_cuda", False)):
-                                return True
-                        for buf in val.buffers():
-                            if bool(getattr(buf, "is_cuda", False)):
-                                return True
-                    except Exception:
-                        pass
+                continue
+            if nn_module_cls is not None and isinstance(cur, nn_module_cls):
+                try:
+                    for param in cur.parameters():
+                        if bool(getattr(param, "is_cuda", False)):
+                            return True
+                    for buf in cur.buffers():
+                        if bool(getattr(buf, "is_cuda", False)):
+                            return True
+                except Exception:
+                    pass
+                continue
+            if depth >= 4:
+                continue
+            for child in _iter_planner_attr_children(cur):
+                stack.append((child, depth + 1))
     return False
 
 
@@ -3064,10 +3185,16 @@ def try_fast_execute_external_planner_runners(
             plan = worker._worker_plan
             start_method = plan.mp_start_method
             planners_list = [it[2] for it in items]
-            probe_sample = planners_list[: min(8, len(planners_list))]
+            unique_planners: List[Any] = []
+            _seen_up: set[int] = set()
+            for p in planners_list:
+                pid = id(p)
+                if pid not in _seen_up:
+                    _seen_up.add(pid)
+                    unique_planners.append(p)
             cuda_in_parent = _is_cuda_initialized_in_parent()
-            explicit_cuda = any(_planner_uses_cuda(p, has_visible_gpus=False) for p in probe_sample)
-            auto_cuda = (not explicit_cuda) and any(_planner_may_use_auto_cuda(p) for p in probe_sample)
+            explicit_cuda = any(_planner_uses_cuda(p, has_visible_gpus=False) for p in unique_planners)
+            auto_cuda = (not explicit_cuda) and any(_planner_may_use_auto_cuda(p) for p in unique_planners)
             gpu_info: List[Tuple[str, float]] = (
                 _probe_visible_gpus_without_cuda_init() if (explicit_cuda or auto_cuda) else []
             )
@@ -3076,8 +3203,18 @@ def try_fast_execute_external_planner_runners(
             if planners_need_cuda or (start_method == "fork" and cuda_in_parent):
                 # CUDA-safe multi-GPU spawn execution (never fork() onto GPU 0 and never
                 # unnecessarily collapse picklable GPU planners like MLPlanner or custom PyTorch planners to 1 core).
-                live_cuda = cuda_in_parent and _planners_hold_live_cuda_tensors(planners_list)
-                if not live_cuda and n_specs >= 2:
+                live_cuda = cuda_in_parent and _planners_hold_live_cuda_tensors(unique_planners)
+                explicit_nonzero_cuda = planners_need_cuda and _planners_target_explicit_nonzero_cuda_ordinal(
+                    unique_planners
+                )
+                can_spawn = (
+                    not live_cuda
+                    and not explicit_nonzero_cuda
+                    and n_specs >= 2
+                    and _is_main_module_spawn_safe(unique_planners)
+                    and _planners_picklable_for_spawn(unique_planners)
+                )
+                if can_spawn:
                     if planners_need_cuda:
                         if gpu_info:
                             pool_workers, assigned_gpus = _resolve_external_gpu_workers(

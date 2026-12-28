@@ -3932,8 +3932,6 @@ nb::object build_ml_trajectory_arrays_py(
     const double x0 = past_xyh[3 * (hist_len - 1) + 0];
     const double y0 = past_xyh[3 * (hist_len - 1) + 1];
     const double h0 = past_xyh[3 * (hist_len - 1) + 2];
-    const double c0 = std::cos(h0);
-    const double s0 = std::sin(h0);
 
     out_times_us[0] = past_ts_us[hist_len - 1];
     out_linear[0] = static_cast<double>(out_times_us[0]);
