@@ -776,33 +776,54 @@ def _run_native_external_batched_worker_batch(
         if not wave_slots:
             return
         active = list(wave_slots)
-        try:
-            if has_init_batch:
-                planner0.initialize_batch([s.init_obj for s in active])
-            else:
-                planner0.initialize(active[0].init_obj)
-        except Exception as exc:
-            err_tb = traceback.format_exc()
-            for s in active:
-                _mark_slot_failed(s, exc, err_tb)
-            if exit_on_failure:
-                raise RuntimeError("Simulation failed") from exc
-            return
-
-        last_active_key: Tuple[int, ...] = tuple(s.orig_idx for s in active)
-        while active:
-            cur_key = tuple(s.orig_idx for s in active)
-            if has_init_batch and cur_key != last_active_key:
-                try:
-                    planner0.initialize_batch([s.init_obj for s in active])
-                except Exception as exc:
-                    err_tb = traceback.format_exc()
-                    for s in active:
+        def _sync_wave_init(slots: List[_WaveSlot]) -> Tuple[List[_WaveSlot], Tuple[int, ...]]:
+            if not slots:
+                return [], ()
+            try:
+                if has_init_batch:
+                    planner0.initialize_batch([s.init_obj for s in slots])
+                else:
+                    planner0.initialize(slots[0].init_obj)
+                return slots, tuple(s.orig_idx for s in slots)
+            except Exception as exc:
+                err_tb = traceback.format_exc()
+                if exit_on_failure or not has_init_batch or len(slots) == 1:
+                    for s in slots:
                         _mark_slot_failed(s, exc, err_tb)
                     if exit_on_failure:
                         raise RuntimeError("Simulation failed") from exc
+                    return [], ()
+                # Isolate per-scenario initialize_batch failure so surviving scenarios continue
+                surviving: List[_WaveSlot] = []
+                last_iso: Tuple[int, ...] = ()
+                for s in slots:
+                    try:
+                        last_iso = ()
+                        planner0.initialize_batch([s.init_obj])
+                        last_iso = (s.orig_idx,)
+                        surviving.append(s)
+                    except Exception as s_exc:
+                        _mark_slot_failed(s, s_exc, traceback.format_exc())
+                if not surviving:
+                    return [], ()
+                if len(surviving) == 1 and last_iso == (surviving[0].orig_idx,):
+                    return surviving, last_iso
+                try:
+                    planner0.initialize_batch([s.init_obj for s in surviving])
+                    return surviving, tuple(s.orig_idx for s in surviving)
+                except Exception as r_exc:
+                    r_tb = traceback.format_exc()
+                    for s in surviving:
+                        _mark_slot_failed(s, r_exc, r_tb)
+                    return [], ()
+
+        active, last_active_key = _sync_wave_init(active)
+        while active:
+            cur_key = tuple(s.orig_idx for s in active)
+            if has_init_batch and cur_key != last_active_key:
+                active, last_active_key = _sync_wave_init(active)
+                if not active:
                     return
-                last_active_key = cur_key
 
             planner_inputs = [
                 PlannerInput(iteration=s.cur_iter, history=s.hist_buf, traffic_light_data=s.cur_tl)
@@ -835,6 +856,7 @@ def _run_native_external_batched_worker_batch(
                 for s, p_in in zip(active, planner_inputs):
                     try:
                         if has_init_batch:
+                            last_iso_init_key = ()
                             planner0.initialize_batch([s.init_obj])
                             last_iso_init_key = (s.orig_idx,)
                         t_s0 = time.perf_counter()
@@ -2076,9 +2098,10 @@ def _planners_hold_live_cuda_tensors(planners: Sequence[Any]) -> bool:
             continue
         seen_ids.add(pid)
         containers = [planner]
-        core = getattr(planner, "_core", None)
-        if core is not None:
-            containers.append(core)
+        for attr in ("_core", "_model_loader"):
+            sub = getattr(planner, attr, None)
+            if sub is not None:
+                containers.append(sub)
         for cont in containers:
             d = getattr(cont, "__dict__", None)
             if not d:
@@ -2090,6 +2113,9 @@ def _planners_hold_live_cuda_tensors(planners: Sequence[Any]) -> bool:
                     try:
                         for param in val.parameters():
                             if bool(getattr(param, "is_cuda", False)):
+                                return True
+                        for buf in val.buffers():
+                            if bool(getattr(buf, "is_cuda", False)):
                                 return True
                     except Exception:
                         pass
@@ -3049,7 +3075,7 @@ def try_fast_execute_external_planner_runners(
 
             if planners_need_cuda or (start_method == "fork" and cuda_in_parent):
                 # CUDA-safe multi-GPU spawn execution (never fork() onto GPU 0 and never
-                # unnecessarily collapse picklable GPU planners like VNextPlanner / MLPlanner to 1 core).
+                # unnecessarily collapse picklable GPU planners like MLPlanner or custom PyTorch planners to 1 core).
                 live_cuda = cuda_in_parent and _planners_hold_live_cuda_tensors(planners_list)
                 if not live_cuda and n_specs >= 2:
                     if planners_need_cuda:
@@ -3160,7 +3186,7 @@ def try_fast_execute_external_planner_runners(
                                                 next_bi += 1
                                 finally:
                                     for ex in gpu_pools:
-                                        ex.shutdown(wait=True)
+                                        ex.shutdown(wait=True, cancel_futures=True)
                             else:
                                 with concurrent.futures.ProcessPoolExecutor(
                                     max_workers=pool_workers,

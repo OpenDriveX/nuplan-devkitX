@@ -283,7 +283,13 @@ std::pair<int32_t, double> bvh_nearest_item(
             const uint32_t count = static_cast<uint32_t>(n.right);
             for (uint32_t i = 0; i < count; ++i) {
                 const uint32_t idx = bvh.items[start + i];
-                const double d = dist_fn(idx, best_d);
+                // Pass a strict upper bound above best_d so early-pruned polygons returning
+                // query_ub never collide with `d == best_d` exact-distance tie-breaking
+                // (including at best_d == 0.0 where query_ub^2 must remain > 0.0).
+                const double query_ub = (!std::isfinite(best_d) || best_d >= 1e149)
+                    ? std::numeric_limits<double>::infinity()
+                    : (best_d < 1e-12 ? 1e-12 : best_d * (1.0 + 1e-12));
+                const double d = dist_fn(idx, query_ub);
                 if (d < best_d) {
                     best_d = d;
                     best_sq = (d > 0.0 && std::isfinite(d))

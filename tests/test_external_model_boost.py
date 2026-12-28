@@ -628,6 +628,30 @@ def test_native_city_map_handle_and_negative_gpkg_cache(tmp_path: pathlib.Path) 
     # Repeated calls hit int-keyed cache & return exact same cached objects
     prox_n2 = nmap.get_proximal_map_objects(pt, 40.0, layers)
     assert prox_n2[SemanticMapLayer.LANE][0] is prox_n[SemanticMapLayer.LANE][0]
+
+    # Regression: nearest() MUST match stock NuPlanMap ID & distance even when a farther
+    # polygon has a smaller fid/rowid than the nearest polygon (both d > 0 and d == 0.0).
+    for qpt in (
+        Point2D(x0 + 25.0, y0 + 0.5),
+        Point2D(x0 + 95.0, y0 + 0.5),
+        Point2D(x0 + 95.0, y0 + 12.0),
+        Point2D(x0 + 150.0, y0 + 8.0),
+    ):
+        for ly in (SemanticMapLayer.LANE, SemanticMapLayer.ROADBLOCK, SemanticMapLayer.INTERSECTION):
+            nid, nd = nmap.get_distance_to_nearest_map_object(qpt, ly)
+            sid, sd = stock_map.get_distance_to_nearest_map_object(qpt, ly)
+            if sid is None:
+                assert nid is None
+            else:
+                assert nid is not None and math.isclose(float(nd), float(sd), rel_tol=1e-6, abs_tol=1e-6)
+                # Confirm the returned object itself actually achieves distance nd (never a pruned farther fid!)
+                got_obj = stock_map.get_map_object(nid, ly)
+                assert got_obj is not None
+                from shapely.geometry import Point as _ShapelyPoint
+                actual_d = float(got_obj.polygon.distance(_ShapelyPoint(qpt.x, qpt.y)))
+                assert math.isclose(actual_d, float(sd), rel_tol=1e-6, abs_tol=1e-6), (
+                    f"Wrong nearest fid on {ly}: got {nid} (actual_d={actual_d}) vs stock {sid} (sd={sd})"
+                )
     first_lane_id = prox_n[SemanticMapLayer.LANE][0].id
     assert nmap.get_map_object(first_lane_id, SemanticMapLayer.LANE) is prox_n[SemanticMapLayer.LANE][0]
 
@@ -1250,3 +1274,72 @@ def test_batched_wave_async_finish_failure_custom_report_and_idm_parity(
             assert bv is not None and math.isnan(bv)
         else:
             assert bv is not None and math.isclose(bv, rv, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def test_batched_wave_init_batch_isolation_and_live_cuda_model_loader_detection(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nuplan._fast.external_eval import _planners_hold_live_cuda_tensors
+
+    if get_fast_sim_cpp() is None:
+        pytest.skip("C++ extension unavailable")
+
+    _gpkg, map_root, map_version, map_name, x0, y0 = _write_epsg4326_gpkg(tmp_path)
+    db1 = tmp_path / "log_init_iso.db"
+    toks = _create_synthetic_db(
+        db1, "log_init_iso", map_name, map_version, x0, y0, [(14, 5.0, 2), (14, 20.0, 2), (14, 60.0, 2)]
+    )
+    db_specs = [(db1, "log_init_iso", toks, 1.0)]
+
+    class _InitBatchFaultPlanner(_StandaloneNeuralPlanner):
+        def __init__(self, fail_x_gt: float) -> None:
+            super().__init__(batched=True, use_init_batch=True)
+            self._fail_x_gt = fail_x_gt
+            self.active_goals: List[float] = []
+
+        def initialize_batch(self, initializations: List[PlannerInitialization]) -> None:
+            goals = [float(pi.mission_goal.x) for pi in initializations]
+            # Simulate partial state mutation before throwing on the bad scenario
+            self.active_goals = list(goals)
+            if any(g > self._fail_x_gt for g in goals):
+                raise RuntimeError("Injected initialize_batch failure")
+            super().initialize_batch(initializations)
+
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_EXTERNAL", "1")
+    monkeypatch.setenv("NUPLAN_EXTERNAL_BATCH_SIZE", "4")
+
+    # Mission goals are at x0 + dx_off + 0.8*(n_frames-1): ~x0+15.4, ~x0+30.4, ~x0+70.4
+    p_ib = _InitBatchFaultPlanner(fail_x_gt=x0 + 50.0)
+    runners = _make_runners(db_specs, map_root, map_version, map_name, [p_ib] * 3, tmp_path / "m_ib")
+    reps = try_fast_execute_external_planner_runners(runners, worker=Sequential(), exit_on_failure=False)
+    assert reps is not None
+    assert [r.succeeded for r in reps] == [True, True, False]
+    assert reps[2].error_message and "Injected initialize_batch failure" in reps[2].error_message
+
+    # _planners_hold_live_cuda_tensors must inspect MLPlanner._model_loader._model params & buffers
+    class _MockTensor:
+        def __init__(self, is_cuda: bool) -> None:
+            self.is_cuda = is_cuda
+
+    class _MockMod:
+        def __init__(self, params: List[_MockTensor], buffers: List[_MockTensor]) -> None:
+            self._p = params
+            self._b = buffers
+
+        def parameters(self) -> List[_MockTensor]:
+            return self._p
+
+        def buffers(self) -> List[_MockTensor]:
+            return self._b
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _MockTensor  # type: ignore[attr-defined]
+    fake_torch.nn = types.SimpleNamespace(Module=_MockMod)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    p_cpu = types.SimpleNamespace(_model_loader=types.SimpleNamespace(_model=_MockMod([_MockTensor(False)], [_MockTensor(False)])))
+    p_cuda_param = types.SimpleNamespace(_model_loader=types.SimpleNamespace(_model=_MockMod([_MockTensor(True)], [])))
+    p_cuda_buf = types.SimpleNamespace(_model_loader=types.SimpleNamespace(_model=_MockMod([_MockTensor(False)], [_MockTensor(True)])))
+    assert _planners_hold_live_cuda_tensors([p_cpu]) is False
+    assert _planners_hold_live_cuda_tensors([p_cuda_param]) is True
+    assert _planners_hold_live_cuda_tensors([p_cuda_buf]) is True
