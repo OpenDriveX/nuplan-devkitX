@@ -91,46 +91,34 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Lazy DetectionsTracks & HistoryBuffer (100% API-compatible subclasses)
+# Lazy DetectionsTracks & HistoryBuffer (exact DetectionsTracks identity!)
 # ---------------------------------------------------------------------------
+def _materialize_native_detections_tracks(obs: DetectionsTracks) -> TrackedObjects:
+    d = obs.__dict__
+    tos = d["_group"].materialize_tracked_objects(d["_idx"], d["_is_past"], d["_frame_idx"])
+    d["_materialized"] = tos
+    return tos
+
+
 class _NativeDetectionsTracks(DetectionsTracks):
-    """Drop-in ``DetectionsTracks`` that materializes ``TrackedObjects`` from C++ on first access."""
+    """Factory returning an authentic ``DetectionsTracks`` that materializes ``TrackedObjects`` lazily.
 
-    __slots__ = ("_group", "_idx", "_is_past", "_frame_idx", "_materialized")
+    Returns a genuine ``DetectionsTracks`` instance (``type(obs) is DetectionsTracks``) so
+    third-party planners checking exact class identity (``type(obs) == DetectionsTracks``)
+    work unmodified while C++ feature builders still read ``_group`` with zero materialization.
+    """
 
-    def __init__(self, group: Any, idx: int, is_past: bool, frame_idx: int) -> None:
-        self._group = group
-        self._idx = idx
-        self._is_past = is_past
-        self._frame_idx = frame_idx
-        self._materialized: Optional[TrackedObjects] = None
-
-    @property
-    def tracked_objects(self) -> TrackedObjects:
-        tos = self._materialized
-        if tos is None:
-            tos = self._group.materialize_tracked_objects(self._idx, self._is_past, self._frame_idx)
-            self._materialized = tos
-        return tos
-
-    @tracked_objects.setter
-    def tracked_objects(self, value: TrackedObjects) -> None:
-        self._materialized = value
-        # Detach native C++ frame reference so C++ feature builders never read stale unmutated objects.
-        self._group = None
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, DetectionsTracks):
-            return self.tracked_objects == other.tracked_objects
-        return NotImplemented
-
-    @classmethod
-    def detection_type(cls) -> str:
-        """Preserve exact ``DetectionsTracks.detection_type()`` contract for external planners."""
-        return DetectionsTracks.detection_type()
-
-    def __repr__(self) -> str:
-        return f"DetectionsTracks(tracked_objects={self.tracked_objects!r})"
+    def __new__(cls, group: Any, idx: int, is_past: bool, frame_idx: int) -> DetectionsTracks:  # type: ignore[misc]
+        return DetectionsTracks._from_lazy(
+            _materialize_native_detections_tracks,
+            {
+                "_group": group,
+                "_idx": idx,
+                "_is_past": is_past,
+                "_frame_idx": frame_idx,
+                "_materialized": None,
+            },
+        )
 
 
 class _NativeHistoryBuffer(SimulationHistoryBuffer):

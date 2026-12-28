@@ -275,20 +275,44 @@ def _make_ego(t_us: int, x: float = 0.0, y: float = 0.0, h: float = 0.0, v: floa
 
 
 def test_native_detections_tracks_lazy_and_cached() -> None:
+    import copy
+    import pickle
+
     fake_group = MagicMock()
     expected = TrackedObjects([])
     fake_group.materialize_tracked_objects.return_value = expected
 
     obs = _NativeDetectionsTracks(fake_group, 3, False, 7)
+    # External planners such as ZhengYinan-AIR/Diffusion-Planner check exact type equality
+    # (`type(obs) == DetectionsTracks`), not only `isinstance(obs, DetectionsTracks)`.
+    assert type(obs) is DetectionsTracks
+    assert type(obs) == DetectionsTracks  # noqa: E721
     assert isinstance(obs, DetectionsTracks)
     assert obs.detection_type() == "DetectionsTracks"
+    assert obs._group is fake_group
+    assert obs._materialized is None
     fake_group.materialize_tracked_objects.assert_not_called()
 
     first = obs.tracked_objects
     second = obs.tracked_objects
     assert first is expected
     assert second is expected
+    assert obs == DetectionsTracks(expected)
     fake_group.materialize_tracked_objects.assert_called_once_with(3, False, 7)
+
+    # deepcopy & pickle on an unmaterialized lazy DetectionsTracks produce authentic DetectionsTracks
+    fake_group2 = MagicMock()
+    fake_group2.materialize_tracked_objects.return_value = TrackedObjects([])
+    obs2 = _NativeDetectionsTracks(fake_group2, 1, True, 2)
+    assert type(copy.deepcopy(obs2)) is DetectionsTracks
+    assert type(pickle.loads(pickle.dumps(obs2))) is DetectionsTracks
+    fake_group2.materialize_tracked_objects.assert_called_once_with(1, True, 2)
+
+    # Post-materialization reassignment must still detach _group
+    replacement = TrackedObjects([])
+    obs.tracked_objects = replacement
+    assert obs._group is None
+    assert obs.tracked_objects is replacement
 
 
 def test_history_buffer_o1_current_state_and_size() -> None:

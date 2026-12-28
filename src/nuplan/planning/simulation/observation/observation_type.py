@@ -1,7 +1,8 @@
+import copy
 from abc import ABC
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from nuplan.common.actor_state.tracked_objects import TrackedObjects
 from nuplan.database.utils.image import Image
@@ -65,3 +66,55 @@ class DetectionsTracks(Observation):
     """
 
     tracked_objects: TrackedObjects
+
+    @classmethod
+    def _from_lazy(
+        cls,
+        loader: Callable[["DetectionsTracks"], TrackedObjects],
+        extra_attrs: Optional[Dict[str, Any]] = None,
+    ) -> "DetectionsTracks":
+        """Construct an authentic ``DetectionsTracks`` whose ``tracked_objects`` loads lazily on first read.
+
+        Preserves exact ``type(obs) is DetectionsTracks`` identity required by external planners
+        (e.g. ``ZhengYinan-AIR/Diffusion-Planner`` checking ``type(obs) == DetectionsTracks``)
+        while avoiding Python ``TrackedObjects`` materialization on C++ fast paths.
+        """
+        obj = object.__new__(cls)
+        d = obj.__dict__
+        if extra_attrs:
+            d.update(extra_attrs)
+        d["_lazy_materialize"] = loader
+        return obj
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "tracked_objects":
+            d = self.__dict__
+            loader = d.get("_lazy_materialize")
+            if loader is not None:
+                tos = loader(self)
+                d.pop("_lazy_materialize", None)
+                d["tracked_objects"] = tos
+                return tos
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        d = self.__dict__
+        if name == "tracked_objects" and ("_lazy_materialize" in d or "_group" in d or "_cpp" in d):
+            d.pop("_lazy_materialize", None)
+            if "_group" in d:
+                d["_group"] = None
+            if "_cpp" in d:
+                d["_cpp"] = None
+            if "_cap" in d:
+                d["_cap"] = None
+            if "_materialized" in d:
+                d["_materialized"] = value
+        d[name] = value
+
+    def __reduce__(self) -> Tuple[Any, Tuple[TrackedObjects]]:
+        return (DetectionsTracks, (self.tracked_objects,))
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "DetectionsTracks":
+        res = DetectionsTracks(copy.deepcopy(self.tracked_objects, memo))
+        memo[id(self)] = res
+        return res
