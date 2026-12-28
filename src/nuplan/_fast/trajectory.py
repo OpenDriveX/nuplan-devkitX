@@ -9,7 +9,7 @@ from typing import Any, List, Optional, Tuple, Type
 import numpy as np
 import numpy.typing as npt
 
-from nuplan._fast.config import is_exact_math_mode
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import (
     _dd_sub,
     _exact_interp_heading_f64,
@@ -520,7 +520,7 @@ def build_trajectory_from_ego_arrays(
 
     from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw
 
-    cpp = get_fast_sim_cpp_raw()
+    cpp = get_fast_sim_cpp_raw() if is_fast_enabled() else None
     build_c = getattr(cpp, "build_trajectory_from_ego_arrays_c", None) if cpp is not None else None
     if (
         build_c is not None
@@ -528,6 +528,10 @@ def build_trajectory_from_ego_arrays(
         and isinstance(future_poses_xyh, np.ndarray)
         and isinstance(future_vel_body, np.ndarray)
         and isinstance(future_acc_body, np.ndarray)
+        and future_times_us.ndim == 1
+        and future_poses_xyh.ndim == 2
+        and future_vel_body.ndim == 2
+        and future_acc_body.ndim == 2
         and future_times_us.dtype == np.int64
         and future_poses_xyh.dtype == np.float64
         and future_vel_body.dtype == np.float64

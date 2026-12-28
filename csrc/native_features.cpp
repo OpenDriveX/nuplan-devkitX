@@ -13,12 +13,14 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -4112,7 +4114,9 @@ nb::object unwrap_1d_f64_py(nb::ndarray<const double, nb::ndim<1>, nb::c_contig,
 class NativeCityMapHandle {
 public:
     std::shared_ptr<const NativeCityMap> cmap;
-    mutable std::shared_ptr<const NativeFeatureLayers> fl;
+    mutable std::atomic<const NativeFeatureLayers*> fl_ptr_{nullptr};
+    mutable std::shared_ptr<const NativeFeatureLayers> fl_keepalive_;
+    mutable std::mutex fl_mu_;
     std::string gpkg_path;
 
     explicit NativeCityMapHandle(const std::string& path, int num_threads = 1) : gpkg_path(path) {
@@ -4126,20 +4130,27 @@ public:
     }
 
     const NativeFeatureLayers& ensure_fl() const {
-        if (!fl) {
-            std::shared_ptr<const NativeFeatureLayers> loaded;
-            {
-                nb::gil_scoped_release release;
-                loaded = cmap->ensure_feature_layers(1);
+        if (const auto* p = fl_ptr_.load(std::memory_order_acquire)) [[likely]] {
+            return *p;
+        }
+        std::shared_ptr<const NativeFeatureLayers> loaded;
+        {
+            nb::gil_scoped_release release;
+            std::lock_guard<std::mutex> lk(fl_mu_);
+            if (const auto* p = fl_ptr_.load(std::memory_order_relaxed)) {
+                return *p;
             }
-            if (!fl) {
-                fl = std::move(loaded);
+            loaded = cmap->ensure_feature_layers(1);
+            if (loaded) {
+                fl_keepalive_ = std::move(loaded);
+                fl_ptr_.store(fl_keepalive_.get(), std::memory_order_release);
             }
         }
-        if (!fl) {
+        const auto* p = fl_ptr_.load(std::memory_order_acquire);
+        if (!p) {
             throw std::runtime_error("NativeFeatureLayers unavailable for " + gpkg_path);
         }
-        return *fl;
+        return *p;
     }
 
     nb::list proximal_fids(double x, double y, double radius, const std::vector<int>& layer_codes) const {

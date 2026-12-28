@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Any, Iterable, List, Optional, Union
 
-from nuplan._fast.config import is_exact_math_mode, is_fast_cpp_enabled
+from nuplan._fast.config import is_exact_math_mode, is_fast_cpp_enabled, is_fast_enabled
 from nuplan.common.actor_state.agent_state import AgentState
 from nuplan.common.actor_state.car_footprint import CarFootprint
 from nuplan.common.actor_state.dynamic_car_state import DynamicCarState, get_acceleration_shifted, get_velocity_shifted
@@ -255,7 +255,7 @@ class EgoState(InterpolatableState):
         :param tire_steering_rate: Steering rate of tires [rad/s]
         :return: The initialized EgoState
         """
-        if cls is EgoState and is_fast_cpp_enabled():
+        if cls is EgoState and is_fast_enabled() and is_fast_cpp_enabled():
             fast_fn = _FAST_BUILD_EGO_RA_FN if _FAST_BUILD_EGO_RA_CHECKED else _get_fast_build_ego_ra_fn()
             if fast_fn is not None:
                 res = fast_fn(

@@ -92,21 +92,47 @@ class ModelLoader:
             for builder in self.feature_builders
         }
         if is_fast_enabled():
-            is_cpu = self.device.type == "cpu"
+            dev_type = getattr(self.device, "type", str(self.device))
+            is_cpu = dev_type == "cpu"
             out: FeaturesType = {}
             for name, feature in features.items():
                 ft = feature.to_feature_tensor()
-                if not is_cpu:
+                ft_cls = type(ft)
+                ft_cls_name = ft_cls.__name__
+                is_stock_list_batched = ft_cls_name in (
+                    "VectorSetMap",
+                    "VectorMap",
+                    "Agents",
+                    "GenericAgents",
+                ) and ft_cls.__module__.startswith("nuplan.planning.training.preprocessing.features.")
+                # Only skip to_device(cpu) for verified stock features already residing on CPU;
+                # always preserve to_device() for custom features or non-CPU tensors.
+                skip_to_device = False
+                if is_cpu and is_stock_list_batched:
+                    if ft_cls_name in ("Agents", "GenericAgents"):
+                        ego_list = getattr(ft, "ego", None)
+                        sample = ego_list[0] if ego_list else None
+                    elif ft_cls_name == "VectorMap":
+                        coords_list = getattr(ft, "coords", None)
+                        sample = coords_list[0] if coords_list else None
+                    else:
+                        coords_map = getattr(ft, "coords", None)
+                        first_list = next(iter(coords_map.values()), None) if isinstance(coords_map, dict) else None
+                        sample = first_list[0] if first_list else None
+                    s_dev = getattr(sample, "device", None)
+                    skip_to_device = s_dev is None or getattr(s_dev, "type", str(s_dev)) == "cpu"
+                if not skip_to_device:
                     ft = ft.to_device(self.device)
-                # Stock list-batched features (VectorSetMap/VectorMap/Agents/GenericAgents) already
-                # have batch_size == 1 after to_feature_tensor(); skip redundant collate+__post_init__!
-                ft_cls_name = type(ft).__name__
-                if ft_cls_name in ("VectorSetMap", "VectorMap", "Agents", "GenericAgents") and (
-                    type(ft).__module__.startswith("nuplan.planning.training.preprocessing.features.")
-                ):
-                    out[name] = ft
-                else:
-                    out[name] = ft.collate([ft])
+                # Stock list-batched features already have batch_size == 1 after to_feature_tensor();
+                # skip redundant collate([ft]) + __post_init__ validation when batch size is 1.
+                if is_stock_list_batched:
+                    bs_val = getattr(ft, "batch_size", None)
+                    if bs_val is None:
+                        bs_val = getattr(ft, "num_of_batches", None)
+                    if bs_val == 1:
+                        out[name] = ft
+                        continue
+                out[name] = ft.collate([ft])
             return out
         features = {name: feature.to_feature_tensor() for name, feature in features.items()}
         features = {name: feature.to_device(self.device) for name, feature in features.items()}

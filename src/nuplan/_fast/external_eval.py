@@ -682,9 +682,11 @@ def _run_native_external_batched_worker_batch(
 
     def _mark_slot_failed(slot: _WaveSlot, exc: BaseException, err_tb: str) -> None:
         _log_sim_failure(slot.lname, slot.sname, exc)
-        slot.db_rec.group.release_scenario(slot.local_idx)
-        slot.db_rec.remaining -= 1
-        lf = slot_lf_map.pop(slot.orig_idx, "")
+        if slot.db_rec.group is not None:
+            slot.db_rec.group.release_scenario(slot.local_idx)
+        lf = slot_lf_map.pop(slot.orig_idx, None)
+        if lf is not None:
+            slot.db_rec.remaining -= 1
         if not exit_on_failure:
             reports_out.append(
                 (
@@ -701,10 +703,10 @@ def _run_native_external_batched_worker_batch(
                     ),
                 )
             )
-            if lf:
+            if lf is not None:
                 _finalize_db_if_done(lf, slot.db_rec)
 
-    def _complete_slot(slot: _WaveSlot) -> None:
+    def _complete_slot(slot: _WaveSlot) -> Optional[str]:
         t_end = time.perf_counter()
         if has_extra_metrics and extra_metrics_list is not None and slot.py_samples is not None:
             scen_recs = _run_extra_metrics_for_scenario(
@@ -720,14 +722,15 @@ def _run_native_external_batched_worker_batch(
             )
             if scen_recs:
                 extra_records_out.append((slot.orig_idx, scen_recs))
-        p_rep = (
-            PlannerReport(compute_trajectory_runtimes=list(slot.runtimes))
-            if stock_report_method
-            else planner0.generate_planner_report()
-        )
+        if stock_report_method:
+            p_rep = PlannerReport(compute_trajectory_runtimes=list(slot.runtimes))
+        else:
+            if slot.runtimes and not getattr(planner0, "_compute_trajectory_runtimes", None):
+                planner0._compute_trajectory_runtimes = list(slot.runtimes)
+            p_rep = planner0.generate_planner_report()
         if finish_pool is not None:
-            lf = slot_lf_map.pop(slot.orig_idx, "")
             fut = finish_pool.submit(slot.db_rec.group.finish_scenario, slot.local_idx, has_native_metrics)
+            lf = slot_lf_map.pop(slot.orig_idx, None)
             slot.db_rec.pending_finishes.append(
                 (
                     slot.orig_idx,
@@ -741,34 +744,33 @@ def _run_native_external_batched_worker_batch(
                     fut,
                 )
             )
-            slot.db_rec.remaining -= 1
-            if lf:
-                _finalize_db_if_done(lf, slot.db_rec)
-        else:
-            met_ok, met_err = slot.db_rec.group.finish_scenario(slot.local_idx, compute_metrics=has_native_metrics)
-            if not met_ok:
-                raise RuntimeError(met_err)
-            lf = slot_lf_map.pop(slot.orig_idx, "")
-            reports_out.append(
-                (
-                    slot.orig_idx,
-                    RunnerReport(
-                        succeeded=True,
-                        error_message=None,
-                        start_time=slot.t_start,
-                        end_time=t_end,
-                        planner_report=p_rep,
-                        scenario_name=slot.sname,
-                        planner_name=slot.pname,
-                        log_name=slot.lname,
-                    ),
-                )
+            if lf is not None:
+                slot.db_rec.remaining -= 1
+            return lf
+        met_ok, met_err = slot.db_rec.group.finish_scenario(slot.local_idx, compute_metrics=has_native_metrics)
+        if not met_ok:
+            raise RuntimeError(met_err)
+        lf = slot_lf_map.pop(slot.orig_idx, None)
+        reports_out.append(
+            (
+                slot.orig_idx,
+                RunnerReport(
+                    succeeded=True,
+                    error_message=None,
+                    start_time=slot.t_start,
+                    end_time=t_end,
+                    planner_report=p_rep,
+                    scenario_name=slot.sname,
+                    planner_name=slot.pname,
+                    log_name=slot.lname,
+                ),
             )
-            slot.db_rec.succeeded_local.append(slot.local_idx)
-            slot.db_rec.succeeded_orig.append(slot.orig_idx)
+        )
+        slot.db_rec.succeeded_local.append(slot.local_idx)
+        slot.db_rec.succeeded_orig.append(slot.orig_idx)
+        if lf is not None:
             slot.db_rec.remaining -= 1
-            if lf:
-                _finalize_db_if_done(lf, slot.db_rec)
+        return lf
 
     def _run_wave(wave_slots: List[_WaveSlot]) -> None:
         if not wave_slots:
@@ -829,10 +831,12 @@ def _run_native_external_batched_worker_batch(
                 # Isolate per-scenario failure so surviving scenarios in the wave still succeed
                 surviving_slots: List[_WaveSlot] = []
                 surviving_trajs: List[Any] = []
+                last_iso_init_key: Tuple[int, ...] = ()
                 for s, p_in in zip(active, planner_inputs):
                     try:
                         if has_init_batch:
                             planner0.initialize_batch([s.init_obj])
+                            last_iso_init_key = (s.orig_idx,)
                         t_s0 = time.perf_counter()
                         sub_trajs = list(planner0.compute_planner_trajectories([p_in]))
                         if len(sub_trajs) != 1:
@@ -846,7 +850,7 @@ def _run_native_external_batched_worker_batch(
                         _mark_slot_failed(s, s_exc, traceback.format_exc())
                 active = surviving_slots
                 trajectories = surviving_trajs
-                last_active_key = ()
+                last_active_key = last_iso_init_key
                 if not active:
                     return
 
@@ -898,7 +902,7 @@ def _run_native_external_batched_worker_batch(
                 s.step += 1
                 if done:
                     try:
-                        _complete_slot(s)
+                        done_lf = _complete_slot(s)
                     except Exception as exc:
                         err_tb = traceback.format_exc()
                         _mark_slot_failed(s, exc, err_tb)
@@ -907,6 +911,9 @@ def _run_native_external_batched_worker_batch(
                                 if rem_s is not s and rem_s.orig_idx in slot_lf_map:
                                     _mark_slot_failed(rem_s, exc, err_tb)
                             raise RuntimeError("Simulation failed") from exc
+                        continue
+                    if done_lf is not None:
+                        _finalize_db_if_done(done_lf, s.db_rec)
                     continue
                 next_obs = _NativeDetectionsTracks(s.db_rec.group, s.local_idx, False, s.step)
                 s.hist_buf._push_native(next_ego, next_obs)
@@ -1252,6 +1259,20 @@ def _run_native_external_pipelined_group(
 
                     if slot.step >= slot.n_sim:
                         t_end = time.perf_counter()
+                        if has_extra_metrics and extra_metrics_list is not None and slot.py_samples is not None:
+                            scen_recs = _run_extra_metrics_for_scenario(
+                                extra_metrics_list,
+                                slot.map_api,
+                                slot.mission_goal,
+                                slot.py_samples,
+                                slot.scen_for_extra,
+                                slot.lname,
+                                slot.sname,
+                                slot.stype,
+                                slot.pname,
+                            )
+                            if scen_recs:
+                                extra_records_out.append((slot.orig_idx, scen_recs))
                         p_rep = slot.planner.generate_planner_report()
                         slot.planner = None
                         fut_fin = pool.submit(group.finish_scenario, slot.local_idx, has_native_metrics)

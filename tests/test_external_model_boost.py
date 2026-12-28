@@ -442,7 +442,7 @@ def test_build_ego_state_from_rear_axle_c_parity_and_edges(
         pytest.skip("build_ego_state_from_rear_axle_c unavailable")
 
     monkeypatch.setenv("NUPLAN_FAST", "1")
-    monkeypatch.setenv("NUPLAN_FAST_MODE", mode)
+    monkeypatch.setenv("NUPLAN_MATH_MODE", mode)
 
     vp_stock = get_pacifica_parameters()
     vp_no_height = VehicleParameters(
@@ -499,7 +499,7 @@ def test_build_ego_state_from_rear_axle_c_parity_and_edges(
             assert e_fast.dynamic_car_state.angular_velocity == e_py.dynamic_car_state.angular_velocity
             assert e_fast.car_footprint.height == e_py.car_footprint.height
 
-    # Guard checks: EgoState subclass & non-float coordinates fall back safely to Python
+    # Guard checks: EgoState subclass, non-float coords, NUPLAN_FAST=0, and mutable StateSE2 non-aliasing
     class _SubEgo(EgoState):
         pass
 
@@ -510,6 +510,21 @@ def test_build_ego_state_from_rear_axle_c_parity_and_edges(
     np_pose = StateSE2(np.float32(1.5), np.float32(2.5), np.float32(0.1))  # type: ignore[arg-type]
     e_np = EgoState.build_from_rear_axle(np_pose, vel, acc, 0.0, tp, vp_stock)
     assert math.isclose(e_np.rear_axle.x, 1.5, abs_tol=1e-6)
+
+    # Mutable StateSE2 passed into build_from_rear_axle must NOT alias algo_exact ego.rear_axle
+    if mode == "algo_exact":
+        ra_mut = StateSE2(0.0, 0.0, 0.0)
+        e_mut = EgoState.build_from_rear_axle(ra_mut, vel, acc, 0.0, tp, vp_stock)
+        assert e_mut.rear_axle is not ra_mut
+        ra_mut.x = 999.0
+        assert e_mut.rear_axle.x == 0.0
+
+    # NUPLAN_FAST=0 must bypass the C++ fast path even when NUPLAN_FAST_CPP=1
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    monkeypatch.setenv("NUPLAN_FAST_CPP", "1")
+    e_off = EgoState.build_from_rear_axle(StateSE2(1.0, 2.0, 0.5), vel, acc, 0.0, tp, vp_stock)
+    assert "rear_axle" not in e_off.car_footprint.__dict__
+    monkeypatch.setenv("NUPLAN_FAST", "1")
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +546,9 @@ def test_unwrap_and_build_trajectory_from_ego_arrays_c_parity(
         np.array([0.0, math.pi, -math.pi, 3.0 * math.pi, -7.2 * math.pi], dtype=np.float64),
         np.linspace(-10.0, 10.0, 64, dtype=np.float64),
         np.array([0.0, float("nan"), 1.0, -3.0], dtype=np.float64),
+        np.array([0.0, float("inf"), 0.0], dtype=np.float64),
+        np.array([0.0, -float("inf"), 0.0], dtype=np.float64),
+        np.array([0.0, -math.pi - 1e-16, math.pi + 1e-15], dtype=np.float64),
     ]
     for arr in test_arrays:
         got = cpp.unwrap_1d_f64_c(arr)
@@ -544,7 +562,7 @@ def test_unwrap_and_build_trajectory_from_ego_arrays_c_parity(
 
     # 2. InterpolatedTrajectory.from_ego_arrays parity + mode switch
     monkeypatch.setenv("NUPLAN_FAST", "1")
-    monkeypatch.setenv("NUPLAN_FAST_MODE", mode)
+    monkeypatch.setenv("NUPLAN_MATH_MODE", mode)
     vp = get_pacifica_parameters()
     cur_ego = EgoState.build_from_rear_axle(
         StateSE2(10.0, 0.0, math.pi - 0.15),
@@ -1035,6 +1053,200 @@ def test_model_loader_build_features_fast_path_parity(monkeypatch: pytest.Monkey
     assert to_dev_count == 2
     assert collate_count == 1
 
+    # Custom GPU-built feature MUST still call to_device(cpu) even when NUPLAN_FAST=1 on CPU!
+    class _CustomGpuFeature:
+        def __init__(self) -> None:
+            self.dev = "cuda:0"
+
+        def to_feature_tensor(self) -> Any:
+            return self
+
+        def to_device(self, device: Any) -> Any:
+            self.dev = getattr(device, "type", str(device))
+            return self
+
+        @classmethod
+        def collate(cls, batch: List[Any]) -> Any:
+            return batch[0]
+
+    custom_gpu = _CustomGpuFeature()
+    loader.feature_builders = [_FakeFeatureBuilder("custom_gpu", custom_gpu)]  # type: ignore[assignment]
+    loader.device = _FakeDevice("cpu")  # type: ignore[assignment]
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    out_custom = loader.build_features(None, None)  # type: ignore[arg-type]
+    assert out_custom["custom_gpu"].dev == "cpu"
+
     # Restore class methods cleanly (monkeypatch also restores on exit)
     assert orig_to_tensor is not None and orig_to_dev is not None and orig_collate is not None
     assert fake_agents is not None
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests: concurrent NativeCityMapHandle, async finish_pool errors,
+#    custom generate_planner_report, IDMAgents batched parity, and mixed short fallback
+# ---------------------------------------------------------------------------
+def test_native_city_map_handle_concurrent_ensure_fl_stress(tmp_path: pathlib.Path) -> None:
+    import concurrent.futures
+
+    cpp = get_fast_sim_cpp()
+    if cpp is None or not hasattr(cpp, "NativeCityMapHandle"):
+        pytest.skip("NativeCityMapHandle unavailable")
+
+    gpkg, _map_root, _map_version, _map_name, x0, y0 = _write_epsg4326_gpkg(tmp_path)
+    fresh = tmp_path / "concurrent_fresh.gpkg"
+    fresh.write_bytes(gpkg.read_bytes())
+    h = cpp.NativeCityMapHandle(str(fresh), 1)
+
+    def _run_queries(tid: int) -> int:
+        for _ in range(25):
+            assert isinstance(h.proximal_fids(x0 + 20.0, y0, 30.0, [0, 1, 2]), list)
+            _ = h.is_in_layer(x0 + 20.0, y0, 1)
+            _ = h.nearest(x0 + 20.0, y0, 1)
+            _ = h.all_fids_at(x0 + 20.0, y0, 0)
+        return tid
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        res = [f.result() for f in [ex.submit(_run_queries, i) for i in range(8)]]
+    assert res == list(range(8))
+
+
+def test_batched_wave_async_finish_failure_custom_report_and_idm_parity(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nuplan._fast import external_eval as ee
+    from nuplan.planning.simulation.observation.idm_agents import IDMAgents
+
+    cpp = get_fast_sim_cpp()
+    if cpp is None:
+        pytest.skip("C++ extension unavailable")
+
+    _gpkg, map_root, map_version, map_name, x0, y0 = _write_epsg4326_gpkg(tmp_path)
+    db1 = tmp_path / "log_reg.db"
+    toks = _create_synthetic_db(db1, "log_reg", map_name, map_version, x0, y0, [(12, 5.0, 2), (18, 15.0, 3)])
+    db_specs = [(db1, "log_reg", toks, 1.2)]
+
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_EXTERNAL", "1")
+    monkeypatch.setenv("NUPLAN_EXTERNAL_PIPELINE", "1")
+    monkeypatch.setenv("NUPLAN_EXTERNAL_BATCH_SIZE", "4")
+
+    # 1. Deferred finish_scenario failure in finish_pool with exit_on_failure=True must raise RuntimeError
+    # (NOT AttributeError: 'NoneType' object has no attribute 'release_scenario')
+    orig_cls = cpp.NativeExternalDbGroup
+
+    class _FailFinishGroup:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._g = orig_cls(*a, **kw)
+            self.ok = self._g.ok
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._g, name)
+
+        def finish_scenario(self, idx: int, compute_metrics: bool = True) -> Any:
+            if idx == 0:
+                return (False, "injected_async_finish_error")
+            return self._g.finish_scenario(idx, compute_metrics)
+
+    class _ProxyCpp:
+        NativeExternalDbGroup = _FailFinishGroup
+
+        def __getattr__(self, k: str) -> Any:
+            return getattr(cpp, k)
+
+        def step_batch_groups_c(self, jobs: Any, n_th: int) -> Any:
+            unwrapped = [(j[0]._g if isinstance(j[0], _FailFinishGroup) else j[0], *j[1:]) for j in jobs]
+            return cpp.step_batch_groups_c(unwrapped, n_th)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ee, "get_fast_sim_cpp", lambda: _ProxyCpp())
+        p_ff = _StandaloneNeuralPlanner(batched=True, use_init_batch=True)
+        r_ff = _make_runners(db_specs, map_root, map_version, map_name, [p_ff, p_ff], tmp_path / "m_ff")
+        with pytest.raises(RuntimeError, match="Simulation failed"):
+            try_fast_execute_external_planner_runners(r_ff, worker=Sequential(), exit_on_failure=True)
+
+        # exit_on_failure=False isolates the failed deferred finish while succeeding on slot 1
+        p_ff2 = _StandaloneNeuralPlanner(batched=True, use_init_batch=True)
+        r_ff2 = _make_runners(db_specs, map_root, map_version, map_name, [p_ff2, p_ff2], tmp_path / "m_ff2")
+        reps_ff2 = try_fast_execute_external_planner_runners(r_ff2, worker=Sequential(), exit_on_failure=False)
+        assert reps_ff2 is not None
+        assert [r.succeeded for r in reps_ff2] == [False, True]
+
+    # 2. Planner overriding generate_planner_report() still gets populated per-slot runtimes in batched mode
+    class _CustomReportPlanner(_StandaloneNeuralPlanner):
+        def generate_planner_report(self, clear_stats: bool = True) -> Any:
+            return super().generate_planner_report(clear_stats=clear_stats)
+
+    p_cr = _CustomReportPlanner(batched=True, use_init_batch=True)
+    r_cr = _make_runners(db_specs, map_root, map_version, map_name, [p_cr, p_cr], tmp_path / "m_cr")
+    reps_cr = try_fast_execute_external_planner_runners(r_cr, worker=Sequential(), exit_on_failure=True)
+    assert reps_cr is not None and all(r.succeeded for r in reps_cr)
+    assert all(r.planner_report is not None and len(r.planner_report.compute_trajectory_runtimes) >= 8 for r in reps_cr)
+
+    # 3. Batched wave + IDMAgents (R-mode) parity vs stock Python
+    def _make_idm_runners(planners: List[AbstractPlanner], mdir: pathlib.Path) -> List[SimulationRunner]:
+        base = _make_runners(db_specs, map_root, map_version, map_name, planners, mdir)
+        out: List[SimulationRunner] = []
+        for runner in base:
+            sc = runner.simulation.scenario
+            obs = IDMAgents(
+                target_velocity=10.0,
+                min_gap_to_lead_agent=1.0,
+                headway_time=1.5,
+                accel_max=1.0,
+                decel_max=2.0,
+                open_loop_detections_types=["PEDESTRIAN", "BARRIER", "CZONE_SIGN", "TRAFFIC_CONE", "GENERIC_OBJECT"],
+                scenario=sc,
+                minimum_path_length=20.0,
+                planned_trajectory_samples=None,
+                planned_trajectory_sample_interval=None,
+                radius=100.0,
+            )
+            setup = SimulationSetup(
+                time_controller=StepSimulationTimeController(sc),
+                observations=obs,
+                ego_controller=runner.simulation._ego_controller,
+                scenario=sc,
+            )
+            sim = Simulation(simulation_setup=setup, callback=runner.simulation._callback, simulation_history_buffer_duration=0.2)
+            out.append(SimulationRunner(sim, runner.planner))
+        return out
+
+    import pickle
+
+    ref_idm_dir = tmp_path / "m_idm_ref"
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_EXTERNAL", "0")
+    p_ref_idm = _StandaloneNeuralPlanner(batched=False)
+    ref_idm_reps = execute_runners(
+        _make_idm_runners([p_ref_idm, p_ref_idm], ref_idm_dir), Sequential(), num_gpus=0, num_cpus=1, exit_on_failure=True
+    )
+    assert all(r.succeeded for r in ref_idm_reps)
+
+    bat_idm_dir = tmp_path / "m_idm_bat"
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_EXTERNAL", "1")
+    p_bat_idm = _StandaloneNeuralPlanner(batched=True, use_init_batch=True)
+    with metric_file_handoff_context([bat_idm_dir]):
+        bat_idm_reps = try_fast_execute_external_planner_runners(
+            _make_idm_runners([p_bat_idm, p_bat_idm], bat_idm_dir), worker=Sequential(), exit_on_failure=True
+        )
+        assert bat_idm_reps is not None and all(r.succeeded for r in bat_idm_reps)
+        assert p_bat_idm.max_batch_seen == 2
+        bat_tables, _ = consume_pending_metric_handoff(bat_idm_dir)
+
+    ref_scores: Dict[Tuple[str, str], Optional[float]] = {}
+    for pfile in sorted(ref_idm_dir.glob("*.pickle.temp")):
+        for rec in pickle.loads(pfile.read_bytes()):
+            v = rec["metric_score"]
+            ref_scores[(rec["scenario_name"], rec["metric_statistics_name"])] = None if v is None else float(v)
+    bat_scores: Dict[Tuple[str, str], Optional[float]] = {}
+    for mname, tbls in bat_tables.items():
+        for tbl in tbls:
+            for sn, sc_v in zip(tbl.column("scenario_name").to_pylist(), tbl.column("metric_score").to_pylist()):
+                bat_scores[(sn, mname)] = None if sc_v is None else float(sc_v)
+    assert set(bat_scores.keys()) == set(ref_scores.keys())
+    for k, rv in ref_scores.items():
+        bv = bat_scores[k]
+        if rv is None:
+            assert bv is None
+        elif math.isnan(rv):
+            assert bv is not None and math.isnan(bv)
+        else:
+            assert bv is not None and math.isclose(bv, rv, rel_tol=1e-9, abs_tol=1e-9)

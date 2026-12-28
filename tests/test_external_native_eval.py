@@ -849,7 +849,7 @@ def test_metric_summary_callback_handles_nan_in_algo_exact(
 
     matplotlib.use("Agg")
     monkeypatch.setenv("NUPLAN_FAST", "1")
-    monkeypatch.setenv("NUPLAN_FAST_MODE", "algo_exact")
+    monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
 
     cb = MetricSummaryCallback(
         metric_save_path=str(tmp_path),

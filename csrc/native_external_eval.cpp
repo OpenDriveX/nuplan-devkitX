@@ -1773,19 +1773,12 @@ nb::object build_ego_state_from_rear_axle_py(
                 PyObject_GenericSetAttr(cf, c.s__vehicle_parameters, vp_obj) == 0 &&
                 PyObject_GenericSetAttr(cf, c.s__exact_rear_axle, ra_obj) == 0;
         } else {
-            // Exact match to fast_car_rear_axle(center, r) in algo_exact mode: cx + (-r)*cos(h)
+            // Exact match to fast_car_rear_axle(center, r) in algo_exact mode: cx + (-r)*cos(h).
+            // Always allocate a distinct StateSE2 so mutating caller's rear_axle_pose never aliases ego.rear_axle.
             const double d_neg = -r;
             const double ra_rt_x = cx + d_neg * ch;
             const double ra_rt_y = cy + d_neg * sh;
-            PyObject* ra_rt = nullptr;
-            bool owns_ra_rt = false;
-            if (std::memcmp(&ra_rt_x, &rx, sizeof(double)) == 0 &&
-                std::memcmp(&ra_rt_y, &ry, sizeof(double)) == 0) {
-                ra_rt = ra_obj;
-            } else {
-                ra_rt = make_py_se2(ra_rt_x, ra_rt_y, rh);
-                owns_ra_rt = true;
-            }
+            PyObject* ra_rt = make_py_se2(ra_rt_x, ra_rt_y, rh);
             if (ra_rt) {
                 PyObject* cf_d = PyObject_GenericGetDict(cf, nullptr);
                 cf_ok =
@@ -1798,7 +1791,7 @@ nb::object build_ego_state_from_rear_axle_py(
                     PyDict_SetItem(cf_d, c.s__exact_rear_axle, ra_obj) == 0 &&
                     PyDict_SetItem(cf_d, c.s_rear_axle, ra_rt) == 0;
                 Py_XDECREF(cf_d);
-                if (owns_ra_rt) Py_DECREF(ra_rt);
+                Py_DECREF(ra_rt);
             }
         }
     }
@@ -1813,16 +1806,14 @@ nb::object build_ego_state_from_rear_axle_py(
 
     PyObject* o_r = PyFloat_FromDouble(r);
     PyObject* dcs = o_r ? c.g_dyn_car.alloc_fast() : nullptr;
-    PyObject* dcs_d = dcs ? PyObject_GenericGetDict(dcs, nullptr) : nullptr;
     int dcs_ok =
-        dcs_d != nullptr &&
-        PyDict_SetItem(dcs_d, c.s__rear_axle_to_center_dist, o_r) == 0 &&
-        PyDict_SetItem(dcs_d, c.s__angular_velocity, angular_vel.ptr()) == 0 &&
-        PyDict_SetItem(dcs_d, c.s__angular_acceleration, angular_accel.ptr()) == 0 &&
-        PyDict_SetItem(dcs_d, c.s__rear_axle_velocity_2d, rear_axle_velocity_2d.ptr()) == 0 &&
-        PyDict_SetItem(dcs_d, c.s__rear_axle_acceleration_2d, rear_axle_acceleration_2d.ptr()) == 0 &&
-        PyDict_SetItem(dcs_d, c.s__tire_steering_rate, tire_steering_rate.ptr()) == 0;
-    Py_XDECREF(dcs_d);
+        dcs != nullptr &&
+        PyObject_GenericSetAttr(dcs, c.s__rear_axle_to_center_dist, o_r) == 0 &&
+        PyObject_GenericSetAttr(dcs, c.s__angular_velocity, angular_vel.ptr()) == 0 &&
+        PyObject_GenericSetAttr(dcs, c.s__angular_acceleration, angular_accel.ptr()) == 0 &&
+        PyObject_GenericSetAttr(dcs, c.s__rear_axle_velocity_2d, rear_axle_velocity_2d.ptr()) == 0 &&
+        PyObject_GenericSetAttr(dcs, c.s__rear_axle_acceleration_2d, rear_axle_acceleration_2d.ptr()) == 0 &&
+        PyObject_GenericSetAttr(dcs, c.s__tire_steering_rate, tire_steering_rate.ptr()) == 0;
     Py_XDECREF(o_r);
     if (!dcs_ok) {
         Py_XDECREF(dcs);
@@ -1831,15 +1822,13 @@ nb::object build_ego_state_from_rear_axle_py(
     }
 
     PyObject* ego = c.g_ego_state.alloc_fast();
-    PyObject* ego_d = ego ? PyObject_GenericGetDict(ego, nullptr) : nullptr;
     int ego_ok =
-        ego_d != nullptr &&
-        PyDict_SetItem(ego_d, c.s__car_footprint, cf) == 0 &&
-        PyDict_SetItem(ego_d, c.s__tire_steering_angle, tire_steering_angle.ptr()) == 0 &&
-        PyDict_SetItem(ego_d, c.s__is_in_auto_mode, is_in_auto_mode.ptr()) == 0 &&
-        PyDict_SetItem(ego_d, c.s__time_point, time_point.ptr()) == 0 &&
-        PyDict_SetItem(ego_d, c.s__dynamic_car_state, dcs) == 0;
-    Py_XDECREF(ego_d);
+        ego != nullptr &&
+        PyObject_GenericSetAttr(ego, c.s__car_footprint, cf) == 0 &&
+        PyObject_GenericSetAttr(ego, c.s__tire_steering_angle, tire_steering_angle.ptr()) == 0 &&
+        PyObject_GenericSetAttr(ego, c.s__is_in_auto_mode, is_in_auto_mode.ptr()) == 0 &&
+        PyObject_GenericSetAttr(ego, c.s__time_point, time_point.ptr()) == 0 &&
+        PyObject_GenericSetAttr(ego, c.s__dynamic_car_state, dcs) == 0;
     Py_DECREF(cf);
     Py_DECREF(dcs);
     if (!ego_ok) {
