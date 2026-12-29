@@ -1,64 +1,67 @@
 # Benchmarks
 
-Full-scale closed-loop validation and test-split speed and numerical accuracy comparison between unmodified upstream [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) and `nuplan-devkitX` (`algo_exact` and `math_exact`).
+Full-split closed-loop speed and numerical parity comparison between unmodified upstream [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) and `nuplan-devkitX` (`algo_exact` and `math_exact`).
 
-## Full-Split Speed & Parity: Hardware-Adaptive Auto Defaults vs. Upstream Default
+## 1. Environment & Methodology
 
-Comparison between unmodified upstream `nuplan-devkit` under its 100% default Hydra configuration (`worker=ray_distributed`, `threads_per_node=null` seeing all 144 host logical CPUs, no thread/affinity overrides) and `nuplan-devkitX` (`algo_exact`) under its default hardware-adaptive `SingleMachineParallelExecutor` (48 physical cores pinned, auto-resolved `32` forked city-grouped workers, `OMP_NUM_THREADS=1`, zero manual overrides) on dual Intel Xeon Platinum 8352V (72c/144t) servers. Val14 ran on RAM-backed local storage; Test14-random and Test14-hard ran on local ext4 disk (`1,349` test `.db` files).
+- **CPU hardware**: 48 pinned physical cores (balanced across NUMA 0/1) on dual Intel Xeon Platinum 8352V (72c/144t) with RAM-backed local storage for Val14 and local NVMe/ext4 for Test14 (`1,349` test `.db` files); host background load `< 1.1%` on selected cores.
+- **GPU hardware**: single 100% exclusive NVIDIA GeForce RTX 4090 (24 GiB), continuously verified by a GPU process watchdog (`foreign_poll_hits == 0`, `CLEAN_PASS`).
+- **Software & commits**: Python 3.13, PyTorch 2.16.0+cu132; `nuplan-devkitX` (`cfc0ce0`) vs. unmodified `motional/nuplan-devkit`.
+- **Fair dual-baseline protocol**:
+  - **Upstream Default**: unmodified upstream Hydra defaults (`worker=ray_distributed`, no thread overrides).
+  - **Upstream Tuned**: unmodified upstream with `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, and matched worker count (`48` CPU workers / `12` GPU workers).
+  - **`nuplan-devkitX` (`auto`)**: out-of-the-box hardware-adaptive defaults in `algo_exact` mode (zero manual overrides).
+- **Timing scope**: **Outer Wall** measures full cold-to-done CLI process runtime (import, Hydra composition, scenario discovery, worker startup, simulation, metrics, and callbacks); **Inner Wall** measures in-process build + simulation + metric callbacks. All `nuplan-devkitX` CPU timings are medians of 3 repetitions.
 
-| Benchmark Split | Scenarios | Upstream Default Outer Wall | `nuplan-devkitX` Outer / Inner Wall | Speedup (Outer / Inner) | Upstream CLS | `nuplan-devkitX` CLS | Discrete Agreement |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Val14 NR** | 1,118 | 473.60 s | **13.02 s** / **11.73 s** | **36.37×** / **40.38×** | 0.755959 | 0.755968 | 1,118 / 1,118 (100.00%) |
-| **Val14 R** | 1,118 | 735.77 s | **18.26 s** / **17.04 s** | **40.29×** / **43.18×** | 0.773256 | 0.773256 | 1,118 / 1,118 (100.00%) |
-| **Test14-random NR** | 261 | 265.29 s | **13.39 s** / **12.02 s** | **19.81×** / **22.08×** | 0.703915 | 0.703915 | 261 / 261 (100.00%) |
-| **Test14-random R** | 261 | 350.51 s | **16.04 s** / **13.88 s** | **21.85×** / **25.25×** | 0.724219 | 0.724219 | 261 / 261 (100.00%) |
-| **Test14-hard NR** | 272 | 255.41 s | **12.30 s** / **10.94 s** | **20.76×** / **23.36×** | 0.561589 | 0.561600 | 272 / 272 (100.00%) |
-| **Test14-hard R** | 272 | 333.66 s | **14.73 s** / **12.69 s** | **22.65×** / **26.29×** | 0.622602 | 0.622602 | 272 / 272 (100.00%) |
+## 2. Full 6-Split Closed-Loop Speed & Parity (3,302 Scenarios, Built-in `IDMPlanner`)
 
-- Repeat determinism across 3 repetitions: `0.0` maximum per-scenario score drift on all 6 splits (`<= 1.11e-16` official aggregate rounding).
-- Against the archived 96-worker upstream Val14 baseline (`591.20 s` NR / `953.95 s` R), the 32-worker auto configuration reaches **50.41×** (NR) and **55.99×** (R) on inner wall time.
+### Primary Out-of-the-Box & Tuned Comparison
 
-## Dual-Mode Breakdown & 96-Worker Historical Comparison
+| Split | Scenarios | Upstream Default Outer / Inner | Upstream Tuned Outer / Inner | `nuplan-devkitX` (`auto`) Outer / Inner | Speedup vs. Default (Outer / Inner) | Speedup vs. Tuned (Outer / Inner) | CLS (Up / X) | Per-Scenario MAE | Discrete Agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Val14 NR** | 1,118 | 562.68 s / 544.97 s | 515.81 s / 507.08 s | **4.61 s** / **3.46 s** | **122.00×** / **157.32×** | **111.84×** / **146.39×** | 0.755959 / 0.755959 | `0.000000` | 1,118 / 1,118 (100%) |
+| **Val14 R** | 1,118 | 821.85 s / 802.15 s | 759.17 s / 750.16 s | **11.23 s** / **10.16 s** | **73.16×** / **78.94×** | **67.58×** / **73.82×** | 0.773256 / 0.773256 | `0.000000` | 1,118 / 1,118 (100%) |
+| **Test14-random NR** | 261 | 228.39 s / 207.17 s | 197.08 s / 188.52 s | **3.01 s** / **2.05 s** | **75.90×** / **101.11×** | **65.50×** / **92.01×** | 0.703915 / 0.703915 | `0.000000` | 261 / 261 (100%) |
+| **Test14-random R** | 261 | 291.30 s / 270.73 s | 256.08 s / 246.98 s | **4.76 s** / **3.78 s** | **61.22×** / **71.68×** | **53.82×** / **65.39×** | 0.724219 / 0.724219 | `0.000000` | 261 / 261 (100%) |
+| **Test14-hard NR** | 272 | 220.26 s / 202.66 s | 186.85 s / 177.93 s | **2.82 s** / **1.78 s** | **78.24×** / **113.85×** | **66.38×** / **99.96×** | 0.561589 / 0.561589 | `0.000000` | 272 / 272 (100%) |
+| **Test14-hard R** | 272 | 275.20 s / 258.88 s | 240.79 s / 232.20 s | **4.42 s** / **3.33 s** | **62.25×** / **77.76×** | **54.46×** / **69.75×** | 0.622602 / 0.622602 | `0.000000` | 272 / 272 (100%) |
+| **All 6 Splits Total** | **3,302** | **2,399.66 s** / **2,286.56 s** | **2,155.77 s** / **2,102.86 s** | **30.84 s** / **24.56 s** | **77.81×** / **93.10×** | **69.90×** / **85.62×** | Exact on all 6 splits | **`0.000000`** | **3,302 / 3,302 (100%)** |
 
-### Setup
+### Stage Breakdown (Scenario Build vs. Simulation + Metrics)
 
-- Hardware: dual Intel Xeon Platinum 8352V (144 logical CPUs), 96 persistent city-grouped workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`)
-- Dataset: full **nuPlan Val14** benchmark (1,118 scenarios across 4 cities per challenge), lazy map loading without pre-initializing all layers
-- Protocol: median of 3 repetitions under identical scenario manifests and worker harnesses
+| Split | Upstream Default (Build / Sim+Metrics) | Upstream Tuned (Build / Sim+Metrics) | `nuplan-devkitX` (Build / Sim+Metrics) | Build Speedup (vs. Tuned) | Sim+Metrics Speedup (vs. Tuned) |
+|---|---:|---:|---:|---:|---:|
+| **Val14 NR** (1,118) | 59.74 s / 470.91 s | 53.32 s / 444.73 s | **0.34 s** / **2.83 s** | **159.2×** | **157.0×** |
+| **Val14 R** (1,118) | 60.17 s / 729.38 s | 55.09 s / 685.88 s | **0.44 s** / **8.93 s** | **125.8×** | **76.8×** |
+| **Test14-random NR** (261) | 57.91 s / 137.32 s | 52.47 s / 126.87 s | **0.39 s** / **0.97 s** | **135.9×** | **130.9×** |
+| **Test14-random R** (261) | 59.42 s / 198.68 s | 53.55 s / 184.10 s | **0.41 s** / **2.53 s** | **131.3×** | **72.7×** |
+| **Test14-hard NR** (272) | 50.29 s / 139.48 s | 45.06 s / 123.52 s | **0.38 s** / **0.84 s** | **118.6×** | **146.5×** |
+| **Test14-hard R** (272) | 50.20 s / 195.89 s | 44.96 s / 178.01 s | **0.35 s** / **2.42 s** | **127.7×** | **73.6×** |
 
-## End-to-End Speed (1,118 Scenarios, 96 Workers)
+## 3. External & Public Open-Source Neural Models (Exclusive RTX 4090, 12 Workers)
 
-### Val14 Non-Reactive (NR)
+Both upstream and `nuplan-devkitX` execute identical, unmodified PyTorch model code and weights with authentic `DetectionsTracks` observations (`166,806` exact planner calls per 1,118-scenario Val14 split, zero compatibility shims).
 
-| Metric | Upstream | `algo_exact` (default) | `math_exact` |
-|---|---:|---:|---:|
-| Cold-to-done wall time | 536.70 s | 16.51 s [15.43..17.26] (**32.51×**) | 15.60 s [15.38..16.83] (**34.41×**) |
-| Warm work wall time | 524.19 s | 10.18 s [9.37..10.50] (**51.50×**) | 10.02 s [9.46..10.94] (**52.30×**) |
-| Total simulation + metric CPU | 36,864.8 s | 462.0 s (**79.80×**) | 499.5 s (**73.80×**) |
-| Simulation / metric CPU | 33,114.7 / 3,750.1 s | 394.6 / 67.3 s (**55.69×** metric) | 442.1 / 57.4 s (**65.35×** metric) |
-| Per-scenario median | 29.225 s | 0.289 s (**101.20×**) | 0.327 s (**89.25×**) |
+| Workload (Full Val14, 1,118 Scenarios) | Upstream Tuned Inner / Outer (Build) | `nuplan-devkitX` Inner / Outer (Build) | E2E Speedup (Inner / Outer) | Build Speedup | CLS (Up / X) | Parity |
+|---|---:|---:|---:|---:|---:|---|
+| Custom PyTorch Neural Planner (`Val14 NR`) | 765.66 s / 771.88 s (10.24 s) | **37.21 s** / **39.61 s** (**0.20 s**) | **20.58×** / **19.49×** | **50.22×** | 0.296650 / 0.296650 | 1,118 / 1,118 **`0.000000`** MAE |
+| Custom PyTorch Neural Planner (`Val14 R`) | 1,449.41 s / 1,456.19 s (11.27 s) | **51.93 s** / **54.37 s** (**0.22 s**) | **27.91×** / **26.78×** | **52.19×** | 0.333602 / 0.333602 | 1,118 / 1,118 **`0.000000`** MAE |
+| [`ZhengYinan-AIR/Diffusion-Planner`](https://github.com/ZhengYinan-AIR/Diffusion-Planner) (`Val14 NR`, official weights) | 4,437.91 s / 4,445.80 s (10.31 s) | **3,187.43 s** / **3,190.11 s** (**0.21 s**) | **1.39×** / **1.39×** | **49.10×** | 0.896559 / 0.897613 | Worker model forward accounts for >95% of time |
 
-### Val14 Reactive (R)
+- **Amdahl's Law & pure non-model engine breakdown (`Diffusion-Planner`, sequential 8-scenario controlled run on exclusive RTX 4090)**:
+  - Upstream Tuned: `366.70 s` inner = `294.22 s` model GPU + `72.49 s` non-model simulator/metrics.
+  - `nuplan-devkitX` (`auto`): `204.03 s` inner = `197.76 s` model GPU + **`6.28 s`** non-model simulator/metrics (**`1.80×`** E2E, **`11.55×`** non-model engine, `8/8` strict **`0.000000`** MAE).
 
-| Metric | Upstream | `algo_exact` (default) | `math_exact` |
-|---|---:|---:|---:|
-| Cold-to-done wall time | 878.28 s | 21.58 s [20.75..22.72] (**40.70×**) | 23.27 s [22.20..23.61] (**37.74×**) |
-| Warm work wall time | 863.12 s | 14.55 s [14.26..15.48] (**59.31×**) | 15.89 s [15.86..16.55] (**54.31×**) |
-| Total simulation + metric CPU | 58,812.9 s | 787.8 s (**74.66×**) | 848.8 s (**69.29×**) |
-| Simulation / metric CPU | 55,286.3 / 3,526.6 s | 722.1 / 65.7 s (**53.71×** metric) | 793.9 / 54.9 s (**64.28×** metric) |
-| Per-scenario median | 51.514 s | 0.578 s (**89.13×**) | 0.635 s (**81.08×**) |
+## 4. Dual-Mode (`math_exact`) & High-Precision Oracle Verification
 
-## Accuracy and Parity
-
-### Closed-Loop Score and Discrete Agreement
-
-| Challenge | Scenarios | Upstream CLS | `algo_exact` CLS | CLS Diff (`algo - up`) | `math_exact` CLS | Discrete Agreement (`algo`) | Final Pose Err (`algo`, Med / P99 / Max) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Val14 NR | 1,118 | 0.755959 | 0.755968 | `+8.40e-06` | 0.791893 | 1,118 / 1,118 (100.00%) | `4.62e-07` / `1.36e-04` / `6.91e+00 m` |
-| Val14 R | 1,118 | 0.773256 | 0.773256 | `-8.10e-09` | 0.785339 | 1,118 / 1,118 (100.00%) | `5.80e-07` / `9.20e-05` / `2.43e-03 m` |
-
-- Per-scenario score diff (`algo_exact` vs. upstream): Val14 NR mean `8.40e-06`, p99 `3.93e-08`, max `9.39e-03` (1 scenario above `1e-4`, zero discrete mismatch); Val14 R mean `1.21e-08`, p99 `1.85e-07`, max `6.21e-06` (0 scenarios above `1e-4`).
-- Repeat determinism across 3 runs: `0.0` maximum score drift in both `algo_exact` and `math_exact`.
+| Split | `algo_exact` Outer Wall / CLS | `math_exact` Outer Wall / CLS |
+|---|---:|---:|
+| **Val14 NR** (1,118) | 4.61 s / 0.755959 | 6.20 s / 0.791894 |
+| **Val14 R** (1,118) | 11.23 s / 0.773256 | 8.72 s / 0.785339 |
+| **Test14-random NR** (261) | 3.01 s / 0.703915 | 3.32 s / 0.749770 |
+| **Test14-random R** (261) | 4.76 s / 0.724219 | 3.85 s / 0.739723 |
+| **Test14-hard NR** (272) | 2.82 s / 0.561589 | 3.67 s / 0.584615 |
+| **Test14-hard R** (272) | 4.42 s / 0.622602 | 3.75 s / 0.639042 |
 
 ### `math_exact` Precision vs. 140-Digit `flint.arb` Oracles
 
@@ -70,45 +73,18 @@ Comparison between unmodified upstream `nuplan-devkit` under its 100% default Hy
 | Swept OBB time-to-collision | `4.70e-02 s` (0.1 s grid) | `1.95e-17 s` |
 | Savitzky-Golay UTM derivative | `4.76e-09` (SciPy) | `5.12e-10` |
 
-Because `math_exact` removes upstream discretization errors (Euler integration, 0.1 s TTC grid quantization, finite-difference comfort boundaries), its aggregate CLS differs from upstream (`+0.0359` NR, `+0.0121` R) and should not be mixed with upstream scores in the same comparison table.
+Because `math_exact` removes upstream discretization approximations (Euler stepping, 0.1 s TTC grid quantization, finite-difference comfort boundaries), its aggregate CLS should be reported separately from upstream scores.
 
-## Latest End-to-End Optimization Pass (1,118 Scenarios, 96 Workers)
-
-Same-harness 3-repeat median `[min..max]` comparison against prior baseline commit `16bc6c33c3` on the same dual Intel Xeon Platinum 8352V (144 logical CPUs) host with 96 persistent city-grouped `fork` workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`). Cold-to-done wall time includes package import, Hydra composition, scenario discovery, worker startup, warm simulation + metrics, `MetricFileCallback`, and `MetricAggregatorCallback`.
-
-### Val14 Non-Reactive (NR)
-
-| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
-|---|---:|---:|---:|---:|
-| Cold-to-done wall time | 23.06 s [21.88..23.73] | **13.01 s** [12.91..13.77] (**1.77×**) | 22.22 s [21.59..23.06] | **13.76 s** [13.04..14.88] (**1.61×**) |
-| Warm work wall time | 9.50 s [9.38..10.20] | **5.28 s** [5.27..5.68] (**1.80×**) | 9.57 s [9.08..10.03] | **5.99 s** [5.70..6.13] (**1.60×**) |
-| `MetricFileCallback` wall time | 6.78 s [6.72..6.83] | **1.47 s** [1.47..1.56] (**4.61×**) | 6.55 s [6.49..6.58] | **1.42 s** [1.30..1.63] (**4.62×**) |
-| Total simulation + metric CPU | 520.4 s | **348.2 s** (**1.49×**) | 551.3 s | **389.5 s** (**1.42×**) |
-| Simulation / metric CPU | 391.7 / 129.4 s | **250.9 / 96.5 s** (**1.56× / 1.34×**) | 428.1 / 123.2 s | **291.8 / 96.7 s** (**1.47× / 1.27×**) |
-| Per-scenario p95 / max | 1.752 / 2.598 s | **0.544 / 0.790 s** (**3.22× / 3.29×**) | 1.727 / 2.339 s | **0.580 / 0.852 s** (**2.98× / 2.75×**) |
-
-### Val14 Reactive (R)
-
-| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
-|---|---:|---:|---:|---:|
-| Cold-to-done wall time | 27.77 s [27.62..27.83] | **17.13 s** [16.95..17.85] (**1.62×**) | 28.46 s [27.06..28.97] | **18.17 s** [17.91..18.52] (**1.57×**) |
-| Warm work wall time | 14.69 s [14.41..14.71] | **9.33 s** [9.30..9.54] (**1.57×**) | 15.86 s [15.13..15.94] | **10.27 s** [9.99..10.61] (**1.54×**) |
-| `MetricFileCallback` wall time | 6.82 s [6.73..6.82] | **1.47 s** [1.30..1.48] (**4.64×**) | 6.56 s [6.54..6.57] | **1.40 s** [1.35..1.50] (**4.69×**) |
-| Total simulation + metric CPU | 834.0 s | **563.1 s** (**1.48×**) | 875.5 s | **636.8 s** (**1.37×**) |
-| Simulation / metric CPU | 707.1 / 126.1 s | **474.9 / 88.1 s** (**1.49× / 1.43×**) | 760.3 / 115.2 s | **548.8 / 88.0 s** (**1.39× / 1.31×**) |
-| Per-scenario p95 / max | 2.087 / 2.940 s | **0.897 / 1.308 s** (**2.33× / 2.25×**) | 2.122 / 3.144 s | **0.992 / 1.521 s** (**2.14× / 2.07×**) |
-
-### Parity Against Prior Baseline (All 1,118 Scenarios per Challenge)
-
-- **Val14 NR `algo_exact`**: CLS `0.755968` (`diff = -1.11e-16`), final pose max err `0.00e+00 m`, max metric diff `3.33e-16`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
-- **Val14 NR `math_exact`**: CLS `0.791893` (`diff = 0.00e+00`), final pose max err `0.00e+00 m`, max metric diff `0.00e+00`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
-- **Val14 R `algo_exact`**: CLS `0.773256` (`diff = +2.63e-14`), final pose med / p99 / max err `0.00e+00` / `9.31e-10` / `2.33e-09 m`, max metric diff `3.23e-11`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max pose/metric drift `0.00e+00` (`1.11e-16` agg sum rounding).
-- **Val14 R `math_exact`**: CLS `0.785339` (`diff = -7.77e-16`), final pose med / p99 / max err `0.00e+00` / `0.00e+00` / `1.16e-10 m`, max metric diff `3.19e-12`, discrete agreement `1,118 / 1,118 (100.00%)`, 3-repeat max drift `0.00e+00`.
-
-## Reproducing Locally
-
-Run subsystem speed and accuracy checks with [bench_nuplan.py](bench_nuplan.py):
+## 5. Reproducing Locally
 
 ```bash
+# Subsystem speed and accuracy checks
 python benchmarks/bench_nuplan.py
+
+# Full Val14 NR / R closed-loop run with default hardware-adaptive auto config
+python -m nuplan.planning.script.run_simulation \
+  +simulation=closed_loop_nonreactive_agents \
+  planner=idm_planner \
+  scenario_builder=nuplan \
+  scenario_filter=val14_split
 ```
