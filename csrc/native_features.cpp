@@ -1877,6 +1877,73 @@ inline bool clip_line_ocv(int cols, int rows, int64_t& x1, int64_t& y1, int64_t&
     return (c1 | c2) == 0;
 }
 
+// Portable exact unsigned 128-bit helpers (uses __int128 on GCC/Clang, exact 64-bit limbs on MSVC).
+inline void u128_mul_add_divmod(
+    uint64_t a,
+    uint64_t b,
+    int64_t offset,
+    uint64_t denom,
+    uint64_t& q_out,
+    uint64_t& r_out) noexcept {
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+    const unsigned __int128 num = (offset >= 0)
+        ? (prod + static_cast<unsigned __int128>(static_cast<uint64_t>(offset)))
+        : (prod - static_cast<unsigned __int128>(0ULL - static_cast<uint64_t>(offset)));
+    q_out = static_cast<uint64_t>(num / denom);
+    r_out = static_cast<uint64_t>(num % denom);
+#else
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    nuplan_fast::mul_u64_full(a, b, hi, lo);
+    if (offset >= 0) {
+        const uint64_t add = static_cast<uint64_t>(offset);
+        const uint64_t new_lo = lo + add;
+        if (new_lo < lo) ++hi;
+        lo = new_lo;
+    } else {
+        const uint64_t sub = 0ULL - static_cast<uint64_t>(offset);
+        if (lo < sub) --hi;
+        lo -= sub;
+    }
+    uint64_t q = 0;
+    uint64_t r = hi % denom;
+    for (int bit = 63; bit >= 0; --bit) {
+        const bool msb = (r >> 63) != 0;
+        r = (r << 1) | ((lo >> bit) & 1ULL);
+        if (msb || r >= denom) {
+            r -= denom;
+            q |= (1ULL << bit);
+        }
+    }
+    q_out = q;
+    r_out = r;
+#endif
+}
+
+inline int64_t i128_shl_div_s64(int64_t val, int shift, int64_t denom) noexcept {
+#if defined(__SIZEOF_INT128__)
+    return static_cast<int64_t>((static_cast<__int128>(val) << shift) / denom);
+#else
+    const bool neg = (val < 0) != (denom < 0);
+    const uint64_t uval = (val < 0) ? (0ULL - static_cast<uint64_t>(val)) : static_cast<uint64_t>(val);
+    const uint64_t uden = (denom < 0) ? (0ULL - static_cast<uint64_t>(denom)) : static_cast<uint64_t>(denom);
+    const uint64_t hi = (shift > 0) ? (uval >> (64 - shift)) : 0ULL;
+    const uint64_t lo = uval << shift;
+    uint64_t q = 0;
+    uint64_t r = hi % uden;
+    for (int bit = 63; bit >= 0; --bit) {
+        const bool msb = (r >> 63) != 0;
+        r = (r << 1) | ((lo >> bit) & 1ULL);
+        if (msb || r >= uden) {
+            r -= uden;
+            q |= (1ULL << bit);
+        }
+    }
+    return neg ? -static_cast<int64_t>(q) : static_cast<int64_t>(q);
+#endif
+}
+
 // Exact 8-connected Bresenham line on integer pixel coordinates into a planar (rows x cols) buffer.
 // Bit-identical to cv::Line(..., LINE_8) on all in-bounds lines; when ClipOcv==false (polygon edges),
 // clips only iteration bounds along the exact unclipped line (0 diffs vs infinite unclipped canvas).
@@ -1977,19 +2044,40 @@ inline void draw_line8_int_flipped_plane(
                                        : std::min<int64_t>(ady, y0);
         if (k_lo > k_hi) return;
         if (k_lo > 0) {
-            const __int128 num_lo = static_cast<__int128>(2) * dx * k_lo - dx + 1;
-            const int64_t i_y_lo = static_cast<int64_t>((num_lo + 2 * ady - 1) / (2 * ady));
+            uint64_t q = 0, r_unused = 0;
+            u128_mul_add_divmod(
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+                static_cast<uint64_t>(k_lo),
+                2 * ady - dx,
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+                q,
+                r_unused);
+            const int64_t i_y_lo = static_cast<int64_t>(q);
             if (i_y_lo > i_min) i_min = i_y_lo;
         }
         if (k_hi < ady) {
-            const __int128 num_hi = static_cast<__int128>(2) * dx * (k_hi + 1) - dx;
-            const int64_t i_y_hi = static_cast<int64_t>(num_hi / (2 * ady));
+            uint64_t q = 0, r_unused = 0;
+            u128_mul_add_divmod(
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+                static_cast<uint64_t>(k_hi + 1),
+                -dx,
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+                q,
+                r_unused);
+            const int64_t i_y_hi = static_cast<int64_t>(q);
             if (i_y_hi < i_max) i_max = i_y_hi;
         }
         if (i_min > i_max) return;
-        const __int128 num = static_cast<__int128>(2) * ady * i_min + dx - 1;
-        const int64_t k = static_cast<int64_t>(num / (2 * dx));
-        const int64_t rem = static_cast<int64_t>(num - static_cast<__int128>(2) * dx * k);
+        uint64_t k_u = 0, rem_u = 0;
+        u128_mul_add_divmod(
+            static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+            static_cast<uint64_t>(i_min),
+            dx - 1,
+            static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+            k_u,
+            rem_u);
+        const int64_t k = static_cast<int64_t>(k_u);
+        const int64_t rem = static_cast<int64_t>(rem_u);
         int64_t err = rem + 2 * ady - 2 * dx + 1;
         const int64_t inc_s = 2 * ady;
         const int64_t inc_d = 2 * (ady - dx);
@@ -2018,19 +2106,40 @@ inline void draw_line8_int_flipped_plane(
         const int64_t k_hi = std::min<int64_t>(dx, static_cast<int64_t>(cols - 1) - x0);
         if (k_lo > k_hi) return;
         if (k_lo > 0) {
-            const __int128 num_lo = static_cast<__int128>(2) * ady * k_lo - ady + 1;
-            const int64_t i_x_lo = static_cast<int64_t>((num_lo + 2 * dx - 1) / (2 * dx));
+            uint64_t q = 0, r_unused = 0;
+            u128_mul_add_divmod(
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+                static_cast<uint64_t>(k_lo),
+                2 * dx - ady,
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+                q,
+                r_unused);
+            const int64_t i_x_lo = static_cast<int64_t>(q);
             if (i_x_lo > i_min) i_min = i_x_lo;
         }
         if (k_hi < dx) {
-            const __int128 num_hi = static_cast<__int128>(2) * ady * (k_hi + 1) - ady;
-            const int64_t i_x_hi = static_cast<int64_t>(num_hi / (2 * dx));
+            uint64_t q = 0, r_unused = 0;
+            u128_mul_add_divmod(
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+                static_cast<uint64_t>(k_hi + 1),
+                -ady,
+                static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+                q,
+                r_unused);
+            const int64_t i_x_hi = static_cast<int64_t>(q);
             if (i_x_hi < i_max) i_max = i_x_hi;
         }
         if (i_min > i_max) return;
-        const __int128 num = static_cast<__int128>(2) * dx * i_min + ady - 1;
-        const int64_t k = static_cast<int64_t>(num / (2 * ady));
-        const int64_t rem = static_cast<int64_t>(num - static_cast<__int128>(2) * ady * k);
+        uint64_t k_u = 0, rem_u = 0;
+        u128_mul_add_divmod(
+            static_cast<uint64_t>(2) * static_cast<uint64_t>(dx),
+            static_cast<uint64_t>(i_min),
+            ady - 1,
+            static_cast<uint64_t>(2) * static_cast<uint64_t>(ady),
+            k_u,
+            rem_u);
+        const int64_t k = static_cast<int64_t>(k_u);
+        const int64_t rem = static_cast<int64_t>(rem_u);
         int64_t err = rem + 2 * dx - 2 * ady + 1;
         const int64_t inc_s = 2 * dx;
         const int64_t inc_d = 2 * (dx - ady);
@@ -2259,7 +2368,7 @@ inline void draw_line2_16_flipped_plane(
         const int64_t dy_s = y1 - y0;
         const int64_t slope = (std::abs(dy_s) < (1LL << 46))
                                   ? ((dy_s << kXyShift) / span)
-                                  : static_cast<int64_t>((static_cast<__int128>(dy_s) << kXyShift) / span);
+                                  : i128_shl_div_s64(dy_s, kXyShift, span);
         int64_t s0 = 0;
         int64_t s1 = cnt;
         if (ix0 + s1 < 0 || ix0 + s0 >= cols) return;
@@ -2287,7 +2396,7 @@ inline void draw_line2_16_flipped_plane(
         const int64_t dx_s = x1 - x0;
         const int64_t slope = (std::abs(dx_s) < (1LL << 46))
                                   ? ((dx_s << kXyShift) / span)
-                                  : static_cast<int64_t>((static_cast<__int128>(dx_s) << kXyShift) / span);
+                                  : i128_shl_div_s64(dx_s, kXyShift, span);
         int64_t s0 = 0;
         int64_t s1 = cnt;
         if (iy0 + s1 < 0 || iy0 + s0 >= rows) return;

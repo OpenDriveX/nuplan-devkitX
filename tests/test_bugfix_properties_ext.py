@@ -2996,9 +2996,9 @@ def test_bug_219_lane_connector_is_in_layer_strict_interior_empty_matrix_and_pid
         assert got is False
         assert shapely_contains is False
     elif pt_kind == "midpoint":
-        # Interior segment midpoint has distance ~0 (<1e-12) and is strictly interior to the LineString
+        # Interior segment midpoint lies within float64 ULP at UTM scale (~4e6 m -> ULP ~4.7e-10 m)
         assert got is True
-        assert line.distance(Point(qx, qy)) < 1e-12
+        assert line.distance(Point(qx, qy)) < 1e-8
     else:
         # Interior vertex or closed-loop endpoint has exact distance 0 and is interior to the LineString
         assert got is True
