@@ -1893,9 +1893,17 @@ inline void u128_mul_add_divmod(
     q_out = static_cast<uint64_t>(num / denom);
     r_out = static_cast<uint64_t>(num % denom);
 #else
-    uint64_t hi = 0;
-    uint64_t lo = 0;
-    nuplan_fast::mul_u64_full(a, b, hi, lo);
+    const uint64_t a0 = a & 0xffffffffULL;
+    const uint64_t a1 = a >> 32;
+    const uint64_t b0 = b & 0xffffffffULL;
+    const uint64_t b1 = b >> 32;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffULL) + (p10 & 0xffffffffULL);
+    uint64_t lo = (p00 & 0xffffffffULL) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
     if (offset >= 0) {
         const uint64_t add = static_cast<uint64_t>(offset);
         const uint64_t new_lo = lo + add;
