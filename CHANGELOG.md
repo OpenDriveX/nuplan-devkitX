@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/OpenDriveX/nuplan-devkitX/compare/v0.3.0...v0.3.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **tests:** guard Linux-only /proc and fork checks and align Windows wheel tests ([#14](https://github.com/OpenDriveX/nuplan-devkitX/issues/14)) ([896d619](https://github.com/OpenDriveX/nuplan-devkitX/commit/896d6194fc0590ed746980c7a0f1d8c5dca494d0))
+
 ## [0.3.0](https://github.com/OpenDriveX/nuplan-devkitX/compare/v0.2.1...v0.3.0) (2026-12-29)
 
 
