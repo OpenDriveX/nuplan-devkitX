@@ -1,7 +1,7 @@
 import logging
 from collections import defaultdict
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -289,6 +289,51 @@ class HistogramTab(BaseTab):
             metric_name_multi_choice=self._metric_name_multi_choice,
         )
 
+    def _prepare_bar_source(
+        self,
+        histogram_figure_data: HistogramFigureData,
+        values: npt.NDArray[Any],
+        legend_label: str,
+        scenario_names: List[str],
+        x_values: List[str],
+        histogram_file_name: Optional[str],
+        extra_cols: Dict[str, Any],
+    ) -> ColumnDataSource:
+        bottom = (
+            np.zeros_like(values)
+            if histogram_figure_data.frequency_array is None
+            else histogram_figure_data.frequency_array
+        )
+        bottom_arrays: npt.NDArray[np.int64] = bottom * (values > 0)
+        safe_x_values = [sanitize_text_label(val, default="") or "" for val in x_values]
+        top = values + bottom_arrays
+        return ColumnDataSource(
+            dict(
+                top=top,
+                bottom=bottom_arrays,
+                y_values=deepcopy(values) if values.dtype.kind in ("i", "u") else values,
+                x_values=safe_x_values,
+                scenario_names=scenario_names,
+                histogram_file_name=[sanitize_text_label(histogram_file_name, default="") or ""] * len(top),
+                **extra_cols,
+            )
+        )
+
+    def _accumulate_frequency(self, histogram_figure_data: HistogramFigureData, counts: npt.NDArray[Any]) -> None:
+        if histogram_figure_data.frequency_array is None:
+            histogram_figure_data.frequency_array = deepcopy(counts)
+        else:
+            histogram_figure_data.frequency_array += counts
+
+    @staticmethod
+    def _filter_finite_scenarios(values: npt.NDArray[np.float64], scenarios: List[str]) -> Tuple[npt.NDArray[np.float64], List[str]]:
+        finite_mask = ~np.isnan(values)
+        return values[finite_mask], [s for s, keep in zip(scenarios, finite_mask) if keep]
+
+    def _append_scenario_slot(self, slots: List[List[str]], idx: int, scenario: str) -> None:
+        if not self._max_scenario_names or len(slots[idx]) < self._max_scenario_names:
+            slots[idx].append(scenario)
+
     def plot_vbar(
         self,
         histogram_figure_data: HistogramFigureData,
@@ -302,53 +347,17 @@ class HistogramTab(BaseTab):
         width: float = 0.4,
         histogram_file_name: Optional[str] = None,
     ) -> None:
-        """
-        Plot a vertical bar plot.
-        :param histogram_figure_data: Figure class.
-        :param counts: An array of counts for each category.
-        :param category: A list of category (x-axis label).
-        :param planner_name: Planner name.
-        :param legend_label: Legend label.
-        :param color: Legend color.
-        :param scenario_names: A list of scenario names.
-        :param x_values: X-axis values.
-        :param width: Bar width.
-        :param histogram_file_name: Histogram file name for the histogram data.
-        """
-        y_values = deepcopy(counts)
-        bottom: npt.NDArray[np.int64] = (
-            np.zeros_like(counts)
-            if histogram_figure_data.frequency_array is None
-            else histogram_figure_data.frequency_array
-        )
-        count_position = counts > 0
-        bottom_arrays: npt.NDArray[np.int64] = bottom * count_position
-        top = counts + bottom_arrays
+        """Plot a vertical bar plot."""
         safe_legend_label = sanitize_text_label(legend_label, default="") or ""
         safe_category = [sanitize_text_label(cat, default="") or "" for cat in category]
-        safe_x_values = [sanitize_text_label(val, default="") or "" for val in x_values]
-        histogram_file_names = [sanitize_text_label(histogram_file_name, default="") or ""] * len(top)
-        data_source = ColumnDataSource(
-            dict(
-                x=safe_category,
-                top=top,
-                bottom=bottom_arrays,
-                y_values=y_values,
-                x_values=safe_x_values,
-                scenario_names=scenario_names,
-                histogram_file_name=histogram_file_names,
-            )
+        data_source = self._prepare_bar_source(
+            histogram_figure_data, counts, safe_legend_label, scenario_names, x_values, histogram_file_name,
+            {"x": safe_category},
         )
         figure_plot = histogram_figure_data.figure_plot
         vbar = figure_plot.vbar(
-            x="x",
-            top="top",
-            bottom="bottom",
-            fill_color=color,
-            legend_label=safe_legend_label,
-            width=width,
-            source=data_source,
-            **HistogramTabHistogramBarStyleConfig.get_config(),
+            x="x", top="top", bottom="bottom", fill_color=color, legend_label=safe_legend_label,
+            width=width, source=data_source, **HistogramTabHistogramBarStyleConfig.get_config(),
         )
         self._plot_data[planner_name].append(vbar)
         HistogramTabHistogramBarStyleConfig.update_histogram_bar_figure_style(histogram_figure=figure_plot)
@@ -365,54 +374,17 @@ class HistogramTab(BaseTab):
         x_values: List[str],
         histogram_file_name: Optional[str] = None,
     ) -> None:
-        """
-        Plot a histogram.
-        Reference from https://docs.bokeh.org/en/latest/docs/gallery/histogram.html.
-        :param histogram_figure_data: Histogram figure data.
-        :param hist: Histogram data.
-        :param edges: Histogram bin data.
-        :param planner_name: Planner name.
-        :param legend_label: Legend label.
-        :param color: Legend color.
-        :param scenario_names: A list of scenario names.
-        :param x_values: A list of x value names.
-        :param histogram_file_name: Histogram file name for the histogram data.
-        """
-        bottom: npt.NDArray[np.int64] = (
-            np.zeros_like(hist)
-            if histogram_figure_data.frequency_array is None
-            else histogram_figure_data.frequency_array
-        )
-        hist_position = hist > 0
-        bottom_arrays: npt.NDArray[np.int64] = bottom * hist_position
-        top = hist + bottom_arrays
+        """Plot a histogram (Bokeh gallery reference)."""
         safe_legend_label = sanitize_text_label(legend_label, default="") or ""
-        safe_x_values = [sanitize_text_label(val, default="") or "" for val in x_values]
-        histogram_file_names = [sanitize_text_label(histogram_file_name, default="") or ""] * len(top)
-        data_source = ColumnDataSource(
-            dict(
-                top=top,
-                bottom=bottom_arrays,
-                left=edges[:-1],
-                right=edges[1:],
-                y_values=hist,
-                x_values=safe_x_values,
-                scenario_names=scenario_names,
-                histogram_file_name=histogram_file_names,
-            )
+        data_source = self._prepare_bar_source(
+            histogram_figure_data, hist, safe_legend_label, scenario_names, x_values, histogram_file_name,
+            {"left": edges[:-1], "right": edges[1:]},
         )
         figure_plot = histogram_figure_data.figure_plot
         quad = figure_plot.quad(
-            top="top",
-            bottom="bottom",
-            left="left",
-            right="right",
-            fill_color=color,
-            legend_label=safe_legend_label,
-            **HistogramTabHistogramBarStyleConfig.get_config(),
-            source=data_source,
+            top="top", bottom="bottom", left="left", right="right", fill_color=color,
+            legend_label=safe_legend_label, **HistogramTabHistogramBarStyleConfig.get_config(), source=data_source,
         )
-
         self._plot_data[planner_name].append(quad)
         HistogramTabHistogramBarStyleConfig.update_histogram_bar_figure_style(histogram_figure=figure_plot)
 
@@ -549,49 +521,22 @@ class HistogramTab(BaseTab):
         color: str,
         histogram_file_name: Optional[str] = None,
     ) -> None:
-        """
-        Plot boolean type of histograms.
-        :param histogram_figure_data: Histogram figure data.
-        :param values: An array of values.
-        :param scenarios: A list of scenario names.
-        :param planner_name: Planner name.
-        :param legend_name: Legend name.
-        :param color: Plot color.
-        :param histogram_file_name: Histogram file name for the histogram data.
-        """
-        # False and True (ignore NaN entries)
-        finite_mask = ~np.isnan(values)
-        finite_values = values[finite_mask]
-        finite_scenarios = [scenario for scenario, keep in zip(scenarios, finite_mask) if keep]
+        """Plot boolean type of histograms."""
+        finite_values, finite_scenarios = self._filter_finite_scenarios(values, scenarios)
         num_true = int(np.sum(finite_values != 0))
         num_false = int(np.sum(finite_values == 0))
-        scenario_names: List[List[str]] = [[] for _ in range(2)]  # False and True bins only
-        # Get scenario names
-        for index, scenario in enumerate(finite_scenarios):
-            scenario_name_index = 1 if finite_values[index] else 0
-            if not self._max_scenario_names or len(scenario_names[scenario_name_index]) < self._max_scenario_names:
-                scenario_names[scenario_name_index].append(scenario)
-
+        scenario_names: List[List[str]] = [[], []]
+        for val, scenario in zip(finite_values, finite_scenarios):
+            self._append_scenario_slot(scenario_names, 1 if val else 0, scenario)
         scenario_names_flatten = ["<br>".join(names) if names else "" for names in scenario_names]
         counts: npt.NDArray[np.int64] = np.asarray([num_false, num_true])
         x_range = ["False", "True"]
-        x_values = ["False", "True"]
         self.plot_vbar(
-            histogram_figure_data=histogram_figure_data,
-            category=x_range,
-            counts=counts,
-            planner_name=planner_name,
-            legend_label=legend_name,
-            color=color,
-            scenario_names=scenario_names_flatten,
-            x_values=x_values,
-            histogram_file_name=histogram_file_name,
+            histogram_figure_data=histogram_figure_data, category=x_range, counts=counts,
+            planner_name=planner_name, legend_label=legend_name, color=color,
+            scenario_names=scenario_names_flatten, x_values=x_range, histogram_file_name=histogram_file_name,
         )
-        counts = np.asarray(counts)
-        if histogram_figure_data.frequency_array is None:
-            histogram_figure_data.frequency_array = deepcopy(counts)
-        else:
-            histogram_figure_data.frequency_array += counts
+        self._accumulate_frequency(histogram_figure_data, np.asarray(counts))
 
     def _plot_count_histogram(
         self,
@@ -604,21 +549,8 @@ class HistogramTab(BaseTab):
         edges: npt.NDArray[np.float64],
         histogram_file_name: Optional[str] = None,
     ) -> None:
-        """
-        Plot count type of histograms.
-        :param histogram_figure_data: Histogram figure data.
-        :param values: An array of values.
-        :param scenarios: A list of scenario names.
-        :param planner_name: Planner name.
-        :param legend_name: Legend name.
-        :param color: Plot color.
-        :param edges: Count edges.
-        :param histogram_file_name: Histogram file name for the histogram data.
-        """
-        finite_mask = ~np.isnan(values)
-        finite_values = values[finite_mask]
-        finite_scenarios = [scenario for scenario, keep in zip(scenarios, finite_mask) if keep]
-
+        """Plot count type of histograms."""
+        finite_values, finite_scenarios = self._filter_finite_scenarios(values, scenarios)
         counts = {value: 0 for value in edges}
         edge_to_slot = {value: idx for idx, value in enumerate(edges)}
         scenario_names: List[List[str]] = [[] for _ in range(len(edges))]
@@ -627,28 +559,17 @@ class HistogramTab(BaseTab):
             if slot is None:
                 continue
             counts[val] += 1
-            if not self._max_scenario_names or len(scenario_names[slot]) < self._max_scenario_names:
-                scenario_names[slot].append(scenario)
+            self._append_scenario_slot(scenario_names, slot, scenario)
         scenario_names_flatten = ["<br>".join(names) if names else "" for names in scenario_names]
         category = [str(key) for key in counts.keys()]
         count_values: npt.NDArray[np.int64] = np.asarray(list(counts.values()))
-
         self.plot_vbar(
-            histogram_figure_data=histogram_figure_data,
-            category=category,
-            counts=count_values,
-            planner_name=planner_name,
-            legend_label=legend_name,
-            color=color,
-            scenario_names=scenario_names_flatten,
-            width=0.1,
-            x_values=category,
+            histogram_figure_data=histogram_figure_data, category=category, counts=count_values,
+            planner_name=planner_name, legend_label=legend_name, color=color,
+            scenario_names=scenario_names_flatten, width=0.1, x_values=category,
             histogram_file_name=histogram_file_name,
         )
-        if histogram_figure_data.frequency_array is None:
-            histogram_figure_data.frequency_array = deepcopy(count_values)
-        else:
-            histogram_figure_data.frequency_array += count_values
+        self._accumulate_frequency(histogram_figure_data, count_values)
 
     def _plot_bin_histogram(
         self,
@@ -661,51 +582,24 @@ class HistogramTab(BaseTab):
         edges: npt.NDArray[np.float64],
         histogram_file_name: Optional[str] = None,
     ) -> None:
-        """
-        Plot bin type of histograms.
-        :param histogram_figure_data: Histogram figure data.
-        :param values: An array of values.
-        :param scenarios: A list of scenario names.
-        :param planner_name: Planner name.
-        :param legend_name: Legend name.
-        :param color: Plot color.
-        :param edges: Histogram bin edges.
-        :param histogram_file_name: Histogram file name for the histogram data.
-        """
-        finite_mask = ~np.isnan(values)
-        finite_values = values[finite_mask]
-        finite_scenarios = [scenario for scenario, keep in zip(scenarios, finite_mask) if keep]
+        """Plot bin type of histograms."""
+        finite_values, finite_scenarios = self._filter_finite_scenarios(values, scenarios)
         hist, bins = np.histogram(finite_values, bins=edges)
         value_bin_index: npt.NDArray[np.int64] = np.asarray(np.digitize(finite_values, bins=bins[:-1]))
-
-        # Get scenario names
         scenario_names: List[List[str]] = [[] for _ in range(len(hist))]
         for index, bin_index in enumerate(value_bin_index):
-            slot = min(max(int(bin_index) - 1, 0), len(scenario_names) - 1) if len(scenario_names) else 0
-            if len(scenario_names) and (
-                not self._max_scenario_names or len(scenario_names[slot]) < self._max_scenario_names
-            ):
-                scenario_names[slot].append(finite_scenarios[index])
+            if scenario_names:
+                slot = min(max(int(bin_index) - 1, 0), len(scenario_names) - 1)
+                self._append_scenario_slot(scenario_names, slot, finite_scenarios[index])
         scenario_names_flatten = ["<br>".join(names) if names else "" for names in scenario_names]
-
-        # Get x_values
         bins = np.round(bins, HistogramTabFigureStyleConfig.decimal_places)
-        x_values = [str(value) + ' - ' + str(bins[index + 1]) for index, value in enumerate(bins[:-1])]
+        x_values = [f"{value} - {bins[index + 1]}" for index, value in enumerate(bins[:-1])]
         self.plot_histogram(
-            histogram_figure_data=histogram_figure_data,
-            planner_name=planner_name,
-            legend_label=legend_name,
-            hist=hist,
-            edges=edges,
-            color=color,
-            scenario_names=scenario_names_flatten,
-            x_values=x_values,
-            histogram_file_name=histogram_file_name,
+            histogram_figure_data=histogram_figure_data, planner_name=planner_name, legend_label=legend_name,
+            hist=hist, edges=edges, color=color, scenario_names=scenario_names_flatten,
+            x_values=x_values, histogram_file_name=histogram_file_name,
         )
-        if histogram_figure_data.frequency_array is None:
-            histogram_figure_data.frequency_array = deepcopy(hist)
-        else:
-            histogram_figure_data.frequency_array += hist
+        self._accumulate_frequency(histogram_figure_data, hist)
 
     def _draw_histogram_data(self) -> HistogramConstantConfig.HistogramFigureDataType:
         """

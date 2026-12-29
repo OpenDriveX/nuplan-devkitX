@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -25,7 +24,38 @@ from nuplan._fast.gpkg_lazy import (
     get_lazy_gpkg_backend,
 )
 from nuplan.common.actor_state.state_representation import Point2D
-from nuplan.common.maps.maps_datatypes import SemanticMapLayer, StopLineType, VectorLayer
+from nuplan.common.maps.maps_datatypes import SemanticMapLayer, StopLineType
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+    from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd", "VectorLayer"})
 
 # Process-wide read-only caches used only when NUPLAN_FAST is active.
 _FAST_GPKG_DB_CACHE: Dict[Tuple[str, str], Any] = {}
@@ -208,6 +238,8 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
             xs, ys = tr.transform(xy[:, 0], xy[:, 1])
             return np.column_stack((xs, ys))
 
+        gpd = _get_lazy_attr("gpd")
+
         new_geoms = shapely.transform(arr, _transform_xy)
         out = gdf.copy(deep=False)
         out[geom_col] = gpd.array.from_shapely(new_geoms, crs=projection_system)
@@ -216,12 +248,59 @@ def fast_reproject_gdf(gdf: gpd.GeoDataFrame, projection_system: Any) -> gpd.Geo
         return gdf.to_crs(projection_system)
 
 
+def _make_cow_pin(df: Any) -> Any:
+    """Hold a zero-copy shallow BlockManager reference so pandas 3.x CoW copies on .at/.loc/.iloc writes."""
+    try:
+        return df.copy(deep=False)._mgr
+    except Exception:
+        return None
+
+
+def gdf_live_signature(df: Any) -> Tuple[Any, ...]:
+    """Return a lightweight identity fingerprint for a GeoDataFrame including block buffer IDs.
+
+    Under pandas 3.x Copy-on-Write, in-place column reassignment (``gdf["geometry"] = ...``)
+    reuses the same ``BlockManager`` instance (``id(df._mgr)`` stays unchanged) while replacing
+    the underlying block value/data arrays. Paired with a zero-copy CoW pin (``_make_cow_pin``),
+    tracking block array and index identities catches ``_mgr`` replacement, column reassignment,
+    and scalar ``.at``/``.loc``/``.iloc`` writes in O(num_blocks).
+    """
+    mgr = getattr(df, "_mgr", None)
+    idx_id = id(getattr(df, "index", None))
+    if mgr is None:
+        return (id(df), len(df), idx_id, None)
+    blocks = getattr(mgr, "blocks", None)
+    if blocks is None:
+        return (id(df), len(df), idx_id, id(mgr))
+    b_sigs: List[Tuple[int, int]] = []
+    for b in blocks:
+        bv = b.values
+        b_sigs.append((id(bv), id(getattr(bv, "_data", None))))
+    return (id(df), len(df), idx_id, id(mgr), tuple(b_sigs))
+
+
+def snapshot_gdf_cow_signature(df: Any) -> Tuple[Tuple[Any, ...], Any]:
+    """Return ``(gdf_live_signature(df), cow_pin)`` so future scalar writes trigger CoW buffer replacement."""
+    return (gdf_live_signature(df), _make_cow_pin(df))
+
+
 def _get_fast_layer_cache(df: Any) -> Dict[str, Any]:
-    """Attach a non-propagating transient cache dict directly on a GeoDataFrame instance."""
+    """Attach a non-propagating transient cache dict directly on a GeoDataFrame instance.
+
+    Invalidates automatically if pandas replaces ``df._mgr`` or mutates column blocks in-place
+    (including ``.at``/``.loc``/``.iloc`` writes via a zero-copy CoW pin).
+    """
     cache = df.__dict__.get("_fast_map_cache")
+    mgr = getattr(df, "_mgr", None)
+    sig = gdf_live_signature(df)
     if cache is None:
-        cache = {}
+        cache = {"_mgr_ref": mgr, "_gdf_sig": sig, "_cow_pin": _make_cow_pin(df)}
         object.__setattr__(df, "_fast_map_cache", cache)
+    elif cache.get("_mgr_ref") is not mgr or cache.get("_gdf_sig") != sig:
+        cache.clear()
+        cache["_mgr_ref"] = mgr
+        cache["_gdf_sig"] = sig
+        cache["_cow_pin"] = _make_cow_pin(df)
     return cache
 
 

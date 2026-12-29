@@ -238,38 +238,48 @@ class VectorSetMap(AbstractModelFeature):
 
     def to_feature_tensor(self) -> VectorSetMap:
         """Implemented. See interface."""
-        return VectorSetMap(
-            coords={
-                feature_name: [to_tensor(sample).contiguous() for sample in feature_coords]
-                for feature_name, feature_coords in self.coords.items()
-            },
-            traffic_light_data={
-                feature_name: [to_tensor(sample).contiguous() for sample in feature_tl_data]
-                for feature_name, feature_tl_data in self.traffic_light_data.items()
-            },
-            availabilities={
-                feature_name: [to_tensor(sample).contiguous() for sample in feature_avails]
-                for feature_name, feature_avails in self.availabilities.items()
-            },
-        )
+        coords_t = {
+            feature_name: [
+                (t if t.is_contiguous() else t.contiguous())
+                for sample in feature_coords
+                for t in (to_tensor(sample),)
+            ]
+            for feature_name, feature_coords in self.coords.items()
+        }
+        tl_t = {
+            feature_name: [
+                (t if t.is_contiguous() else t.contiguous())
+                for sample in feature_tl_data
+                for t in (to_tensor(sample),)
+            ]
+            for feature_name, feature_tl_data in self.traffic_light_data.items()
+        }
+        avails_t = {
+            feature_name: [
+                (t if t.is_contiguous() else t.contiguous())
+                for sample in feature_avails
+                for t in (to_tensor(sample),)
+            ]
+            for feature_name, feature_avails in self.availabilities.items()
+        }
+        return VectorSetMap(coords=coords_t, traffic_light_data=tl_t, availabilities=avails_t)
 
     def to_device(self, device: torch.device) -> VectorSetMap:
         """Implemented. See interface."""
         non_blocking = torch.device(device).type == "cuda"
-        return VectorSetMap(
-            coords={
-                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_coords]
-                for feature_name, feature_coords in self.coords.items()
-            },
-            traffic_light_data={
-                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_tl_data]
-                for feature_name, feature_tl_data in self.traffic_light_data.items()
-            },
-            availabilities={
-                feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_avails]
-                for feature_name, feature_avails in self.availabilities.items()
-            },
-        )
+        coords_d = {
+            feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_coords]
+            for feature_name, feature_coords in self.coords.items()
+        }
+        tl_d = {
+            feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_tl_data]
+            for feature_name, feature_tl_data in self.traffic_light_data.items()
+        }
+        avails_d = {
+            feature_name: [sample.to(device=device, non_blocking=non_blocking) for sample in feature_avails]
+            for feature_name, feature_avails in self.availabilities.items()
+        }
+        return VectorSetMap(coords=coords_d, traffic_light_data=tl_d, availabilities=avails_d)
 
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> VectorSetMap:

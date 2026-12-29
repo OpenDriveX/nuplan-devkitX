@@ -349,24 +349,23 @@ void solve_vel_accel_exact_dd(
                 fv_sol[i] = vi;
             }
             if (ok_f64) [[likely]] {
-                // Step 1: exact O(M) 106-bit DD residual r0 = b_dd - A*v0, then 1-step mixed-precision
-                // iterative refinement reusing float64 LDLT factors -> ~28-30 digits of precision.
                 const DD dd_dt2 = dd_two_prod(dt, dt);
                 const DD dd_w = DD(jerk_penalty) / dd_dt2;
-                DD q_im2(0.0), q_im1(0.0);
-                for (Py_ssize_t i = 0; i < m; ++i) {
-                    DD q_i(0.0);
-                    if (i + 2 < m) {
-                        const DD d2 = (DD(fv_sol[i]) - DD(2.0 * fv_sol[i + 1])) + DD(fv_sol[i + 2]);
-                        q_i = dd_w * d2;
+                auto compute_res = [&](auto get_v) noexcept {
+                    DD q_im2(0.0), q_im1(0.0);
+                    for (Py_ssize_t i = 0; i < m; ++i) {
+                        DD q_i(0.0);
+                        if (i + 2 < m) {
+                            const DD vi0 = get_v(i), vi1 = get_v(i + 1), vi2 = get_v(i + 2);
+                            q_i = dd_w * ((vi0 - (vi1 + vi1)) + vi2);
+                        }
+                        const DD av_i = dd_dt2 * get_v(i) + ((q_i - (q_im1 + q_im1)) + q_im2);
+                        fr[i] = (b_dd[i] - av_i).hi;
+                        q_im2 = q_im1;
+                        q_im1 = q_i;
                     }
-                    const DD pen = (q_i - (q_im1 + q_im1)) + q_im2;
-                    const DD av_i = dd_dt2 * DD(fv_sol[i]) + pen;
-                    const DD r_i = b_dd[i] - av_i;
-                    fr[i] = r_i.hi;
-                    q_im2 = q_im1;
-                    q_im1 = q_i;
-                }
+                };
+                compute_res([&](Py_ssize_t i) noexcept { return DD(fv_sol[i]); });
                 for (Py_ssize_t i = 0; i < m; ++i) {
                     double yi = fr[i];
                     if (i >= 1) yi -= fl1[i - 1] * fr[i - 1];
@@ -384,24 +383,9 @@ void solve_vel_accel_exact_dd(
                     fcorr[i] = ci;
                     fv_dd[i] = dd_two_sum(fv_sol[i], ci);
                 }
-                // Step 2: certify refined 106-bit solution v1 = v0 + corr via scaled DD residual norm.
                 double r1_norm = std::numeric_limits<double>::infinity();
                 if (ok_f64) {
-                    q_im2 = DD(0.0);
-                    q_im1 = DD(0.0);
-                    for (Py_ssize_t i = 0; i < m; ++i) {
-                        DD q_i(0.0);
-                        if (i + 2 < m) {
-                            const DD d2 = (fv_dd[i] - (fv_dd[i + 1] + fv_dd[i + 1])) + fv_dd[i + 2];
-                            q_i = dd_w * d2;
-                        }
-                        const DD pen = (q_i - (q_im1 + q_im1)) + q_im2;
-                        const DD av_i = dd_dt2 * fv_dd[i] + pen;
-                        const DD r_i = b_dd[i] - av_i;
-                        fr[i] = r_i.hi;
-                        q_im2 = q_im1;
-                        q_im1 = q_i;
-                    }
+                    compute_res([&](Py_ssize_t i) noexcept { return fv_dd[i]; });
                     r1_norm = scaled_l2_norm(fr.data(), m);
                 }
                 const double err_v = 1.5 * r1_norm / dt2_f;
@@ -1050,25 +1034,14 @@ double solve_lateral_lqr_exact_raw(
     return (-(numer / denom)).hi;
 }
 
-double solve_lateral_lqr_algo_raw(
-    double lat_err,
-    double hdg_err,
-    double steer_angle,
-    const double* vel_profile,
-    const double* curv_profile,
-    Py_ssize_t horizon,
-    double dt,
-    double wheel_base,
-    double q0,
-    double q1,
-    double q2,
-    double r_lat,
-    bool* out_zero_denom) noexcept {
-    // Exact upstream discrete-time LTV lateral LQR:
-    //   Phi_k = [[1, v*dt, 0], [0, 1, v*dt/wb], [0, 0, 1]], Gamma = [0, 0, dt]^T, d_k = [0, -v*k*dt, 0]^T.
-    double a01 = 0.0, a02 = 0.0, a12 = 0.0;
-    double b0 = 0.0, b1 = 0.0, b2 = 0.0;
-    double g0 = 0.0, g1 = 0.0;
+inline void propagate_lateral_zoh_f64(
+    double lat_err, double hdg_err, double steer_angle,
+    const double* vel_profile, const double* curv_profile,
+    Py_ssize_t horizon, double dt, double wheel_base,
+    double& b0, double& b1, double& b2,
+    double& e0, double& e1, double& e2) noexcept {
+    double a01 = 0.0, a02 = 0.0, a12 = 0.0, g0 = 0.0, g1 = 0.0;
+    b0 = b1 = b2 = 0.0;
     const double inv_wb = 1.0 / wheel_base;
     for (Py_ssize_t k = 0; k < horizon; ++k) {
         const double vdt = vel_profile[k] * dt;
@@ -1082,9 +1055,20 @@ double solve_lateral_lqr_algo_raw(
         g0 += vdt * g1;
         g1 -= vdt * curv_profile[k];
     }
-    const double e0 = lat_err + a01 * hdg_err + a02 * steer_angle + g0;
-    const double e1 = principal_value_t(hdg_err + a12 * steer_angle + g1);
-    const double e2 = principal_value_t(steer_angle);
+    e0 = lat_err + a01 * hdg_err + a02 * steer_angle + g0;
+    e1 = principal_value_t(hdg_err + a12 * steer_angle + g1);
+    e2 = principal_value_t(steer_angle);
+}
+
+double solve_lateral_lqr_algo_raw(
+    double lat_err, double hdg_err, double steer_angle,
+    const double* vel_profile, const double* curv_profile,
+    Py_ssize_t horizon, double dt, double wheel_base,
+    double q0, double q1, double q2, double r_lat, bool* out_zero_denom) noexcept {
+    double b0, b1, b2, e0, e1, e2;
+    propagate_lateral_zoh_f64(
+        lat_err, hdg_err, steer_angle, vel_profile, curv_profile, horizon, dt, wheel_base,
+        b0, b1, b2, e0, e1, e2);
     const double denom = b0 * b0 * q0 + b1 * b1 * q1 + b2 * b2 * q2 + r_lat;
     if (denom == 0.0) [[unlikely]] {
         if (out_zero_denom) *out_zero_denom = true;
@@ -1094,36 +1078,14 @@ double solve_lateral_lqr_algo_raw(
 }
 
 double solve_lateral_lqr_algo_mat_raw(
-    double lat_err,
-    double hdg_err,
-    double steer_angle,
-    const double* vel_profile,
-    const double* curv_profile,
-    Py_ssize_t horizon,
-    double dt,
-    double wheel_base,
-    const double* q,
-    double r_lat,
-    bool* out_zero_denom) noexcept {
-    double a01 = 0.0, a02 = 0.0, a12 = 0.0;
-    double b0 = 0.0, b1 = 0.0, b2 = 0.0;
-    double g0 = 0.0, g1 = 0.0;
-    const double inv_wb = 1.0 / wheel_base;
-    for (Py_ssize_t k = 0; k < horizon; ++k) {
-        const double vdt = vel_profile[k] * dt;
-        const double vdt_l = vdt * inv_wb;
-        a02 += vdt * a12;
-        a01 += vdt;
-        a12 += vdt_l;
-        b0 += vdt * b1;
-        b1 += vdt_l * b2;
-        b2 += dt;
-        g0 += vdt * g1;
-        g1 -= vdt * curv_profile[k];
-    }
-    const double e0 = lat_err + a01 * hdg_err + a02 * steer_angle + g0;
-    const double e1 = principal_value_t(hdg_err + a12 * steer_angle + g1);
-    const double e2 = principal_value_t(steer_angle);
+    double lat_err, double hdg_err, double steer_angle,
+    const double* vel_profile, const double* curv_profile,
+    Py_ssize_t horizon, double dt, double wheel_base,
+    const double* q, double r_lat, bool* out_zero_denom) noexcept {
+    double b0, b1, b2, e0, e1, e2;
+    propagate_lateral_zoh_f64(
+        lat_err, hdg_err, steer_angle, vel_profile, curv_profile, horizon, dt, wheel_base,
+        b0, b1, b2, e0, e1, e2);
     const double qe0 = q[0] * e0 + q[1] * e1 + q[2] * e2;
     const double qe1 = q[3] * e0 + q[4] * e1 + q[5] * e2;
     const double qe2 = q[6] * e0 + q[7] * e1 + q[8] * e2;
@@ -1276,67 +1238,111 @@ PyObject* py_fit_curv_rate_exact_c(PyObject* /*self*/, PyObject* args) {
 //   dt, horizon, wheel_base, q_lon, r_lon, q_lat0, q_lat1, q_lat2, r_lat,
 //   jerk_penalty, curv_rate_penalty, init_curv_penalty, stop_gain, stop_vel
 // ) -> (accel_cmd, steering_rate_cmd)
-PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
-    long long cur_t_us = 0;
-    double ego_x = 0.0, ego_y = 0.0, ego_h = 0.0, ego_v = 0.0, ego_sa = 0.0;
-    PyObject* times_obj = nullptr;
-    PyObject* linear_obj = nullptr;
-    PyObject* hdgs_obj = nullptr;
-    double dt = 0.0;
-    Py_ssize_t horizon = 0;
-    double wb = 0.0, q_lon = 0.0, r_lon = 0.0;
-    double q0 = 0.0, q1 = 0.0, q2 = 0.0, r_lat = 0.0;
-    double jp = 0.0, crp = 0.0, icp = 0.0, stop_gain = 0.0, stop_vel = 0.0;
+namespace {
 
+struct LqrTrackStepArgs {
+    long long cur_t_us{0};
+    double ego_x{0.0}, ego_y{0.0}, ego_h{0.0}, ego_v{0.0}, ego_sa{0.0};
+    double dt{0.0};
+    Py_ssize_t horizon{0};
+    double wb{0.0}, q_lon{0.0}, r_lon{0.0}, q0{0.0}, q1{0.0}, q2{0.0}, r_lat{0.0};
+    double jp{0.0}, crp{0.0}, icp{0.0}, stop_gain{0.0}, stop_vel{0.0};
+    ScopedBuffer t_buf, lin_buf, h_buf;
+    const int64_t* t_us{nullptr};
+    const double* lin{nullptr};
+    const double* hu{nullptr};
+    Py_ssize_t k_len{0};
+    Py_ssize_t err_lo{0}, err_hi{0};
+};
+
+bool parse_lqr_track_step_args(PyObject* args, LqrTrackStepArgs& a) {
+    PyObject *times_obj = nullptr, *linear_obj = nullptr, *hdgs_obj = nullptr;
     if (!PyArg_ParseTuple(
             args, "LdddddOOOdndddddddddddd",
-            &cur_t_us, &ego_x, &ego_y, &ego_h, &ego_v, &ego_sa,
+            &a.cur_t_us, &a.ego_x, &a.ego_y, &a.ego_h, &a.ego_v, &a.ego_sa,
             &times_obj, &linear_obj, &hdgs_obj,
-            &dt, &horizon, &wb, &q_lon, &r_lon, &q0, &q1, &q2, &r_lat,
-            &jp, &crp, &icp, &stop_gain, &stop_vel)) {
-        return nullptr;
+            &a.dt, &a.horizon, &a.wb, &a.q_lon, &a.r_lon, &a.q0, &a.q1, &a.q2, &a.r_lat,
+            &a.jp, &a.crp, &a.icp, &a.stop_gain, &a.stop_vel)) {
+        return false;
     }
-
-    ScopedBuffer t_buf, lin_buf, h_buf;
-    if (!t_buf.acquire(times_obj) || !lin_buf.acquire(linear_obj) || !h_buf.acquire(hdgs_obj)) {
-        return nullptr;
+    if (a.horizon < 0) {
+        PyErr_SetString(PyExc_ValueError, "horizon must be non-negative");
+        return false;
     }
-    const Py_ssize_t k_len = t_buf.view.shape[0];
-    if (k_len < 2) {
+    if (!a.t_buf.acquire(times_obj) || !a.lin_buf.acquire(linear_obj) || !a.h_buf.acquire(hdgs_obj)) return false;
+    if (a.t_buf.view.ndim != 1 || a.t_buf.view.itemsize != sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError, "times must be contiguous int64[K]");
+        return false;
+    }
+    a.k_len = a.t_buf.view.shape[0];
+    if (a.k_len < 2) {
         PyErr_SetString(PyExc_ValueError, "trajectory must have at least 2 states");
-        return nullptr;
+        return false;
     }
-    const auto* t_us = static_cast<const int64_t*>(t_buf.view.buf);
-    const auto* lin = static_cast<const double*>(lin_buf.view.buf);
-    const auto* hu = static_cast<const double*>(h_buf.view.buf);
+    if (a.lin_buf.view.ndim != 2 || a.lin_buf.view.shape[0] != a.k_len || a.lin_buf.view.shape[1] != 8 ||
+        a.lin_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "linear must be contiguous float64[K, 8]");
+        return false;
+    }
+    if (a.h_buf.view.ndim != 1 || a.h_buf.view.shape[0] != a.k_len || a.h_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "headings must be contiguous float64[K]");
+        return false;
+    }
+    a.t_us = static_cast<const int64_t*>(a.t_buf.view.buf);
+    a.lin = static_cast<const double*>(a.lin_buf.view.buf);
+    a.hu = static_cast<const double*>(a.h_buf.view.buf);
+    const int64_t q_us = static_cast<int64_t>(a.cur_t_us);
+    if (q_us < a.t_us[0] || q_us > a.t_us[a.k_len - 1]) [[unlikely]] {
+        PyErr_Format(
+            PyExc_AssertionError,
+            "Interpolation time %lld not in trajectory time window! %lld <= %lld <= %lld",
+            static_cast<long long>(q_us), static_cast<long long>(a.t_us[0]),
+            static_cast<long long>(q_us), static_cast<long long>(a.t_us[a.k_len - 1]));
+        return false;
+    }
+    const std::span<const int64_t> t_span{a.t_us, static_cast<size_t>(a.k_len)};
+    Py_ssize_t hi = std::distance(t_span.begin(), std::ranges::lower_bound(t_span, q_us));
+    a.err_hi = std::clamp<Py_ssize_t>(hi, 1, a.k_len - 1);
+    a.err_lo = a.err_hi - 1;
+    return true;
+}
 
-    // Local-origin exact initial tracking error relative to r_lo (zero UTM ULP loss on inter-knot alpha):
-    //   ego - (r_lo + alpha * (r_hi - r_lo)) = (ego - r_lo) - alpha * (r_hi - r_lo)
-    const std::span<const int64_t> t_span{t_us, static_cast<size_t>(k_len)};
-    DD x_err_dd(0.0), y_err_dd(0.0), ref_h0_dd(0.0);
-    {
-        const int64_t q_us = static_cast<int64_t>(cur_t_us);
-        if (q_us < t_us[0] || q_us > t_us[k_len - 1]) [[unlikely]] {
-            PyErr_Format(
-                PyExc_AssertionError,
-                "Interpolation time %lld not in trajectory time window! %lld <= %lld <= %lld",
-                static_cast<long long>(q_us),
-                static_cast<long long>(t_us[0]),
-                static_cast<long long>(q_us),
-                static_cast<long long>(t_us[k_len - 1]));
+PyObject* raise_np_linalg_error(const char* msg) {
+    if (PyObject* np_linalg = PyImport_ImportModule("numpy.linalg")) {
+        PyObject* exc = PyObject_GetAttrString(np_linalg, "LinAlgError");
+        Py_DECREF(np_linalg);
+        if (exc) {
+            PyErr_SetString(exc, msg);
+            Py_DECREF(exc);
             return nullptr;
         }
-        const auto it = std::ranges::lower_bound(t_span, q_us);
-        Py_ssize_t hi = std::distance(t_span.begin(), it);
-        if (hi < 1) hi = 1;
-        else if (hi >= k_len) hi = k_len - 1;
-        const Py_ssize_t lo = hi - 1;
-        const double* r_lo = lin + lo * 8;
-        const double* r_hi = lin + hi * 8;
-        x_err_dd = DD(ego_x) - exact_lerp_i64_dd(t_us[lo], t_us[hi], q_us, r_lo[1], r_hi[1]);
-        y_err_dd = DD(ego_y) - exact_lerp_i64_dd(t_us[lo], t_us[hi], q_us, r_lo[2], r_hi[2]);
-        ref_h0_dd = exact_interp_heading_i64_dd(t_us[lo], t_us[hi], q_us, hu[lo], hu[hi]);
     }
+    PyErr_SetString(PyExc_ValueError, msg);
+    return nullptr;
+}
+
+}  // namespace
+
+// Fused end-to-end math_exact LQR tracker step.
+PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
+    LqrTrackStepArgs a;
+    if (!parse_lqr_track_step_args(args, a)) return nullptr;
+    const auto& [cur_t_us, ego_x, ego_y, ego_h, ego_v, ego_sa, dt, horizon, wb, q_lon, r_lon,
+                 q0, q1, q2, r_lat, jp, crp, icp, stop_gain, stop_vel] =
+        std::tie(a.cur_t_us, a.ego_x, a.ego_y, a.ego_h, a.ego_v, a.ego_sa, a.dt, a.horizon,
+                 a.wb, a.q_lon, a.r_lon, a.q0, a.q1, a.q2, a.r_lat, a.jp, a.crp, a.icp,
+                 a.stop_gain, a.stop_vel);
+    const int64_t* t_us = a.t_us;
+    const double* lin = a.lin;
+    const double* hu = a.hu;
+    const Py_ssize_t k_len = a.k_len;
+
+    const int64_t q_us = static_cast<int64_t>(cur_t_us);
+    const double* r_lo = lin + a.err_lo * 8;
+    const double* r_hi = lin + a.err_hi * 8;
+    const DD x_err_dd = DD(ego_x) - exact_lerp_i64_dd(t_us[a.err_lo], t_us[a.err_hi], q_us, r_lo[1], r_hi[1]);
+    const DD y_err_dd = DD(ego_y) - exact_lerp_i64_dd(t_us[a.err_lo], t_us[a.err_hi], q_us, r_lo[2], r_hi[2]);
+    const DD ref_h0_dd = exact_interp_heading_i64_dd(t_us[a.err_lo], t_us[a.err_hi], q_us, hu[a.err_lo], hu[a.err_hi]);
     DD sh0{}, ch0{};
     dd_sincos_dd(ref_h0_dd, sh0, ch0);
     const double lat_err = (y_err_dd * ch0 - x_err_dd * sh0).hi;
@@ -1457,18 +1463,7 @@ PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
         }
     }
     if (has_nonfinite_traj) [[unlikely]] {
-        PyObject* np_linalg = PyImport_ImportModule("numpy.linalg");
-        if (np_linalg) {
-            PyObject* exc = PyObject_GetAttrString(np_linalg, "LinAlgError");
-            Py_DECREF(np_linalg);
-            if (exc) {
-                PyErr_SetString(exc, "Array must not contain infs or NaNs");
-                Py_DECREF(exc);
-                return nullptr;
-            }
-        }
-        PyErr_SetString(PyExc_ValueError, "Array must not contain infs or NaNs");
-        return nullptr;
+        return raise_np_linalg_error("Array must not contain infs or NaNs");
     }
     for (Py_ssize_t i = 0; i < m; ++i) {
         dxy[2 * i] = px[i + 1] - px[i];
@@ -1526,68 +1521,184 @@ PyObject* py_lqr_track_step_exact_c(PyObject* /*self*/, PyObject* args) {
     return Py_BuildValue("(dd)", accel_cmd, steer_rate_cmd);
 }
 
+// Pure float64 O(M) pentadiagonal LDL^T velocity profile solver for algo_exact mode.
+// Returns false on ill-conditioning or non-finite pivots so caller falls back to 106-bit DD.
+[[nodiscard]] bool solve_vel_accel_f64_fast(
+    const double* dxy,
+    const double* hdg,
+    Py_ssize_t m,
+    double dt,
+    double jerk_penalty,
+    double* out_vel) noexcept {
+    if (m <= 0 || !(dt > 0.0) || !(jerk_penalty >= 0.0) || !std::isfinite(dt) || !std::isfinite(jerk_penalty)) {
+        return false;
+    }
+    if (m == 1) {
+        const double d0 = dxy[0] * std::cos(hdg[0]) + dxy[1] * std::sin(hdg[0]);
+        const double v0 = d0 / dt;
+        if (!std::isfinite(v0)) return false;
+        out_vel[0] = v0;
+        return true;
+    }
+    if (m == 2) {
+        for (Py_ssize_t k = 0; k < 2; ++k) {
+            const double dk = dxy[2 * k] * std::cos(hdg[k]) + dxy[2 * k + 1] * std::sin(hdg[k]);
+            const double vk = dk / dt;
+            if (!std::isfinite(vk)) return false;
+            out_vel[k] = vk;
+        }
+        return true;
+    }
+    const double dt2 = dt * dt;
+    const double w = jerk_penalty / dt2;
+    if (!(dt2 > 0.0) || !std::isfinite(w) || !std::isfinite(dt2)) return false;
+    thread_local std::vector<double> p_diag, l1, l2, y_fwd;
+    const size_t n = static_cast<size_t>(m);
+    p_diag.resize(n);
+    l1.resize(n);
+    l2.resize(n);
+    y_fwd.resize(n);
+    const double w_neg2 = -2.0 * w;
+    const double w_neg4 = -4.0 * w;
+    const double w4 = 4.0 * w;
+    const double w5 = 5.0 * w;
+    const double w6 = 6.0 * w;
+    double prev_h = std::numeric_limits<double>::quiet_NaN();
+    double prev_c = 1.0, prev_s = 0.0;
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double hi = hdg[i];
+        if (!std::isfinite(hi)) return false;
+        double diag = dt2;
+        if (m == 3) diag += (i == 1 ? w4 : w);
+        else if (m == 4) diag += ((i == 0 || i == 3) ? w : w5);
+        else {
+            if (i == 0 || i == m - 1) diag += w;
+            else if (i == 1 || i == m - 2) diag += w5;
+            else diag += w6;
+        }
+        double pi = diag;
+        if (i >= 1) pi -= l1[i - 1] * l1[i - 1] * p_diag[i - 1];
+        if (i >= 2) pi -= l2[i - 2] * l2[i - 2] * p_diag[i - 2];
+        if (!(pi > 1e-12 * diag) || !std::isfinite(pi)) return false;
+        p_diag[i] = pi;
+        const double inv_pi = 1.0 / pi;
+        if (i + 1 < m) {
+            double t1 = (i == 0 || i == m - 2) ? w_neg2 : w_neg4;
+            if (i >= 1) t1 -= l1[i - 1] * l2[i - 1] * p_diag[i - 1];
+            l1[i] = t1 * inv_pi;
+        }
+        if (i + 2 < m) l2[i] = w * inv_pi;
+        double di = 0.0;
+        if (hi == 0.0) {
+            di = dxy[2 * i];
+        } else {
+            if (hi != prev_h) {
+                prev_c = std::cos(hi);
+                prev_s = std::sin(hi);
+                prev_h = hi;
+            }
+            di = dxy[2 * i] * prev_c + dxy[2 * i + 1] * prev_s;
+        }
+        double yi = dt * di;
+        if (i >= 1) yi -= l1[i - 1] * y_fwd[i - 1];
+        if (i >= 2) yi -= l2[i - 2] * y_fwd[i - 2];
+        y_fwd[i] = yi;
+    }
+    for (Py_ssize_t i = m - 1; i >= 0; --i) {
+        double vi = y_fwd[i] / p_diag[i];
+        if (i + 1 < m) vi -= l1[i] * out_vel[i + 1];
+        if (i + 2 < m) vi -= l2[i] * out_vel[i + 2];
+        if (!std::isfinite(vi)) return false;
+        out_vel[i] = vi;
+    }
+    return true;
+}
+
+// Pure float64 O(M) tridiagonal LDL^T curvature profile solver for algo_exact mode.
+// Returns false on ill-conditioning or zero/non-finite pivots so caller falls back to 106-bit DD.
+[[nodiscard]] bool solve_curv_rate_f64_fast(
+    const double* dhdg,
+    const double* vel,
+    Py_ssize_t m,
+    double dt,
+    double curv_rate_penalty,
+    double init_curv_penalty,
+    double* out_curv) noexcept {
+    if (m <= 0 || !(dt > 0.0) || !(curv_rate_penalty >= 0.0) || !(init_curv_penalty >= 0.0) ||
+        !std::isfinite(dt) || !std::isfinite(curv_rate_penalty) || !std::isfinite(init_curv_penalty)) {
+        return false;
+    }
+    if (m == 1) {
+        const double vdt = vel[0] * dt;
+        const double denom = vdt * vdt + init_curv_penalty;
+        if (!(denom > 0.0) || !std::isfinite(denom)) return false;
+        const double k0 = (vdt * dhdg[0]) / denom;
+        if (!std::isfinite(k0)) return false;
+        out_curv[0] = k0;
+        return true;
+    }
+    const double dt2 = dt * dt;
+    const double w = curv_rate_penalty / dt2;
+    if (!(dt2 > 0.0) || !std::isfinite(w)) return false;
+    thread_local std::vector<double> p_diag, l1, y_fwd;
+    const size_t n = static_cast<size_t>(m);
+    p_diag.resize(n);
+    l1.resize(n);
+    y_fwd.resize(n);
+    const double w2 = 2.0 * w;
+    const double neg_w = -w;
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double vdt = vel[i] * dt;
+        const double vdt2 = vdt * vdt;
+        if (!std::isfinite(vdt2)) return false;
+        double diag = vdt2 + ((i == 0 || i == m - 1) ? w : w2);
+        if (i == 0) diag += init_curv_penalty;
+        if (!(diag > 0.0) || !std::isfinite(diag)) return false;
+        double pi = diag;
+        if (i >= 1) pi -= l1[i - 1] * neg_w;
+        if (!(pi > 1e-12 * diag) || !std::isfinite(pi)) return false;
+        p_diag[i] = pi;
+        if (i + 1 < m) l1[i] = neg_w / pi;
+        double yi = vdt * dhdg[i];
+        if (i >= 1) yi -= l1[i - 1] * y_fwd[i - 1];
+        y_fwd[i] = yi;
+    }
+    const double k_last = y_fwd[m - 1] / p_diag[m - 1];
+    if (!std::isfinite(k_last)) return false;
+    out_curv[m - 1] = k_last;
+    for (Py_ssize_t i = m - 2; i >= 0; --i) {
+        const double ki = (y_fwd[i] / p_diag[i]) - l1[i] * out_curv[i + 1];
+        if (!std::isfinite(ki)) return false;
+        out_curv[i] = ki;
+    }
+    return true;
+}
+
 // Fused end-to-end algo_exact LQR tracker step (exact upstream discrete-time resampling,
 // O(M) float64 pentadiagonal/tridiagonal profile fitting, and discrete-time LTV lateral LQR).
 PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
-    long long cur_t_us = 0;
-    double ego_x = 0.0, ego_y = 0.0, ego_h = 0.0, ego_v = 0.0, ego_sa = 0.0;
-    PyObject* times_obj = nullptr;
-    PyObject* linear_obj = nullptr;
-    PyObject* hdgs_obj = nullptr;
-    double dt = 0.0;
-    Py_ssize_t horizon = 0;
-    double wb = 0.0, q_lon = 0.0, r_lon = 0.0;
-    double q0 = 0.0, q1 = 0.0, q2 = 0.0, r_lat = 0.0;
-    double jp = 0.0, crp = 0.0, icp = 0.0, stop_gain = 0.0, stop_vel = 0.0;
+    LqrTrackStepArgs a;
+    if (!parse_lqr_track_step_args(args, a)) return nullptr;
+    const auto& [cur_t_us, ego_x, ego_y, ego_h, ego_v, ego_sa, dt, horizon, wb, q_lon, r_lon,
+                 q0, q1, q2, r_lat, jp, crp, icp, stop_gain, stop_vel] =
+        std::tie(a.cur_t_us, a.ego_x, a.ego_y, a.ego_h, a.ego_v, a.ego_sa, a.dt, a.horizon,
+                 a.wb, a.q_lon, a.r_lon, a.q0, a.q1, a.q2, a.r_lat, a.jp, a.crp, a.icp,
+                 a.stop_gain, a.stop_vel);
+    const int64_t* t_us = a.t_us;
+    const double* lin = a.lin;
+    const double* hu = a.hu;
+    const Py_ssize_t k_len = a.k_len;
 
-    if (!PyArg_ParseTuple(
-            args, "LdddddOOOdndddddddddddd",
-            &cur_t_us, &ego_x, &ego_y, &ego_h, &ego_v, &ego_sa,
-            &times_obj, &linear_obj, &hdgs_obj,
-            &dt, &horizon, &wb, &q_lon, &r_lon, &q0, &q1, &q2, &r_lat,
-            &jp, &crp, &icp, &stop_gain, &stop_vel)) {
-        return nullptr;
-    }
-
-    ScopedBuffer t_buf, lin_buf, h_buf;
-    if (!t_buf.acquire(times_obj) || !lin_buf.acquire(linear_obj) || !h_buf.acquire(hdgs_obj)) {
-        return nullptr;
-    }
-    const Py_ssize_t k_len = t_buf.view.shape[0];
-    if (k_len < 2) {
-        PyErr_SetString(PyExc_ValueError, "trajectory must have at least 2 states");
-        return nullptr;
-    }
-    const auto* t_us = static_cast<const int64_t*>(t_buf.view.buf);
-    const auto* lin = static_cast<const double*>(lin_buf.view.buf);
-    const auto* hu = static_cast<const double*>(h_buf.view.buf);
-
-    const std::span<const int64_t> t_span{t_us, static_cast<size_t>(k_len)};
     double lat_err = 0.0, hdg_err = 0.0;
     {
         const int64_t q_us = static_cast<int64_t>(cur_t_us);
-        if (q_us < t_us[0] || q_us > t_us[k_len - 1]) [[unlikely]] {
-            PyErr_Format(
-                PyExc_AssertionError,
-                "Interpolation time %lld not in trajectory time window! %lld <= %lld <= %lld",
-                static_cast<long long>(q_us),
-                static_cast<long long>(t_us[0]),
-                static_cast<long long>(q_us),
-                static_cast<long long>(t_us[k_len - 1]));
-            return nullptr;
-        }
-        const auto it = std::ranges::lower_bound(t_span, q_us);
-        Py_ssize_t hi = std::distance(t_span.begin(), it);
-        if (hi < 1) hi = 1;
-        else if (hi >= k_len) hi = k_len - 1;
-        const Py_ssize_t lo = hi - 1;
-        const double dt_seg = static_cast<double>(t_us[hi] - t_us[lo]);
-        const double alpha = (dt_seg != 0.0) ? (static_cast<double>(q_us - t_us[lo]) / dt_seg) : 0.0;
-        const double* r_lo = lin + lo * 8;
-        const double* r_hi = lin + hi * 8;
+        const double dt_seg = static_cast<double>(t_us[a.err_hi] - t_us[a.err_lo]);
+        const double alpha = (dt_seg != 0.0) ? (static_cast<double>(q_us - t_us[a.err_lo]) / dt_seg) : 0.0;
+        const double* r_lo = lin + a.err_lo * 8;
+        const double* r_hi = lin + a.err_hi * 8;
         const double x_err = (ego_x - r_lo[1]) - alpha * (r_hi[1] - r_lo[1]);
         const double y_err = (ego_y - r_lo[2]) - alpha * (r_hi[2] - r_lo[2]);
-        const double ref_h0 = principal_value_t(hu[lo] + alpha * (hu[hi] - hu[lo]));
+        const double ref_h0 = principal_value_t(hu[a.err_lo] + alpha * (hu[a.err_hi] - hu[a.err_lo]));
         lat_err = y_err * std::cos(ref_h0) - x_err * std::sin(ref_h0);
         hdg_err = principal_value_t(ego_h - ref_h0);
     }
@@ -1595,7 +1706,7 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
     const int64_t start_us = t_us[0];
     const int64_t end_us = t_us[k_len - 1];
     const int64_t span_us = end_us - start_us;
-    if (!(dt > 0.0) || span_us <= 0) {
+    if (!std::isfinite(dt) || !(dt > 0.0) || span_us <= 0 || dt > 9e12) {
         PyErr_SetString(PyExc_ValueError, "Invalid trajectory time span or discretization_time");
         return nullptr;
     }
@@ -1626,13 +1737,11 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
     vel_h.resize(static_cast<size_t>(horizon));
     curv_h.resize(static_cast<size_t>(horizon));
 
-    const double x_anchor = lin[1];
-    const double y_anchor = lin[2];
     Py_ssize_t cur_lo = 0;
-    bool has_nonfinite_traj = (!std::isfinite(x_anchor) || !std::isfinite(y_anchor));
+    bool has_nonfinite_traj = false;
     for (Py_ssize_t i = 0; i < n_samp; ++i) {
         const int64_t q_us = start_us + static_cast<int64_t>(i) * step_us;
-        ts_s[i] = static_cast<double>(q_us - start_us) * 1e-6;
+        ts_s[i] = static_cast<double>(q_us) / 1e6;
         while (cur_lo + 2 < k_len && t_us[cur_lo + 1] < q_us) {
             ++cur_lo;
         }
@@ -1641,26 +1750,15 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
         const double alpha = (dt_seg != 0.0) ? (static_cast<double>(q_us - t_us[cur_lo]) / dt_seg) : 0.0;
         const double* r_lo = lin + cur_lo * 8;
         const double* r_hi = lin + hi * 8;
-        px[i] = (r_lo[1] - x_anchor) + alpha * (r_hi[1] - r_lo[1]);
-        py[i] = (r_lo[2] - y_anchor) + alpha * (r_hi[2] - r_lo[2]);
+        px[i] = r_lo[1] + alpha * (r_hi[1] - r_lo[1]);
+        py[i] = r_lo[2] + alpha * (r_hi[2] - r_lo[2]);
         ph[i] = principal_value_t(hu[cur_lo] + alpha * (hu[hi] - hu[cur_lo]));
         if (!std::isfinite(px[i]) || !std::isfinite(py[i]) || !std::isfinite(ph[i])) [[unlikely]] {
             has_nonfinite_traj = true;
         }
     }
     if (has_nonfinite_traj) [[unlikely]] {
-        PyObject* np_linalg = PyImport_ImportModule("numpy.linalg");
-        if (np_linalg) {
-            PyObject* exc = PyObject_GetAttrString(np_linalg, "LinAlgError");
-            Py_DECREF(np_linalg);
-            if (exc) {
-                PyErr_SetString(exc, "Array must not contain infs or NaNs");
-                Py_DECREF(exc);
-                return nullptr;
-            }
-        }
-        PyErr_SetString(PyExc_ValueError, "Array must not contain infs or NaNs");
-        return nullptr;
+        return raise_np_linalg_error("Array must not contain infs or NaNs");
     }
     for (Py_ssize_t i = 0; i < m; ++i) {
         dxy[2 * i] = px[i + 1] - px[i];
@@ -1668,18 +1766,22 @@ PyObject* py_lqr_track_step_algo_c(PyObject* /*self*/, PyObject* args) {
         dhdg[i] = principal_value_t(ph[i + 1] - ph[i]);
     }
 
-    solve_vel_accel_exact_dd(dxy.data(), ph.data(), m, dt, jp, vel_fit.data(), nullptr);
-    bool curv_zero = false;
-    solve_curv_rate_exact_dd(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data(), nullptr, &curv_zero);
-    if (curv_zero) [[unlikely]] {
-        PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
-        return nullptr;
+    if (!solve_vel_accel_f64_fast(dxy.data(), ph.data(), m, dt, jp, vel_fit.data())) [[unlikely]] {
+        solve_vel_accel_exact_dd(dxy.data(), ph.data(), m, dt, jp, vel_fit.data(), nullptr);
+    }
+    if (!solve_curv_rate_f64_fast(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data())) [[unlikely]] {
+        bool curv_zero = false;
+        solve_curv_rate_exact_dd(dhdg.data(), vel_fit.data(), m, dt, crp, icp, curv_fit.data(), nullptr, &curv_zero);
+        if (curv_zero) [[unlikely]] {
+            PyErr_SetString(PyExc_ZeroDivisionError, "float division by zero");
+            return nullptr;
+        }
     }
 
     const std::span<const double> ts_span{ts_s.data(), static_cast<size_t>(m)};
     const std::span<const double> vel_span{vel_fit.data(), static_cast<size_t>(m)};
     const std::span<const double> curv_span{curv_fit.data(), static_cast<size_t>(m)};
-    const double cur_t_s = static_cast<double>(static_cast<int64_t>(cur_t_us) - start_us) * 1e-6;
+    const double cur_t_s = static_cast<double>(static_cast<int64_t>(cur_t_us)) * 1e-6;
     const double ref_t = cur_t_s + static_cast<double>(horizon) * dt;
     const double ref_vel = interp_1d_sorted(ts_span, vel_span, ref_t);
 

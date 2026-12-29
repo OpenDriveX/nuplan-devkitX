@@ -4,184 +4,82 @@ import torch
 
 from nuplan.planning.training.modeling.metrics.abstract_training_metric import AbstractTrainingMetric
 from nuplan.planning.training.modeling.types import TargetsType
-from nuplan.planning.training.preprocessing.features.agents_trajectories import AgentsTrajectories
 
 
-class AgentsAverageDisplacementError(AbstractTrainingMetric):
-    """
-    Metric representing the displacement L2 error averaged from all poses of all agents' trajectory.
-    """
+class _AgentsTrajectoryTrainingMetric(AbstractTrainingMetric):
+    """Shared base for agents trajectory metrics with a uniform name/target/batch-stack interface."""
+
+    _default_name: str = ""
+    _attr: str = ""
+    _wrap_angle: bool = False
+
+    def __init__(self, name: str = "") -> None:
+        self._name = name or self._default_name
+
+    def name(self) -> str:
+        """Name of the metric."""
+        return self._name
+
+    def get_list_of_required_target_types(self) -> List[str]:
+        """Implemented. See interface."""
+        return ["agents_trajectory"]
+
+    def compute(self, predictions: TargetsType, targets: TargetsType) -> torch.Tensor:
+        """Computes the metric given the ground truth targets and the model's predictions."""
+        pred_vals = getattr(predictions["agents_trajectory"], self._attr)
+        targ_vals = getattr(targets["agents_trajectory"], self._attr)
+        batch_size = predictions["agents_trajectory"].batch_size
+        if self._wrap_angle:
+            return torch.stack(
+                [
+                    torch.atan2(
+                        torch.sin(err := torch.abs(pred_vals[i] - targ_vals[i])), torch.cos(err)
+                    ).mean()
+                    for i in range(batch_size)
+                ]
+            ).mean()
+        return torch.stack(
+            [torch.linalg.vector_norm(pred_vals[i] - targ_vals[i], dim=-1).mean() for i in range(batch_size)]
+        ).mean()
+
+
+class AgentsAverageDisplacementError(_AgentsTrajectoryTrainingMetric):
+    """Metric representing the displacement L2 error averaged from all poses of all agents' trajectory."""
+
+    _default_name = "agents_avg_displacement_error"
+    _attr = "xy"
 
     def __init__(self, name: str = 'agents_avg_displacement_error') -> None:
-        """
-        Initializes the class.
-
-        :param name: the name of the metric (used in logger)
-        """
-        self._name = name
-
-    def name(self) -> str:
-        """
-        Name of the metric
-        """
-        return self._name
-
-    def get_list_of_required_target_types(self) -> List[str]:
-        """Implemented. See interface."""
-        return ["agents_trajectory"]
-
-    def compute(self, predictions: TargetsType, targets: TargetsType) -> torch.Tensor:
-        """
-        Computes the metric given the ground truth targets and the model's predictions.
-
-        :param predictions: model's predictions
-        :param targets: ground truth targets from the dataset
-        :return: metric scalar tensor
-        """
-        predicted_agents: AgentsTrajectories = predictions["agents_trajectory"]
-        target_agents: AgentsTrajectories = targets["agents_trajectory"]
-        batch_size = predicted_agents.batch_size
-
-        error = torch.stack(
-            [
-                torch.linalg.vector_norm(predicted_agents.xy[sample_idx] - target_agents.xy[sample_idx], dim=-1).mean()
-                for sample_idx in range(batch_size)
-            ]
-        ).mean()
-
-        return error
+        super().__init__(name)
 
 
-class AgentsFinalDisplacementError(AbstractTrainingMetric):
-    """
-    Metric representing the displacement L2 error from the final pose of all agents trajectory.
-    """
+class AgentsFinalDisplacementError(_AgentsTrajectoryTrainingMetric):
+    """Metric representing the displacement L2 error from the final pose of all agents trajectory."""
+
+    _default_name = "agents_final_displacement_error"
+    _attr = "terminal_xy"
 
     def __init__(self, name: str = 'agents_final_displacement_error') -> None:
-        """
-        Initializes the class.
-
-        :param name: the name of the metric (used in logger)
-        """
-        self._name = name
-
-    def name(self) -> str:
-        """
-        Name of the metric
-        """
-        return self._name
-
-    def get_list_of_required_target_types(self) -> List[str]:
-        """Implemented. See interface."""
-        return ["agents_trajectory"]
-
-    def compute(self, predictions: TargetsType, targets: TargetsType) -> torch.Tensor:
-        """
-        Computes the metric given the ground truth targets and the model's predictions.
-
-        :param predictions: model's predictions
-        :param targets: ground truth targets from the dataset
-        :return: metric scalar tensor
-        """
-        predicted_agents: AgentsTrajectories = predictions["agents_trajectory"]
-        target_agents: AgentsTrajectories = targets["agents_trajectory"]
-        batch_size = predicted_agents.batch_size
-
-        error = torch.stack(
-            [
-                torch.linalg.vector_norm(
-                    predicted_agents.terminal_xy[sample_idx] - target_agents.terminal_xy[sample_idx], dim=-1
-                ).mean()
-                for sample_idx in range(batch_size)
-            ]
-        ).mean()
-        return error
+        super().__init__(name)
 
 
-class AgentsAverageHeadingError(AbstractTrainingMetric):
-    """
-    Metric representing the heading L2 error averaged from all poses of all agents trajectory.
-    """
+class AgentsAverageHeadingError(_AgentsTrajectoryTrainingMetric):
+    """Metric representing the heading L2 error averaged from all poses of all agents trajectory."""
+
+    _default_name = "agents_avg_heading_error"
+    _attr = "heading"
+    _wrap_angle = True
 
     def __init__(self, name: str = 'agents_avg_heading_error') -> None:
-        """
-        Initializes the class.
-
-        :param name: the name of the metric (used in logger)
-        """
-        self._name = name
-
-    def name(self) -> str:
-        """
-        Name of the metric
-        """
-        return self._name
-
-    def get_list_of_required_target_types(self) -> List[str]:
-        """Implemented. See interface."""
-        return ["agents_trajectory"]
-
-    def compute(self, predictions: TargetsType, targets: TargetsType) -> torch.Tensor:
-        """
-        Computes the metric given the ground truth targets and the model's predictions.
-
-        :param predictions: model's predictions
-        :param targets: ground truth targets from the dataset
-        :return: metric scalar tensor
-        """
-        predicted_agents: AgentsTrajectories = predictions["agents_trajectory"]
-        target_agents: AgentsTrajectories = targets["agents_trajectory"]
-        batch_size = predicted_agents.batch_size
-
-        errors = []
-        for sample_idx in range(batch_size):
-            error = torch.abs(predicted_agents.heading[sample_idx] - target_agents.heading[sample_idx])
-            error_wrapped = torch.atan2(torch.sin(error), torch.cos(error)).mean()
-            errors.append(error_wrapped)
-        return torch.stack(errors).mean()
+        super().__init__(name)
 
 
-class AgentsFinalHeadingError(AbstractTrainingMetric):
-    """
-    Metric representing the heading L2 error from the final pose of all agents agents.
-    """
+class AgentsFinalHeadingError(_AgentsTrajectoryTrainingMetric):
+    """Metric representing the heading L2 error from the final pose of all agents agents."""
+
+    _default_name = "agents_final_heading_error"
+    _attr = "terminal_heading"
+    _wrap_angle = True
 
     def __init__(self, name: str = 'agents_final_heading_error') -> None:
-        """
-        Initializes the class.
-
-        :param name: the name of the metric (used in logger)
-        """
-        self._name = name
-
-    def name(self) -> str:
-        """
-        Name of the metric
-        """
-        return self._name
-
-    def get_list_of_required_target_types(self) -> List[str]:
-        """Implemented. See interface."""
-        return ["agents_trajectory"]
-
-    def compute(self, predictions: TargetsType, targets: TargetsType) -> torch.Tensor:
-        """
-        Computes the metric given the ground truth targets and the model's predictions.
-
-        :param predictions: model's predictions
-        :param targets: ground truth targets from the dataset
-        :return: metric scalar tensor
-        """
-        predicted_agents: AgentsTrajectories = predictions["agents_trajectory"]
-        target_agents: AgentsTrajectories = targets["agents_trajectory"]
-        batch_size = predicted_agents.batch_size
-
-        errors = []
-        for sample_idx in range(batch_size):
-            error = torch.abs(
-                predicted_agents.terminal_heading[sample_idx] - target_agents.terminal_heading[sample_idx]
-            )
-            error_wrapped = torch.atan2(torch.sin(error), torch.cos(error)).mean()
-            errors.append(error_wrapped)
-
-        return torch.stack(errors).mean()
+        super().__init__(name)

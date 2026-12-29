@@ -3,7 +3,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial.distance import cdist
 from shapely.geometry.base import CAP_STYLE
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
@@ -32,6 +31,27 @@ from nuplan.planning.simulation.occupancy_map.abstract_occupancy_map import Occu
 from nuplan.planning.simulation.occupancy_map.strtree_occupancy_map import STRTreeOccupancyMap
 
 UniqueIDMAgents = Dict[str, IDMAgent]
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "cdist":
+        from scipy.spatial.distance import cdist
+
+        globals()["cdist"] = cdist
+        return cdist
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"cdist"})
 
 
 class IDMAgentManager:
@@ -144,26 +164,41 @@ class IDMAgentManager:
                 speed_limit = agent._route[-1].speed_limit_mps
                 if speed_limit is not None and speed_limit > 0.0:
                     agent._policy._target_velocity = speed_limit
-                pre_cap = getattr(path, "_fast_pre_segs_cap", None)
-                q_hw_ag = agent._fast_half_w
-                if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
-                    if build_pre is not None:
-                        pre_cap = build_pre(path._xy_arr, q_hw_ag)
-                        path._fast_pre_segs_cap = pre_cap
-                        path._fast_pre_segs_hw = q_hw_ag
-                lazy_tag = getattr(agent, "_fast_lazy_tag", None)
-                if lazy_tag is None:
-                    lazy_tag = ("idm_agent", agent)
-                    agent._fast_lazy_tag = lazy_tag
-                item = (
-                    agent_token,
-                    agent,
-                    path._progress_arr,
-                    path._xy_arr,
-                    getattr(path, "_h_raw_arr", path._h_unwrapped_arr),
-                    pre_cap,
-                    lazy_tag,
-                )
+                cached_batch = getattr(agent, "_fast_batch_cache", None)
+                if (
+                    cached_batch is not None
+                    and cached_batch[0] is path
+                    and cached_batch[1] == exact_mode
+                    and cached_batch[2] == agent._fast_half_w
+                ):
+                    item = cached_batch[3]
+                else:
+                    pre_cap = getattr(path, "_fast_pre_segs_cap", None)
+                    q_hw_ag = agent._fast_half_w
+                    if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
+                        if build_pre is not None:
+                            pre_cap = build_pre(path._xy_arr, q_hw_ag)
+                            path._fast_pre_segs_cap = pre_cap
+                            path._fast_pre_segs_hw = q_hw_ag
+                    lazy_tag = getattr(agent, "_fast_lazy_tag", None)
+                    if lazy_tag is None:
+                        lazy_tag = ("idm_agent", agent)
+                        agent._fast_lazy_tag = lazy_tag
+                    h_arr_use = (
+                        getattr(path, "_h_raw_arr", path._h_unwrapped_arr)
+                        if exact_mode
+                        else path._h_unwrapped_arr
+                    )
+                    item = (
+                        agent_token,
+                        agent,
+                        path._progress_arr,
+                        path._xy_arr,
+                        h_arr_use,
+                        pre_cap,
+                        lazy_tag,
+                    )
+                    agent._fast_batch_cache = (path, exact_mode, q_hw_ag, item)
                 if not stop_lines:
                     batch_items.append(item)
                     continue
@@ -286,6 +321,8 @@ class IDMAgentManager:
                             not agent._requires_state_update
                             and agent._full_agent_state is not None
                             and agent._fast_state_exact == exact_mode
+                            and (not exact_mode or not (num_samples and sampling_time))
+                            and (agent._path is None or not agent._full_agent_state._predictions)
                         )
                         else agent.get_agent_with_planned_trajectory(num_samples, sampling_time)
                         for agent in self.agents.values()
@@ -315,6 +352,8 @@ class IDMAgentManager:
         if is_fast_enabled():
             fast_filter_idm_agents_out_of_range(self.agents, self.agent_occupancy, ego_state, radius)
             return
+
+        cdist = _get_lazy_attr("cdist")
 
         agents: npt.NDArray[np.int32] = np.array([agent.to_se2().point.array for agent in self.agents.values()])
         distances = cdist(np.expand_dims(ego_state.center.point.array, axis=0), agents)

@@ -5,9 +5,9 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
-import torchvision
 from numpy import ndarray
 from torch import Tensor
+from torch.utils.data.dataloader import default_collate
 
 from nuplan.planning.script.builders.utils.utils_type import validate_type
 from nuplan.planning.training.preprocessing.features.abstract_model_feature import AbstractModelFeature, FeatureDataType
@@ -44,8 +44,35 @@ class Raster(AbstractModelFeature):
 
     def to_feature_tensor(self) -> AbstractModelFeature:
         """Implemented. See interface."""
-        to_tensor_torchvision = torchvision.transforms.ToTensor()
-        return Raster(data=to_tensor_torchvision(np.asarray(self.data)))
+        # Exact match to torchvision.transforms.ToTensor() for numpy arrays without importing torchvision (~1.6s).
+        # Standard HWC arrays copy on C-contiguity; planar (C, H, W)-backed views from render_raster_raw_c are
+        # already C-contiguous after transpose((2, 0, 1)) and match torchvision's zero-copy .contiguous() fast path.
+        raw = self.data
+        arr = raw if isinstance(raw, np.ndarray) else np.asarray(raw)
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        if arr.ndim == 3:
+            arr_t = arr.transpose((2, 0, 1))
+            if not (arr_t.flags.c_contiguous and arr_t.flags.writeable):
+                arr_t = np.ascontiguousarray(arr_t)
+            t = torch.from_numpy(arr_t)
+        else:
+            if not (arr.flags.c_contiguous and arr.flags.writeable):
+                arr = np.ascontiguousarray(arr)
+            t = torch.from_numpy(arr)
+        if t.dtype == torch.uint8:
+            t = t.to(dtype=torch.get_default_dtype()).div(255)
+        return Raster(data=t)
+
+    @classmethod
+    def collate(cls, batch: List[Raster]) -> Raster:
+        """Zero-copy single-element collate matching default_collate semantics."""
+        if len(batch) == 1:
+            d = batch[0].data
+            if isinstance(d, torch.Tensor):
+                return cls(data=d.unsqueeze(0))
+        serialized = [sample.serialize() for sample in batch]
+        return cls.deserialize(default_collate(serialized))
 
     def to_device(self, device: torch.device) -> Raster:
         """Implemented. See interface."""
@@ -56,7 +83,7 @@ class Raster(AbstractModelFeature):
     @classmethod
     def deserialize(cls, data: Dict[str, Any]) -> Raster:
         """Implemented. See interface."""
-        return Raster(data=data["data"])
+        return cls(data=data["data"])
 
     def unpack(self) -> List[Raster]:
         """Implemented. See interface."""

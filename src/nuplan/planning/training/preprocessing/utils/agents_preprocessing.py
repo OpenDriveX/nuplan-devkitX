@@ -20,83 +20,7 @@ from nuplan.planning.training.preprocessing.features.generic_agents import (
 from nuplan.planning.training.preprocessing.features.trajectory_utils import convert_absolute_to_relative_poses
 
 
-class EgoInternalIndex:
-    """
-    A convenience class for assigning semantic meaning to the tensor indexes
-      in the Ego Trajectory Tensors.
-
-    It is intended to be used like an IntEnum, but supported by TorchScript
-    """
-
-    def __init__(self) -> None:
-        """
-        Init method.
-        """
-        raise ValueError("This class is not to be instantiated.")
-
-    @staticmethod
-    def x() -> int:
-        """
-        The dimension corresponding to the ego x position.
-        :return: index
-        """
-        return 0
-
-    @staticmethod
-    def y() -> int:
-        """
-        The dimension corresponding to the ego y position.
-        :return: index
-        """
-        return 1
-
-    @staticmethod
-    def heading() -> int:
-        """
-        The dimension corresponding to the ego heading.
-        :return: index
-        """
-        return 2
-
-    @staticmethod
-    def vx() -> int:
-        """
-        The dimension corresponding to the ego x velocity.
-        :return: index
-        """
-        return 3
-
-    @staticmethod
-    def vy() -> int:
-        """
-        The dimension corresponding to the ego y velocity.
-        :return: index
-        """
-        return 4
-
-    @staticmethod
-    def ax() -> int:
-        """
-        The dimension corresponding to the ego x acceleration.
-        :return: index
-        """
-        return 5
-
-    @staticmethod
-    def ay() -> int:
-        """
-        The dimension corresponding to the ego y acceleration.
-        :return: index
-        """
-        return 6
-
-    @staticmethod
-    def dim() -> int:
-        """
-        The number of features present in the EgoInternal buffer.
-        :return: number of features.
-        """
-        return 7
+EgoInternalIndex = GenericEgoFeatureIndex
 
 
 class AgentInternalIndex:
@@ -187,76 +111,46 @@ class AgentInternalIndex:
         return 8
 
 
-def _validate_ego_feature_shape(feature: torch.Tensor) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be an EgoFeature.
-    :param feature: The tensor to validate.
-    """
-    # Accept features of the shape [any, EgoFeatureIndex.dim()] or [EgoFeatureIndex.dim()]
-    if len(feature.shape) == 2 and feature.shape[1] == EgoFeatureIndex.dim():
+def _validate_2d_or_1d_shape(
+    feature: torch.Tensor, dim: int, label: str, expected_first_dim: Optional[int] = None
+) -> None:
+    """Validate 1D [dim] or 2D [N, dim] tensor shape."""
+    if len(feature.shape) == 2 and feature.shape[1] == dim and expected_first_dim in (None, 2):
         return
-    if len(feature.shape) == 1 and feature.shape[0] == EgoFeatureIndex.dim():
+    if len(feature.shape) == 1 and feature.shape[0] == dim and expected_first_dim in (None, 1):
         return
+    raise ValueError(f"Improper {label} shape: {feature.shape}.")
 
-    raise ValueError(f"Improper ego feature shape: {feature.shape}.")
+
+def _validate_ego_feature_shape(feature: torch.Tensor) -> None:
+    """Validates the shape of an EgoFeature tensor."""
+    _validate_2d_or_1d_shape(feature, EgoFeatureIndex.dim(), "ego feature")
 
 
 def _validate_agent_feature_shape(feature: torch.Tensor) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be an AgentFeature.
-    :param feature: The tensor to validate.
-    """
+    """Validates the shape of an AgentFeature tensor."""
     if len(feature.shape) != 3 or feature.shape[2] != AgentFeatureIndex.dim():
         raise ValueError(f"Improper agent feature shape: {feature.shape}.")
 
 
 def _validate_generic_ego_feature_shape(feature: torch.Tensor) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be a GenericEgoFeature.
-    :param feature: The tensor to validate.
-    """
-    # Accept features of the shape [any, GenericEgoFeatureIndex.dim()] or [GenericEgoFeatureIndex.dim()]
-    if len(feature.shape) == 2 and feature.shape[1] == GenericEgoFeatureIndex.dim():
-        return
-    if len(feature.shape) == 1 and feature.shape[0] == GenericEgoFeatureIndex.dim():
-        return
-
-    raise ValueError(f"Improper ego feature shape: {feature.shape}.")
+    """Validates the shape of a GenericEgoFeature tensor."""
+    _validate_2d_or_1d_shape(feature, GenericEgoFeatureIndex.dim(), "ego feature")
 
 
 def _validate_generic_agent_feature_shape(feature: torch.Tensor) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be a GenericAgentFeature.
-    :param feature: The tensor to validate.
-    """
+    """Validates the shape of a GenericAgentFeature tensor."""
     if len(feature.shape) != 3 or feature.shape[2] != GenericAgentFeatureIndex.dim():
         raise ValueError(f"Improper agent feature shape: {feature.shape}.")
 
 
 def _validate_ego_internal_shape(feature: torch.Tensor, expected_first_dim: Optional[int] = None) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be an EgoInternal.
-    :param feature: The tensor to validate.
-    :param expected_first_dim: If None, accept either [N, EgoInternalIndex.dim()] or [EgoInternalIndex.dim()]
-                                If 1, only accept [EgoInternalIndex.dim()]
-                                If 2, only accept [N, EgoInternalIndex.dim()]
-    """
-    # Accept features of the shape [any, EgoFeatureIndex.dim()] or [EgoFeatureIndex.dim()]
-    if len(feature.shape) == 2 and feature.shape[1] == EgoInternalIndex.dim():
-        if expected_first_dim is None or expected_first_dim == 2:
-            return
-    if len(feature.shape) == 1 and feature.shape[0] == EgoInternalIndex.dim():
-        if expected_first_dim is None or expected_first_dim == 1:
-            return
-
-    raise ValueError(f"Improper ego internal shape: {feature.shape}")
+    """Validates the shape of an EgoInternal tensor."""
+    _validate_2d_or_1d_shape(feature, EgoInternalIndex.dim(), "ego internal", expected_first_dim)
 
 
 def _validate_agent_internal_shape(feature: torch.Tensor) -> None:
-    """
-    Validates the shape of the provided tensor if it's expected to be an AgentInternal.
-    :param feature: the tensor to validate.
-    """
+    """Validates the shape of an AgentInternal tensor."""
     if len(feature.shape) != 2 or feature.shape[1] != AgentInternalIndex.dim():
         raise ValueError(f"Improper agent internal shape: {feature.shape}")
 
@@ -382,45 +276,20 @@ def extract_and_pad_agent_velocities(
     )
 
 
+def _build_ego_pose_features(ego_trajectory: List[EgoState], attr: str, reverse: bool = False) -> FeatureDataType:
+    """Convert global ego poses (rear_axle or center) into relative trajectory coordinates."""
+    anchor = getattr(ego_trajectory[-1 if reverse else 0], attr)
+    return convert_absolute_to_relative_poses(anchor, [getattr(s, attr) for s in ego_trajectory])
+
+
 def build_ego_features(ego_trajectory: List[EgoState], reverse: bool = False) -> FeatureDataType:
-    """
-    Build agent features from the ego and agents trajectory
-    :param ego_trajectory: ego trajectory comprising of EgoState [num_frames]
-    :param reverse: if True, the last element in the list will be considered as the present ego state
-    :return: ego_features: <np.ndarray: num_frames, 3>
-                         The num_frames includes both present and past/future frames.
-                         The last dimension is the ego pose (x, y, heading) at time t.
-    """
-    if reverse:
-        anchor_ego_state = ego_trajectory[-1]
-    else:
-        anchor_ego_state = ego_trajectory[0]
-
-    ego_poses = [ego_state.rear_axle for ego_state in ego_trajectory]
-    ego_relative_poses = convert_absolute_to_relative_poses(anchor_ego_state.rear_axle, ego_poses)
-
-    return ego_relative_poses
+    """Build agent features from ego rear_axle trajectory."""
+    return _build_ego_pose_features(ego_trajectory, "rear_axle", reverse)
 
 
 def build_ego_center_features(ego_trajectory: List[EgoState], reverse: bool = False) -> FeatureDataType:
-    """
-    Build agent features from the ego and agents trajectory, using center of ego OrientedBox as reference points.
-    :param ego_trajectory: ego trajectory comprising of EgoState [num_frames]
-    :param reverse: if True, the last element in the list will be considered as the present ego state
-    :return: ego_features
-             ego_features: <np.ndarray: num_frames, 3>
-                         The num_frames includes both present and past/future frames.
-                         The last dimension is the ego pose (x, y, heading) at time t.
-    """
-    if reverse:
-        anchor_ego_state = ego_trajectory[-1]
-    else:
-        anchor_ego_state = ego_trajectory[0]
-
-    ego_poses = [ego_state.center for ego_state in ego_trajectory]
-    ego_relative_poses = convert_absolute_to_relative_poses(anchor_ego_state.center, ego_poses)
-
-    return ego_relative_poses
+    """Build agent features from ego center trajectory."""
+    return _build_ego_pose_features(ego_trajectory, "center", reverse)
 
 
 def filter_agents(
@@ -622,76 +491,21 @@ def build_generic_ego_features_from_tensor(ego_trajectory: torch.Tensor, reverse
     :return: Tensor complying with the GenericEgoFeatureIndex schema.
     """
     _validate_ego_internal_shape(ego_trajectory, expected_first_dim=2)
-
-    if reverse:
-        anchor_ego_pose = (
-            ego_trajectory[
-                ego_trajectory.shape[0] - 1, [EgoInternalIndex.x(), EgoInternalIndex.y(), EgoInternalIndex.heading()]
-            ]
-            .squeeze()
-            .double()
-        )
-        anchor_ego_velocity = (
-            ego_trajectory[
-                ego_trajectory.shape[0] - 1, [EgoInternalIndex.vx(), EgoInternalIndex.vy(), EgoInternalIndex.heading()]
-            ]
-            .squeeze()
-            .double()
-        )
-        anchor_ego_acceleration = (
-            ego_trajectory[
-                ego_trajectory.shape[0] - 1, [EgoInternalIndex.ax(), EgoInternalIndex.ay(), EgoInternalIndex.heading()]
-            ]
-            .squeeze()
-            .double()
-        )
-    else:
-        anchor_ego_pose = (
-            ego_trajectory[0, [EgoInternalIndex.x(), EgoInternalIndex.y(), EgoInternalIndex.heading()]]
-            .squeeze()
-            .double()
-        )
-        anchor_ego_velocity = (
-            ego_trajectory[0, [EgoInternalIndex.vx(), EgoInternalIndex.vy(), EgoInternalIndex.heading()]]
-            .squeeze()
-            .double()
-        )
-        anchor_ego_acceleration = (
-            ego_trajectory[0, [EgoInternalIndex.ax(), EgoInternalIndex.ay(), EgoInternalIndex.heading()]]
-            .squeeze()
-            .double()
-        )
-
-    global_ego_poses = ego_trajectory[
-        :, [EgoInternalIndex.x(), EgoInternalIndex.y(), EgoInternalIndex.heading()]
-    ].double()
-    global_ego_velocities = ego_trajectory[
-        :, [EgoInternalIndex.vx(), EgoInternalIndex.vy(), EgoInternalIndex.heading()]
-    ].double()
-    global_ego_accelerations = ego_trajectory[
-        :, [EgoInternalIndex.ax(), EgoInternalIndex.ay(), EgoInternalIndex.heading()]
-    ].double()
-
-    local_ego_poses = global_state_se2_tensor_to_local(global_ego_poses, anchor_ego_pose, precision=torch.float64)
-    local_ego_velocities = global_state_se2_tensor_to_local(
-        global_ego_velocities, anchor_ego_velocity, precision=torch.float64
-    )
-    local_ego_accelerations = global_state_se2_tensor_to_local(
-        global_ego_accelerations, anchor_ego_acceleration, precision=torch.float64
-    )
-
-    # Minor optimization. The indices in GenericEgoFeatureIndex and EgoInternalIndex are the same.
-    local_ego_trajectory: torch.Tensor = torch.empty(
-        ego_trajectory.size(), dtype=torch.float32, device=ego_trajectory.device
-    )
-    local_ego_trajectory[:, EgoInternalIndex.x()] = local_ego_poses[:, 0].float()
-    local_ego_trajectory[:, EgoInternalIndex.y()] = local_ego_poses[:, 1].float()
-    local_ego_trajectory[:, EgoInternalIndex.heading()] = local_ego_poses[:, 2].float()
-    local_ego_trajectory[:, EgoInternalIndex.vx()] = local_ego_velocities[:, 0].float()
-    local_ego_trajectory[:, EgoInternalIndex.vy()] = local_ego_velocities[:, 1].float()
-    local_ego_trajectory[:, EgoInternalIndex.ax()] = local_ego_accelerations[:, 0].float()
-    local_ego_trajectory[:, EgoInternalIndex.ay()] = local_ego_accelerations[:, 1].float()
-
+    anchor_row = ego_trajectory.shape[0] - 1 if reverse else 0
+    local_ego_trajectory = torch.empty(ego_trajectory.size(), dtype=torch.float32, device=ego_trajectory.device)
+    h_idx = EgoInternalIndex.heading()
+    for x_idx, y_idx, with_heading in (
+        (EgoInternalIndex.x(), EgoInternalIndex.y(), True),
+        (EgoInternalIndex.vx(), EgoInternalIndex.vy(), False),
+        (EgoInternalIndex.ax(), EgoInternalIndex.ay(), False),
+    ):
+        cols = [x_idx, y_idx, h_idx]
+        anchor = ego_trajectory[anchor_row, cols].squeeze().double()
+        local_vals = global_state_se2_tensor_to_local(ego_trajectory[:, cols].double(), anchor, precision=torch.float64)
+        local_ego_trajectory[:, x_idx] = local_vals[:, 0].float()
+        local_ego_trajectory[:, y_idx] = local_vals[:, 1].float()
+        if with_heading:
+            local_ego_trajectory[:, h_idx] = local_vals[:, 2].float()
     return local_ego_trajectory
 
 

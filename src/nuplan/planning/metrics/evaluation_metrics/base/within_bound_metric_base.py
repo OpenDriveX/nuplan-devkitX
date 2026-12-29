@@ -22,7 +22,17 @@ from nuplan.planning.simulation.history.simulation_history import SimulationHist
 class WithinBoundMetricBase(MetricBase):
     """Base class for evaluation of within_bound metrics."""
 
-    def __init__(self, name: str, category: str) -> None:
+    _statistic_unit_name: str = ""
+    _extract_function: Any = None
+    _extract_function_params: Dict[str, Any] = {}
+
+    def __init__(
+        self,
+        name: str,
+        category: str,
+        min_within_bound_threshold: Optional[float] = None,
+        max_within_bound_threshold: Optional[float] = None,
+    ) -> None:
         """
         Initializes the WithinBoundMetricBase class
         :param name: Metric name
@@ -30,6 +40,8 @@ class WithinBoundMetricBase(MetricBase):
         """
         super().__init__(name=name, category=category)
         self.within_bound_status: Optional[bool] = False
+        self._min_within_bound_threshold = min_within_bound_threshold
+        self._max_within_bound_threshold = max_within_bound_threshold
 
     @staticmethod
     def _compute_within_bound_metric_score(within_bound_status: bool) -> float:
@@ -216,11 +228,16 @@ class WithinBoundMetricBase(MetricBase):
         return results
 
     def compute(self, history: SimulationHistory, scenario: AbstractScenario) -> List[MetricStatistics]:
-        """
-        Returns the estimated metric
-        :param history: History from a simulation engine
-        :param scenario: Scenario running this metric
-        :return: the estimated metric.
-        """
-        # Subclasses should implement this
-        raise NotImplementedError
+        """Returns the estimated metric."""
+        extract_fn = getattr(type(self), "_extract_function", None)
+        if extract_fn is None:
+            raise NotImplementedError
+        return self._compute_statistics(
+            history=history,
+            scenario=scenario,
+            statistic_unit_name=self._statistic_unit_name,
+            extract_function=extract_fn,
+            extract_function_params=self._extract_function_params,
+            min_within_bound_threshold=self._min_within_bound_threshold,
+            max_within_bound_threshold=self._max_within_bound_threshold,
+        )

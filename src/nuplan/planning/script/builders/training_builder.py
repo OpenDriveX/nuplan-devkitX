@@ -2,19 +2,15 @@ import logging
 from pathlib import Path
 from typing import cast
 
-import torch
 from omegaconf import DictConfig, OmegaConf
 
-from nuplan.planning.training.modeling import torch_trainer as pl
-
-from nuplan.planning.script.builders.data_augmentation_builder import build_agent_augmentor
 from nuplan.planning.script.builders.objectives_builder import build_objectives
 from nuplan.planning.script.builders.scenario_builder import build_scenarios
 from nuplan.planning.script.builders.splitter_builder import build_splitter
 from nuplan.planning.script.builders.training_callback_builder import build_callbacks
 from nuplan.planning.script.builders.training_metrics_builder import build_training_metrics
 from nuplan.planning.script.builders.utils.utils_checkpoint import extract_last_checkpoint_from_experiment
-from nuplan.planning.training.data_loader.datamodule import DataModule
+from nuplan.planning.training.modeling import torch_trainer as pl
 from nuplan.planning.training.modeling.lightning_module_wrapper import LightningModuleWrapper
 from nuplan.planning.training.modeling.torch_module_wrapper import TorchModuleWrapper
 from nuplan.planning.training.preprocessing.feature_preprocessor import FeaturePreprocessor
@@ -49,12 +45,19 @@ def build_lightning_datamodule(
     )
 
     # Create data augmentation
-    augmentors = build_agent_augmentor(cfg.data_augmentation) if 'data_augmentation' in cfg else None
+    if 'data_augmentation' in cfg:
+        from nuplan.planning.script.builders.data_augmentation_builder import build_agent_augmentor
+
+        augmentors = build_agent_augmentor(cfg.data_augmentation)
+    else:
+        augmentors = None
 
     # Build dataset scenarios
     scenarios = build_scenarios(cfg, worker, model)
 
     # Create datamodule
+    from nuplan.planning.training.data_loader.datamodule import DataModule
+
     datamodule: pl.LightningDataModule = DataModule(
         feature_preprocessor=feature_preprocessor,
         splitter=splitter,
@@ -107,12 +110,17 @@ def build_trainer(cfg: DictConfig) -> pl.Trainer:
 
     callbacks = build_callbacks(cfg)
 
+    use_accelerate = bool(params.get("use_accelerate", False))
     plugins = [
-        pl.plugins.DDPPlugin(find_unused_parameters=False, num_nodes=params.num_nodes),
+        pl.plugins.DDPPlugin(
+            find_unused_parameters=False,
+            num_nodes=params.num_nodes,
+            use_accelerate=use_accelerate,
+        ),
     ]
 
     loggers = [
-        pl.loggers.TensorBoardLogger(
+        pl.loggers.TrackioLogger(
             save_dir=cfg.group,
             name=cfg.experiment,
             log_graph=False,
@@ -140,7 +148,7 @@ def build_trainer(cfg: DictConfig) -> pl.Trainer:
             raise ValueError('Resume Training is enabled but no checkpoint was found!')
 
         params.resume_from_checkpoint = str(last_checkpoint)
-        latest_epoch = torch.load(last_checkpoint, weights_only=False)['epoch']
+        latest_epoch = pl.peek_checkpoint_epoch(last_checkpoint)
         params.max_epochs += latest_epoch
         logger.info(f'Resuming at epoch {latest_epoch} from checkpoint {last_checkpoint}')
 

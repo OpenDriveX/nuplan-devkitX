@@ -22,7 +22,12 @@ def is_target_type(cfg: DictConfig, target_type: Union[Type[Any], Callable[..., 
     :param target_type: Type or callable to check against.
     :return: Whether cfg._target_ matches the target_type.
     """
-    return bool(_locate(cfg._target_) == target_type)
+    target_str = cfg._target_
+    expected_mod = getattr(target_type, "__module__", None)
+    expected_qual = getattr(target_type, "__qualname__", None)
+    if expected_mod and expected_qual and target_str == f"{expected_mod}.{expected_qual}":
+        return True
+    return bool(_locate(target_str) == target_type)
 
 
 def validate_type(instantiated_class: Any, desired_type: Type[Any]) -> None:

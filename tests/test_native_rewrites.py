@@ -1019,3 +1019,169 @@ def test_pytorch_216_audit_optimizations_if_torch_available(tmp_path: Path) -> N
         assert seen_inference == [True]
     finally:
         torch.set_grad_enabled(prev_grad)
+
+
+def test_abstract_augmentor_and_scheduler_updates_private_augment_prob() -> None:
+    """AbstractAugmentor cannot be instantiated directly, and StepwiseAugmentationProbabilityScheduler updates _augment_prob."""
+    import importlib.util
+    import types
+    from contextlib import nullcontext
+
+    patches: Dict[str, Any] = {}
+    if importlib.util.find_spec("torch") is None:
+        for mod_name in ("torch", "torch.nn", "torch.utils", "torch.utils.data", "torch.utils.data.dataloader"):
+            mod = types.ModuleType(mod_name)
+            mod.__path__ = []  # type: ignore[attr-defined]
+            patches[mod_name] = mod
+        patches["torch"].Tensor = object
+        patches["torch"].device = object
+        patches["torch"].nn = patches["torch.nn"]
+        patches["torch.nn"].Module = object
+        patches["torch"].utils = patches["torch.utils"]
+        patches["torch.utils"].data = patches["torch.utils.data"]
+        patches["torch.utils.data"].dataloader = patches["torch.utils.data.dataloader"]
+        patches["torch.utils.data.dataloader"].default_collate = lambda x: x
+    if importlib.util.find_spec("casadi") is None:
+        fake_casadi = types.ModuleType("casadi")
+        for sym in ("DM", "Opti", "OptiSol", "cos", "diff", "sin", "sumsqr", "vertcat"):
+            setattr(fake_casadi, sym, object)
+        patches["casadi"] = fake_casadi
+
+    before_mods = set(sys.modules)
+    try:
+        with patch.dict(sys.modules, patches) if patches else nullcontext():
+            from nuplan.planning.training.callbacks.stepwise_augmentation_scheduler import (
+                StepwiseAugmentationProbabilityScheduler,
+            )
+            from nuplan.planning.training.data_augmentation.abstract_data_augmentation import AbstractAugmentor
+            from nuplan.planning.training.data_augmentation.agent_dropout_augmentation import AgentDropoutAugmentor
+            from nuplan.planning.training.data_augmentation.gaussian_smooth_agent_augmentation import (
+                GaussianSmoothAgentAugmentor,
+            )
+
+            with pytest.raises(TypeError):
+                AbstractAugmentor()  # type: ignore[abstract]
+
+            sched = StepwiseAugmentationProbabilityScheduler(
+                max_augment_prob=0.8,
+                pct_time_increasing=1.0,
+                scheduling_strategy="linear",
+            )
+            for aug in (
+                AgentDropoutAugmentor(augment_prob=0.2, dropout_rate=0.5),
+                GaussianSmoothAgentAugmentor(
+                    mean=[0.0, 0.0, 0.0],
+                    std=[0.1, 0.1, 0.1],
+                    low=[-0.1, -0.1, -0.1],
+                    high=[0.1, 0.1, 0.1],
+                    sigma=1.0,
+                    augment_prob=0.2,
+                ),
+            ):
+                sched._scale_augmentor(aug, cur_step=5, total_steps=10)
+                assert aug._augment_prob == pytest.approx(0.5)
+                assert not hasattr(aug, "augment_prob")
+                assert aug.augmentation_probability.param_name == "_augment_prob"
+                assert aug.augmentation_probability.param == pytest.approx(0.5)
+    finally:
+        if patches:
+            for mod_name in list(sys.modules):
+                if mod_name not in before_mods and (
+                    mod_name.startswith("nuplan.planning.training.") or mod_name in patches
+                ):
+                    sys.modules.pop(mod_name, None)
+
+
+def test_kinematic_bicycle_algo_exact_preserves_exact_rear_axle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under algo_exact, KinematicBicycleModel.propagate_state and C++ kernel record exact next_x/next_y in _exact_rear_axle."""
+    import math
+
+    from nuplan._fast.config import math_mode
+    from nuplan.common.actor_state.car_footprint import CarFootprint
+    from nuplan.common.actor_state.dynamic_car_state import DynamicCarState
+    from nuplan.common.actor_state.ego_state import EgoState
+    from nuplan.common.actor_state.state_representation import StateSE2, StateVector2D, TimeDuration, TimePoint
+    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+    from nuplan.planning.simulation.controller.motion_model.kinematic_bicycle import KinematicBicycleModel
+
+    vp = get_pacifica_parameters()
+    r = float(vp.rear_axle_to_center)
+    wb = float(vp.wheel_base)
+    dt = 0.1
+    ra_x, ra_y, h = 0.1, 0.2, 0.3
+    vx, accel, sa = 1.23, 0.5, 0.04
+    ideal_ax, ideal_sr = 1.2, 0.15
+
+    ego0 = EgoState.build_from_rear_axle(
+        rear_axle_pose=StateSE2(ra_x, ra_y, h),
+        rear_axle_velocity_2d=StateVector2D(vx, 0.0),
+        rear_axle_acceleration_2d=StateVector2D(accel, 0.0),
+        tire_steering_angle=sa,
+        time_point=TimePoint(1_000_000),
+        vehicle_parameters=vp,
+    )
+    cmd = DynamicCarState.build_from_rear_axle(
+        rear_axle_to_center_dist=r,
+        rear_axle_velocity_2d=ego0.dynamic_car_state.rear_axle_velocity_2d,
+        rear_axle_acceleration_2d=StateVector2D(ideal_ax, 0.0),
+        tire_steering_rate=ideal_sr,
+    )
+
+    model = KinematicBicycleModel(vp)
+
+    with math_mode("algo_exact"):
+        # Reference algo_exact Euler step matching kinematic_bicycle_step_algo_raw (starts from ego0.rear_axle)
+        ra0 = ego0.rear_axle
+        yaw_dot = vx * math.tan(sa) / wb
+        yd_c, yd_s = math.cos(yaw_dot), math.sin(yaw_dot)
+        x_dot = (vx * math.cos(ra0.heading) + r * yd_c) + (-r) * yd_c
+        y_dot = (vx * math.sin(ra0.heading) + r * yd_s) + (-r) * yd_s
+        next_x = float(ra0.x + x_dot * dt)
+        next_y = float(ra0.y + y_dot * dt)
+        next_h = (ra0.heading + yaw_dot * dt + math.pi) % (2.0 * math.pi) - math.pi
+        ch = math.cos(next_h)
+        rt_x = (next_x + r * ch) + (-r) * ch
+        assert rt_x != next_x, "Test coordinate must distinguish exact next_x from (+r)/(-r) round-trip"
+
+        def _assert_exact_ra(nxt: EgoState) -> None:
+            exact_ra = nxt.car_footprint.__dict__.get("_exact_rear_axle")
+            assert exact_ra is not None
+            assert exact_ra.x == next_x
+            assert exact_ra.y == next_y
+            assert exact_ra.heading == pytest.approx(next_h, abs=1e-15)
+            assert nxt.car_footprint.rear_axle.x == rt_x
+            assert exact_ra.x != nxt.car_footprint.rear_axle.x
+            with math_mode("math_exact"):
+                assert nxt.rear_axle.x == next_x
+                assert nxt.rear_axle.y == next_y
+
+        monkeypatch.setenv("NUPLAN_FAST", "1")
+        monkeypatch.setenv("NUPLAN_FAST_CPP", "1")
+        _assert_exact_ra(model.propagate_state(ego0, cmd, TimeDuration.from_s(dt)))
+
+        cpp = get_fast_sim_cpp()
+        if cpp is not None and hasattr(cpp, "kinematic_bicycle_propagate_algo_c"):
+            nxt_cpp = cpp.kinematic_bicycle_propagate_algo_c(
+                dt,
+                1_100_000,
+                float(ra0.x),
+                float(ra0.y),
+                float(ra0.heading),
+                vx,
+                accel,
+                sa,
+                float(ego0._dynamic_car_state._angular_velocity),
+                ideal_ax,
+                ideal_sr,
+                float(model._accel_time_constant),
+                float(model._steering_angle_time_constant),
+                float(model._max_steering_angle),
+                wb,
+                r,
+                vp,
+                (EgoState, CarFootprint, DynamicCarState, StateSE2, StateVector2D, TimePoint),
+            )
+            _assert_exact_ra(nxt_cpp)
+
+        monkeypatch.setenv("NUPLAN_FAST_CPP", "0")
+        _assert_exact_ra(model.propagate_state(ego0, cmd, TimeDuration.from_s(dt)))

@@ -72,7 +72,69 @@ _PATCH_STATUS: Dict[str, Dict[str, Any]] = {
     "omegaconf_fast_paths": {"patched": False, "reason": "not_initialized", "version": ""},
     "hydra_locate": {"patched": False, "reason": "not_initialized", "version": ""},
     "hydra_instantiate": {"patched": False, "reason": "not_initialized", "version": ""},
+    "hydra_run_prefetch": {"patched": False, "reason": "not_initialized", "version": ""},
 }
+
+_YAML_LOAD_BOOL_SET = frozenset(
+    (
+        "yes",
+        "Yes",
+        "YES",
+        "no",
+        "No",
+        "NO",
+        "true",
+        "True",
+        "TRUE",
+        "false",
+        "False",
+        "FALSE",
+        "on",
+        "On",
+        "ON",
+        "off",
+        "Off",
+        "OFF",
+    )
+)
+_YAML_LOAD_NULL_SET = frozenset(("~", "null", "Null", "NULL", ""))
+_YAML_BOOL_NULL_FIRST = frozenset("FNOTYfnoty~")
+_YAML_NUM_FIRST = frozenset("0123456789+-.")
+_YAML_SYM_FIRST = frozenset("!&*<=")
+_YAML_DUMP_NUM_FIRST = frozenset("0123456789+-.iInN \t\n\r\f\v")
+_YAML_FLOAT_WORD_SET = frozenset(("inf", "infinity", "nan"))
+_OMEGACONF_FLOAT_RE = re.compile(
+    r"""^(?:
+     [-+]?[0-9]+(?:_[0-9]+)*\.[0-9_]*(?:[eE][-+]?[0-9]+)?
+    |[-+]?[0-9]+(?:_[0-9]+)*(?:[eE][-+]?[0-9]+)
+    |\.[0-9]+(?:_[0-9]+)*(?:[eE][-+][0-9]+)?
+    |[-+]?[0-9]+(?:_[0-9]+)*(?::[0-5]?[0-9])+\.[0-9_]*
+    |[-+]?\.(?:inf|Inf|INF)
+    |\.(?:nan|NaN|NAN))\Z""",
+    re.X,
+)
+_PYYAML_FLOAT_RE = re.compile(
+    r"""^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?
+    |\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?
+    |[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*
+    |[-+]?\.(?:inf|Inf|INF)
+    |\.(?:nan|NaN|NAN))\Z""",
+    re.X,
+)
+_YAML_INT_RE = re.compile(
+    r"""^(?:[-+]?0b[0-1_]+
+    |[-+]?0[0-7_]+
+    |[-+]?(?:0|[1-9][0-9_]*)
+    |[-+]?0x[0-9a-fA-F_]+
+    |[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+)\Z""",
+    re.X,
+)
+_FAST_PLAIN_YAML_STR_RE = re.compile(
+    r"^(?:[A-Za-z_/][A-Za-z0-9_.\-/]+"
+    r"|(?:[1-9]|0(?![xXbB]))[0-9_.\-/bBeEtTxXzZ]*"
+    r"[acdfghijklmnpqrsuvwyzACDFGHIJKLMNPQRSUVWYZ][A-Za-z0-9_.\-/]*)\Z"
+)
+_YAML_SENTINEL_ABORT = object()
 
 
 def get_fast_yaml_patch_status() -> Dict[str, Dict[str, Any]]:
@@ -368,6 +430,44 @@ def _check_hydra_instantiate_compat(
     return True, "ok"
 
 
+def _check_hydra_run_prefetch_compat(
+    hydra_pkg: Any, hydra_mod: Any, oc_pkg: Any = None
+) -> Tuple[bool, str]:
+    """Verify Hydra (and companion OmegaConf) version and Hydra.get_mode/run/compose_config signatures."""
+    ver = getattr(hydra_pkg, "__version__", "")
+    ok, reason = _version_in_range(ver, _HYDRA_MIN_VERSION, _HYDRA_MAX_EXCLUSIVE)
+    if not ok:
+        return False, f"hydra {reason}"
+    if oc_pkg is not None:
+        oc_ver = getattr(oc_pkg, "__version__", "")
+        ok_oc, oc_reason = _version_in_range(oc_ver, _OMEGACONF_MIN_VERSION, _OMEGACONF_MAX_EXCLUSIVE)
+        if not ok_oc:
+            return False, f"omegaconf {oc_reason}"
+    hydra_cls = getattr(hydra_mod, "Hydra", None)
+    if not isinstance(hydra_cls, type):
+        return False, "hydra._internal.hydra.Hydra class missing"
+    checks = (
+        (getattr(hydra_cls, "get_mode", None), "Hydra.get_mode", 3, 3, ()),
+        (getattr(hydra_cls, "run", None), "Hydra.run", 4, 5, ("with_log_configuration",)),
+        (
+            getattr(hydra_cls, "compose_config", None),
+            "Hydra.compose_config",
+            4,
+            7,
+            ("run_mode", "with_log_configuration", "from_shell", "validate_sweep_overrides"),
+        ),
+        (getattr(hydra_cls, "_print_debug_info", None), "Hydra._print_debug_info", 3, 4, ()),
+        (getattr(hydra_mod, "configure_log", None), "hydra._internal.hydra.configure_log", 1, 2, ()),
+    )
+    for fn, label, min_pos, max_pos, req_kw in checks:
+        ok_sig, sig_reason = _check_callable_positional_arity(
+            fn, label, min_positional=min_pos, max_positional=max_pos, required_kw_names=req_kw
+        )
+        if not ok_sig:
+            return False, sig_reason
+    return True, "ok"
+
+
 def fast_yaml_safe_load(stream: Union[str, bytes, TextIO, BinaryIO]) -> Any:
     """Load YAML using libyaml's C-accelerated ``CSafeLoader`` when available."""
     return yaml.load(stream, Loader=CSafeLoader)
@@ -379,11 +479,62 @@ def get_fast_omegaconf_yaml_loader() -> Any:
     if _CACHED_OMEGACONF_LOADER is not None:
         return _CACHED_OMEGACONF_LOADER
 
+    scalar_node_cls = yaml.ScalarNode
+    seq_node_cls = yaml.SequenceNode
+    map_node_cls = yaml.MappingNode
+    default_scalar_tag = yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG
+    default_seq_tag = yaml.resolver.BaseResolver.DEFAULT_SEQUENCE_TAG
+    default_map_tag = yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
+    float_match = _OMEGACONF_FLOAT_RE.match
+    pyyaml_float_match = _PYYAML_FLOAT_RE.match
+    int_match = _YAML_INT_RE.match
+
     class _FastOmegaConfLoader(CSafeLoader):  # type: ignore[misc,valid-type]
+        def resolve(self, kind: Any, value: Any, implicit: Any) -> Any:
+            if self.yaml_path_resolvers:
+                return super().resolve(kind, value, implicit)
+            if kind is scalar_node_cls:
+                if implicit[0]:
+                    if not value:
+                        return "tag:yaml.org,2002:null"
+                    c0 = value[0]
+                    if c0 in _YAML_NUM_FIRST:
+                        dot = value.find(".")
+                        if dot != -1:
+                            if value.find(".", dot + 1) != -1:
+                                return default_scalar_tag
+                            if float_match(value) is not None or pyyaml_float_match(value) is not None:
+                                return "tag:yaml.org,2002:float"
+                            return default_scalar_tag
+                        if ("e" in value or "E" in value) and float_match(value) is not None:
+                            return "tag:yaml.org,2002:float"
+                        if int_match(value) is not None:
+                            return "tag:yaml.org,2002:int"
+                        return default_scalar_tag
+                    if c0 in _YAML_BOOL_NULL_FIRST:
+                        if value in _YAML_LOAD_BOOL_SET:
+                            return "tag:yaml.org,2002:bool"
+                        if value in _YAML_LOAD_NULL_SET:
+                            return "tag:yaml.org,2002:null"
+                        return default_scalar_tag
+                    if c0 in _YAML_SYM_FIRST:
+                        if value in ("!", "&", "*"):
+                            return "tag:yaml.org,2002:yaml"
+                        if value == "<<":
+                            return "tag:yaml.org,2002:merge"
+                        if value == "=":
+                            return "tag:yaml.org,2002:value"
+                return default_scalar_tag
+            if kind is seq_node_cls:
+                return default_seq_tag
+            if kind is map_node_cls:
+                return default_map_tag
+            return super().resolve(kind, value, implicit)
+
         def construct_mapping(self, node: yaml.Node, deep: bool = False) -> Any:
             keys = set()
             for key_node, _ in node.value:
-                if key_node.tag != yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG:
+                if key_node.tag != default_scalar_tag:
                     continue
                 if key_node.value in keys:
                     raise yaml.constructor.ConstructorError(
@@ -400,16 +551,7 @@ def get_fast_omegaconf_yaml_loader() -> Any:
     }
     _FastOmegaConfLoader.add_implicit_resolver(
         "tag:yaml.org,2002:float",
-        re.compile(
-            """^(?:
-         [-+]?[0-9]+(?:_[0-9]+)*\\.[0-9_]*(?:[eE][-+]?[0-9]+)?
-        |[-+]?[0-9]+(?:_[0-9]+)*(?:[eE][-+]?[0-9]+)
-        |\\.[0-9]+(?:_[0-9]+)*(?:[eE][-+][0-9]+)?
-        |[-+]?[0-9]+(?:_[0-9]+)*(?::[0-5]?[0-9])+\\.[0-9_]*
-        |[-+]?\\.(?:inf|Inf|INF)
-        |\\.(?:nan|NaN|NAN))$""",
-            re.X,
-        ),
+        _OMEGACONF_FLOAT_RE,
         list("-+0123456789."),
     )
     _FastOmegaConfLoader.yaml_implicit_resolvers = {
@@ -464,60 +606,87 @@ def _patch_omegaconf_fast_paths() -> bool:
     orig_list_deepcopy = ListConfig.__deepcopy__
     orig_re_parent = Box._re_parent
 
-    def _make_plain_any_nodes(items: Any, parent: Any) -> Optional[List[Any]]:
+    # Optional C++20 C-API accelerators for large plain-scalar AnyNode lists (safe pure-Python fallback).
+    _c_make_nodes: Any = None
+    _c_clone_nodes: Any = None
+    _c_re_parent: Any = None
+    _c_extract_nodes: Any = None
+    _c_is_plain_list: Any = None
+    if os.environ.get("NUPLAN_FAST_CPP", "1") != "0":
+        try:
+            from nuplan._fast import _fast_sim_cpp as _oc_cpp  # type: ignore[attr-defined]
+
+            _c_make_nodes = getattr(_oc_cpp, "oc_make_plain_any_nodes_c", None)
+            _c_clone_nodes = getattr(_oc_cpp, "oc_clone_plain_any_nodes_c", None)
+            _c_re_parent = getattr(_oc_cpp, "oc_re_parent_box_c", None)
+            _c_extract_nodes = getattr(_oc_cpp, "oc_extract_plain_any_nodes_c", None)
+            _c_is_plain_list = getattr(_oc_cpp, "oc_is_plain_any_node_list_c", None)
+        except Exception:
+            pass
+
+    def _is_plain_scalar_val(v: Any) -> bool:
+        tv = type(v)
+        if tv is str:
+            return "${" not in v and v != "???"
+        return tv in _SCALAR_TYPES
+
+    def _new_plain_any_node(v: Any, parent: Any, ref_type: Any, object_type: Any, optional: bool, key: Any, flags: Any, flags_root: bool) -> Any:
+        m = _NEW_OBJ(Metadata)
+        m.__dict__ = {
+            "ref_type": ref_type,
+            "object_type": object_type,
+            "optional": optional,
+            "key": key,
+            "flags": flags,
+            "flags_root": flags_root,
+            "resolver_cache": defaultdict(dict),
+        }
+        n = _NEW_OBJ(AnyNode)
+        n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
+        return n
+
+    def _extract_plain_any_vals(content: List[Any]) -> Optional[List[Any]]:
         out: List[Any] = []
-        append = out.append
-        for idx, v in enumerate(items):
-            tv = type(v)
-            if tv is str:
-                if "${" in v or v == "???":
-                    return None
-            elif tv not in _SCALAR_TYPES:
+        for item in content:
+            if type(item) is not AnyNode:
                 return None
-            m = _NEW_OBJ(Metadata)
-            m.__dict__ = {
-                "ref_type": Any,
-                "object_type": None,
-                "optional": True,
-                "key": idx,
-                "flags": {},
-                "flags_root": False,
-                "resolver_cache": defaultdict(dict),
-            }
-            n = _NEW_OBJ(AnyNode)
-            n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
-            append(n)
+            v = item.__dict__["_val"]
+            if not _is_plain_scalar_val(v):
+                return None
+            out.append(v)
+        return out
+
+    def _make_plain_any_nodes(items: Any, parent: Any) -> Optional[List[Any]]:
+        if _c_make_nodes is not None:
+            return _c_make_nodes(items, parent, AnyNode, Metadata, Any, defaultdict, dict)
+        out: List[Any] = []
+        for idx, v in enumerate(items):
+            if not _is_plain_scalar_val(v):
+                return None
+            out.append(_new_plain_any_node(v, parent, Any, None, True, idx, {}, False))
         return out
 
     def _clone_plain_any_nodes(src_nodes: List[Any], parent: Any) -> Optional[List[Any]]:
+        if _c_clone_nodes is not None:
+            return _c_clone_nodes(src_nodes, parent, AnyNode, Metadata, Any, defaultdict, dict)
         out: List[Any] = []
-        append = out.append
         for idx, src_n in enumerate(src_nodes):
             if type(src_n) is not AnyNode:
                 return None
             sm = src_n.__dict__["_metadata"]
-            if sm.flags or sm.flags_root or sm.ref_type is not Any or not sm.optional or sm.resolver_cache:
+            if (
+                sm.flags
+                or sm.flags_root
+                or sm.ref_type is not Any
+                or sm.object_type is not None
+                or not sm.optional
+                or sm.resolver_cache
+            ):
                 return None
             v = src_n.__dict__["_val"]
-            tv = type(v)
-            if tv is str:
-                if "${" in v or v == "???":
-                    return None
-            elif tv not in _SCALAR_TYPES:
+            if not _is_plain_scalar_val(v):
                 return None
-            m = _NEW_OBJ(Metadata)
-            m.__dict__ = {
-                "ref_type": Any,
-                "object_type": None,
-                "optional": True,
-                "key": idx,
-                "flags": {},
-                "flags_root": False,
-                "resolver_cache": defaultdict(dict),
-            }
-            n = _NEW_OBJ(AnyNode)
-            n.__dict__ = {"_val": v, "_metadata": m, "_parent": parent, "_flags_cache": None}
-            append(n)
+            out.append(_new_plain_any_node(v, parent, Any, None, True, idx, {}, False))
         return out
 
     def _fast_any_deepcopy(self: Any, memo: Dict[int, Any]) -> Any:
@@ -526,18 +695,10 @@ def _patch_omegaconf_fast_paths() -> bool:
             if type(v) in _SCALAR_TYPES:
                 sm = self.__dict__["_metadata"]
                 if not sm.resolver_cache:
-                    m = _NEW_OBJ(Metadata)
-                    m.__dict__ = {
-                        "ref_type": sm.ref_type,
-                        "object_type": sm.object_type,
-                        "optional": sm.optional,
-                        "key": sm.key,
-                        "flags": dict(sm.flags) if sm.flags else {},
-                        "flags_root": sm.flags_root,
-                        "resolver_cache": defaultdict(dict),
-                    }
-                    n = _NEW_OBJ(AnyNode)
-                    n.__dict__ = {"_val": v, "_metadata": m, "_parent": None, "_flags_cache": None}
+                    n = _new_plain_any_node(
+                        v, None, sm.ref_type, sm.object_type, sm.optional, sm.key,
+                        dict(sm.flags) if sm.flags else {}, sm.flags_root,
+                    )
                     memo[id(self)] = n
                     return n
         return orig_any_deepcopy(self, memo)
@@ -554,31 +715,36 @@ def _patch_omegaconf_fast_paths() -> bool:
                 and not sm.resolver_cache
                 and len(sm.__dict__) == 9
             ):
-                res = _NEW_OBJ(ListConfig)
-                nodes = _clone_plain_any_nodes(sc, res)
-                if nodes is not None:
-                    cm = _NEW_OBJ(ContainerMetadata)
-                    cm.__dict__ = {
-                        "ref_type": sm.ref_type,
-                        "object_type": sm.object_type,
-                        "optional": sm.optional,
-                        "key": sm.key,
-                        "flags": dict(sm.flags) if sm.flags else {},
-                        "flags_root": sm.flags_root,
-                        "resolver_cache": defaultdict(dict),
-                        "key_type": sm.key_type,
-                        "element_type": sm.element_type,
-                    }
-                    res.__dict__.update(
-                        {
-                            "_content": nodes,
-                            "_metadata": cm,
-                            "_parent": None,
-                            "_flags_cache": None,
+                # If any child node is already memoized (shared reference in deepcopy graph),
+                # defer to stock deepcopy to preserve exact identity sharing.
+                if not any(id(child) in memo for child in sc):
+                    res = _NEW_OBJ(ListConfig)
+                    nodes = _clone_plain_any_nodes(sc, res)
+                    if nodes is not None:
+                        cm = _NEW_OBJ(ContainerMetadata)
+                        cm.__dict__ = {
+                            "ref_type": sm.ref_type,
+                            "object_type": sm.object_type,
+                            "optional": sm.optional,
+                            "key": sm.key,
+                            "flags": dict(sm.flags) if sm.flags else {},
+                            "flags_root": sm.flags_root,
+                            "resolver_cache": defaultdict(dict),
+                            "key_type": sm.key_type,
+                            "element_type": sm.element_type,
                         }
-                    )
-                    memo[id(self)] = res
-                    return res
+                        res.__dict__.update(
+                            {
+                                "_content": nodes,
+                                "_metadata": cm,
+                                "_parent": None,
+                                "_flags_cache": None,
+                            }
+                        )
+                        memo[id(self)] = res
+                        for src_node, dst_node in zip(sc, nodes):
+                            memo[id(src_node)] = dst_node
+                        return res
         return orig_list_deepcopy(self, memo)
 
     def _fast_set_value_impl(self: Any, value: Any, flags: Optional[Dict[str, bool]] = None) -> None:
@@ -596,6 +762,7 @@ def _patch_omegaconf_fast_paths() -> bool:
                     nodes = _clone_plain_any_nodes(sc, self)
                     if nodes is not None:
                         self._metadata.flags = dict(flags) if flags else {}
+                        self.__dict__["_flags_cache"] = None
                         self.__dict__["_content"] = nodes
                         self._metadata.object_type = list
                         return
@@ -626,44 +793,25 @@ def _patch_omegaconf_fast_paths() -> bool:
         orig_list_merge(dest, src)
 
     def _fast_re_parent(self: Any) -> None:
+        if _c_re_parent is not None and _c_re_parent(self, DictConfig, ListConfig, AnyNode):
+            return
         ts = type(self)
-        if ts is DictConfig:
+        if ts is DictConfig or ts is ListConfig:
             content = self.__dict__["_content"]
-            if type(content) is dict:
-                for value in content.values():
+            items = content.values() if ts is DictConfig and type(content) is dict else (content if ts is ListConfig and type(content) is list else None)
+            if items is not None:
+                for value in items:
                     tv = type(value)
-                    if tv is AnyNode:
+                    if tv is AnyNode or tv is DictConfig or tv is ListConfig:
                         vd = value.__dict__
                         vd["_parent"] = self
                         vd["_flags_cache"] = None
-                    elif tv is DictConfig or tv is ListConfig:
-                        vd = value.__dict__
-                        vd["_parent"] = self
-                        vd["_flags_cache"] = None
-                        _fast_re_parent(value)
+                        if tv is not AnyNode:
+                            _fast_re_parent(value)
                     elif value is not None:
                         value._set_parent(self)
                         if isinstance(value, Box):
                             value._re_parent()
-            return
-        if ts is ListConfig:
-            content = self.__dict__["_content"]
-            if type(content) is list:
-                for item in content:
-                    ti = type(item)
-                    if ti is AnyNode:
-                        idict = item.__dict__
-                        idict["_parent"] = self
-                        idict["_flags_cache"] = None
-                    elif ti is DictConfig or ti is ListConfig:
-                        idict = item.__dict__
-                        idict["_parent"] = self
-                        idict["_flags_cache"] = None
-                        _fast_re_parent(item)
-                    elif item is not None:
-                        item._set_parent(self)
-                        if isinstance(item, Box):
-                            item._re_parent()
             return
         orig_re_parent(self)
 
@@ -672,6 +820,79 @@ def _patch_omegaconf_fast_paths() -> bool:
     BaseContainer._list_merge = _fast_list_merge  # type: ignore[assignment]
     AnyNode.__deepcopy__ = _fast_any_deepcopy  # type: ignore[method-assign]
     Box._re_parent = _fast_re_parent  # type: ignore[method-assign]
+
+    # Fast plain-scalar ListConfig extraction in BaseContainer._to_content (used by OmegaConf.to_container/to_yaml).
+    to_content_raw = BaseContainer.__dict__.get("_to_content")
+    if isinstance(to_content_raw, staticmethod):
+        orig_to_content = BaseContainer._to_content
+        ok_tc, _ = _check_callable_positional_arity(
+            orig_to_content,
+            "BaseContainer._to_content",
+            min_positional=3,
+            max_positional=5,
+            required_kw_names=("enum_to_str", "structured_config_mode"),
+        )
+        if ok_tc:
+            from omegaconf.base import SCMode as _SCMode
+
+            @staticmethod
+            def _fast_to_content(
+                conf: Any,
+                resolve: bool,
+                throw_on_missing: bool,
+                enum_to_str: bool = False,
+                structured_config_mode: Any = _SCMode.DICT,
+            ) -> Any:
+                if type(conf) is ListConfig:
+                    content = conf.__dict__["_content"]
+                    if (
+                        type(content) is list
+                        and len(content) >= 8
+                        and not conf.__dict__["_metadata"].resolver_cache
+                    ):
+                        if _c_extract_nodes is not None:
+                            extracted = _c_extract_nodes(content, AnyNode)
+                            if extracted is not None:
+                                return extracted
+                        else:
+                            extracted = _extract_plain_any_vals(content)
+                            if extracted is not None:
+                                return extracted
+                return orig_to_content(
+                    conf,
+                    resolve,
+                    throw_on_missing,
+                    enum_to_str=enum_to_str,
+                    structured_config_mode=structured_config_mode,
+                )
+
+            BaseContainer._to_content = _fast_to_content  # type: ignore[assignment]
+
+    # Skip scanning plain non-interpolated scalar ListConfigs during OmegaConf.resolve(cfg).
+    try:
+        import omegaconf._impl as oc_impl
+
+        orig_impl_resolve = getattr(oc_impl, "_resolve", None)
+        ok_res, _ = _check_callable_positional_arity(
+            orig_impl_resolve, "omegaconf._impl._resolve", min_positional=1, max_positional=1
+        )
+        if ok_res and callable(orig_impl_resolve):
+
+            def _fast_impl_resolve(cfg: Any) -> Any:
+                if type(cfg) is ListConfig:
+                    content = cfg.__dict__["_content"]
+                    if type(content) is list and len(content) >= 8:
+                        if _c_is_plain_list is not None:
+                            if _c_is_plain_list(content, AnyNode):
+                                return cfg
+                        elif _extract_plain_any_vals(content) is not None:
+                            return cfg
+                return orig_impl_resolve(cfg)
+
+            oc_impl._resolve = _fast_impl_resolve  # type: ignore[assignment]
+    except Exception:
+        pass
+
     ListConfig._nuplan_fast_patched = True  # type: ignore[attr-defined]
     _PATCH_STATUS["omegaconf_fast_paths"] = {"patched": True, "reason": "ok", "version": ver}
     return True
@@ -684,11 +905,12 @@ def enable_fast_hydra() -> bool:
         return True
     try:
         import hydra
+        import hydra._internal.hydra as hydra_mod
         import hydra.utils as h_pub
         import omegaconf
         from hydra._internal import utils as h_utils
         from hydra._internal.instantiate import _instantiate2
-        from hydra.types import TargetConf
+        from hydra.types import RunMode, TargetConf
         from omegaconf import MISSING, AnyNode, DictConfig, ListConfig
         from omegaconf._utils import is_structured_config
         from omegaconf.base import Box, ContainerMetadata, Metadata, Node
@@ -697,6 +919,7 @@ def enable_fast_hydra() -> bool:
         reason = f"import unavailable: {exc}"
         _PATCH_STATUS["hydra_locate"] = {"patched": False, "reason": reason, "version": ""}
         _PATCH_STATUS["hydra_instantiate"] = {"patched": False, "reason": reason, "version": ""}
+        _PATCH_STATUS["hydra_run_prefetch"] = {"patched": False, "reason": reason, "version": ""}
         return False
 
     hydra_ver = str(getattr(hydra, "__version__", ""))
@@ -713,12 +936,123 @@ def enable_fast_hydra() -> bool:
     inst_ok, inst_reason = _check_hydra_instantiate_compat(
         hydra, _instantiate2, h_pub, DictConfig, oc_internals_ok, oc_reason
     )
+    prefetch_ok, prefetch_reason = _check_hydra_run_prefetch_compat(hydra, hydra_mod, oc_pkg=omegaconf)
+
+    if prefetch_ok:
+        hydra_cls = hydra_mod.Hydra
+        if not getattr(hydra_cls, "_nuplan_prefetch_patched", False):
+            orig_get_mode = hydra_cls.get_mode
+            orig_run = hydra_cls.run
+            orig_compose_config = hydra_cls.compose_config
+
+            def _fast_get_mode(
+                self: Any,
+                config_name: Optional[str],
+                overrides: List[str],
+            ) -> Any:
+                orig_ov = tuple(overrides)
+                try:
+                    cfg = orig_compose_config(
+                        self,
+                        config_name=config_name,
+                        overrides=list(orig_ov),
+                        with_log_configuration=False,
+                        run_mode=RunMode.RUN,
+                        validate_sweep_overrides=True,
+                    )
+                    mode = cfg.hydra.mode
+                    if mode is None or mode == RunMode.RUN:
+                        self._nuplan_prefetched_run_cfg = (config_name, orig_ov, mode, cfg)
+                    else:
+                        self._nuplan_prefetched_run_cfg = None
+                    return mode
+                except Exception:
+                    self._nuplan_prefetched_run_cfg = None
+                    return orig_get_mode(self, config_name, overrides)
+
+            def _fast_run(
+                self: Any,
+                config_name: Optional[str],
+                task_function: Any,
+                overrides: List[str],
+                with_log_configuration: bool = True,
+            ) -> Any:
+                self._nuplan_allow_prefetch = True
+                try:
+                    return orig_run(
+                        self,
+                        config_name=config_name,
+                        task_function=task_function,
+                        overrides=overrides,
+                        with_log_configuration=with_log_configuration,
+                    )
+                finally:
+                    self._nuplan_allow_prefetch = False
+                    self._nuplan_prefetched_run_cfg = None
+
+            def _fast_compose_config(
+                self: Any,
+                config_name: Optional[str],
+                overrides: List[str],
+                run_mode: Any,
+                with_log_configuration: bool = False,
+                from_shell: bool = True,
+                validate_sweep_overrides: bool = True,
+            ) -> Any:
+                if (
+                    getattr(self, "_nuplan_allow_prefetch", False)
+                    and run_mode == RunMode.RUN
+                    and from_shell is True
+                    and validate_sweep_overrides is True
+                ):
+                    self._nuplan_allow_prefetch = False
+                    stash = getattr(self, "_nuplan_prefetched_run_cfg", None)
+                    self._nuplan_prefetched_run_cfg = None
+                    if stash is not None:
+                        stashed_name, stashed_ov, stashed_mode, cfg = stash
+                        cur_ov = tuple(overrides)
+                        matched = False
+                        if stashed_name == config_name and cur_ov == stashed_ov:
+                            matched = True
+                        elif (
+                            stashed_name == config_name
+                            and stashed_mode is None
+                            and cur_ov == stashed_ov + ("hydra.mode=RUN",)
+                        ):
+                            cfg.hydra.mode = RunMode.RUN
+                            cfg.hydra.overrides.hydra.append("hydra.mode=RUN")
+                            matched = True
+                        if matched and getattr(cfg.hydra.runtime, "cwd", None) == os.getcwd():
+                            if with_log_configuration:
+                                hydra_mod.configure_log(cfg.hydra.hydra_logging, cfg.hydra.verbose)
+                                hydra_mod.log = logging.getLogger(hydra_mod.__name__)
+                                self._print_debug_info(config_name, overrides, run_mode)
+                            return cfg
+                return orig_compose_config(
+                    self,
+                    config_name=config_name,
+                    overrides=overrides,
+                    run_mode=run_mode,
+                    with_log_configuration=with_log_configuration,
+                    from_shell=from_shell,
+                    validate_sweep_overrides=validate_sweep_overrides,
+                )
+
+            hydra_cls.get_mode = _fast_get_mode  # type: ignore[method-assign]
+            hydra_cls.run = _fast_run  # type: ignore[method-assign]
+            hydra_cls.compose_config = _fast_compose_config  # type: ignore[method-assign]
+            hydra_cls._nuplan_prefetch_patched = True  # type: ignore[attr-defined]
+        _PATCH_STATUS["hydra_run_prefetch"] = {"patched": True, "reason": "ok", "version": hydra_ver}
+    else:
+        _PATCH_STATUS["hydra_run_prefetch"] = {"patched": False, "reason": prefetch_reason, "version": hydra_ver}
+        logger.debug("Skipping Hydra run prefetch patch (safe fallback): %s", prefetch_reason)
 
     if not locate_ok and not inst_ok:
         _PATCH_STATUS["hydra_locate"] = {"patched": False, "reason": locate_reason, "version": hydra_ver}
         _PATCH_STATUS["hydra_instantiate"] = {"patched": False, "reason": inst_reason, "version": hydra_ver}
         logger.debug("Skipping Hydra fast-path monkey-patches (safe fallback): locate=%s, inst=%s", locate_reason, inst_reason)
-        return False
+        _HYDRA_PATCHED = prefetch_ok
+        return prefetch_ok
 
     orig_locate: Callable[[str], Any] = h_utils._locate
     orig_resolve_target = getattr(_instantiate2, "_resolve_target", None)
@@ -745,8 +1079,8 @@ def enable_fast_hydra() -> bool:
     if not inst_ok:
         _PATCH_STATUS["hydra_instantiate"] = {"patched": False, "reason": inst_reason, "version": hydra_ver}
         logger.debug("Skipping Hydra instantiate patch (safe fallback): %s", inst_reason)
-        _HYDRA_PATCHED = locate_ok
-        return locate_ok
+        _HYDRA_PATCHED = locate_ok or prefetch_ok
+        return locate_ok or prefetch_ok
 
     def _cached_safe_target(path: str) -> Any:
         if os.environ.get("HYDRA_INSTANTIATE_ALLOWLIST_OVERRIDE"):
@@ -1027,6 +1361,208 @@ def enable_fast_yaml_loader() -> bool:
             oc_utils.get_yaml_loader = _get_c_loader  # type: ignore[assignment]
             if hasattr(oc_mod, "get_yaml_loader"):
                 oc_mod.get_yaml_loader = _get_c_loader  # type: ignore[assignment]
+            if (
+                hasattr(yaml, "CDumper")
+                and hasattr(oc_utils, "get_omega_conf_dumper")
+                and hasattr(oc_utils, "OmegaConfDumper")
+                and hasattr(oc_utils.OmegaConfDumper, "str_representer")
+                and hasattr(oc_utils, "YAML_BOOL_TYPES")
+                and callable(getattr(oc_utils, "is_int", None))
+                and callable(getattr(oc_utils, "is_float", None))
+            ):
+                yaml_bool_set = frozenset(oc_utils.YAML_BOOL_TYPES)
+                is_int_fn = oc_utils.is_int
+                is_float_fn = oc_utils.is_float
+                default_scalar_tag = yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG
+
+                def _fast_str_representer(dumper: Any, data: str) -> Any:
+                    if data:
+                        if data in yaml_bool_set:
+                            with_quotes = True
+                        else:
+                            c0 = data[0]
+                            if c0 in _YAML_DUMP_NUM_FIRST:
+                                dot = data.find(".")
+                                if dot != -1 and data.find(".", dot + 1) != -1:
+                                    with_quotes = False
+                                else:
+                                    with_quotes = is_int_fn(data) or is_float_fn(data)
+                            elif ord(c0) >= 128:
+                                with_quotes = is_int_fn(data) or is_float_fn(data)
+                            else:
+                                with_quotes = False
+                    else:
+                        with_quotes = False
+                    return dumper.represent_scalar(
+                        default_scalar_tag,
+                        data,
+                        style=("'" if with_quotes else None),
+                    )
+
+                class _FastOmegaConfDumper(yaml.CDumper):  # type: ignore[misc]
+                    pass
+
+                _FastOmegaConfDumper.add_representer(str, _fast_str_representer)
+
+                def _get_c_dumper() -> Any:
+                    return _FastOmegaConfDumper
+
+                oc_utils.get_omega_conf_dumper = _get_c_dumper  # type: ignore[assignment]
+                if hasattr(oc_mod, "get_omega_conf_dumper"):
+                    oc_mod.get_omega_conf_dumper = _get_c_dumper  # type: ignore[assignment]
+
+                # Fast block-YAML emission for large plain string lists in OmegaConf.to_yaml,
+                # preserving byte-for-byte identity with CDumper + OmegaConfDumper.str_representer.
+                omega_cls = omegaconf.OmegaConf
+                to_yaml_raw = omega_cls.__dict__.get("to_yaml")
+                ensure_container_fn = getattr(oc_mod, "_ensure_container", None)
+                if isinstance(to_yaml_raw, staticmethod) and callable(ensure_container_fn):
+                    ok_ty, _ = _check_callable_positional_arity(
+                        omega_cls.to_yaml,
+                        "OmegaConf.to_yaml",
+                        min_positional=1,
+                        max_positional=1,
+                        required_kw_names=("resolve", "sort_keys"),
+                    )
+                    if ok_ty:
+                        plain_str_match = _FAST_PLAIN_YAML_STR_RE.match
+
+                        def _is_fast_plain_yaml_str(s: str, max_len: int = 64) -> bool:
+                            if len(s) > max_len or plain_str_match(s) is None:
+                                return False
+                            if s in yaml_bool_set or s in _YAML_LOAD_NULL_SET:
+                                return False
+                            if s[0] in "iInN" and s.lower() in _YAML_FLOAT_WORD_SET:
+                                return False
+                            return True
+
+                        def _is_fast_plain_str_list(lst: List[Any], indent_len: int) -> bool:
+                            # Restrict fast direct emission to pure single-line plain YAML strings
+                            # well within CDumper's 80-column wrap width so output is guaranteed
+                            # byte-for-byte identical to CDumper (no multiline/indent/wrap drift).
+                            max_s_len = min(64, 76 - indent_len)
+                            if max_s_len < 2:
+                                return False
+                            for x in lst:
+                                if type(x) is not str or not _is_fast_plain_yaml_str(x, max_s_len):
+                                    return False
+                            return True
+
+                        def _emit_fast_plain_str_list(lst: List[str], indent: str) -> str:
+                            prefix = f"{indent}- "
+                            return "".join(f"{prefix}{s}\n" for s in lst)
+
+                        @staticmethod
+                        def _fast_to_yaml(cfg: Any, *, resolve: bool = False, sort_keys: bool = False) -> str:
+                            cfg = ensure_container_fn(cfg)
+                            container = omega_cls.to_container(cfg, resolve=resolve, enum_to_str=True)
+                            dumper = oc_utils.get_omega_conf_dumper()
+                            if type(container) is dict:
+                                seen: set[int] = set()
+                                replacements: List[Tuple[str, int, str, List[str]]] = []
+                                nonce = id(container) & 0xFFFFF
+
+                                def _strip_plain_lists(obj: Any, depth: int) -> Any:
+                                    tobj = type(obj)
+                                    if tobj is dict:
+                                        oid = id(obj)
+                                        if oid in seen:
+                                            return _YAML_SENTINEL_ABORT
+                                        seen.add(oid)
+                                        new_d: Dict[Any, Any] = {}
+                                        indent_len = depth * 2
+                                        for k, v in obj.items():
+                                            if (
+                                                type(v) is list
+                                                and len(v) >= 16
+                                                and type(k) is str
+                                                and _is_fast_plain_yaml_str(k)
+                                                and _is_fast_plain_str_list(v, indent_len)
+                                            ):
+                                                vid = id(v)
+                                                if vid in seen:
+                                                    return _YAML_SENTINEL_ABORT
+                                                seen.add(vid)
+                                                sentinel = f"NFYL{len(replacements)}X{nonce}Z"
+                                                if indent_len + len(k) + 2 + len(sentinel) < 70:
+                                                    replacements.append((k, indent_len, sentinel, v))
+                                                    new_d[k] = sentinel
+                                                    continue
+                                            sub = _strip_plain_lists(v, depth + 1)
+                                            if sub is _YAML_SENTINEL_ABORT:
+                                                return _YAML_SENTINEL_ABORT
+                                            new_d[k] = sub
+                                        return new_d
+                                    if tobj is list:
+                                        oid = id(obj)
+                                        if oid in seen:
+                                            return _YAML_SENTINEL_ABORT
+                                        seen.add(oid)
+                                        # Do not replace lists nested inside lists (list-of-dicts indent differs),
+                                        # but recursively track container ids to preserve YAML anchor/alias semantics.
+                                        stack: List[Any] = list(obj)
+                                        while stack:
+                                            cur = stack.pop()
+                                            tcur = type(cur)
+                                            if tcur is dict:
+                                                cid = id(cur)
+                                                if cid in seen:
+                                                    return _YAML_SENTINEL_ABORT
+                                                seen.add(cid)
+                                                stack.extend(cur.values())
+                                            elif tcur is list:
+                                                cid = id(cur)
+                                                if cid in seen:
+                                                    return _YAML_SENTINEL_ABORT
+                                                seen.add(cid)
+                                                stack.extend(cur)
+                                    return obj
+
+                                stripped = _strip_plain_lists(container, 0)
+                                if stripped is not _YAML_SENTINEL_ABORT and replacements:
+                                    raw = yaml.dump(
+                                        stripped,
+                                        default_flow_style=False,
+                                        allow_unicode=True,
+                                        sort_keys=sort_keys,
+                                        Dumper=dumper,
+                                    )
+                                    ok = True
+                                    for k, indent_len, sentinel, lst in replacements:
+                                        indent = " " * indent_len
+                                        line = f"{indent}{k}: {sentinel}\n"
+                                        if raw.count(sentinel) != 1:
+                                            ok = False
+                                            break
+                                        if raw.startswith(line):
+                                            raw = f"{indent}{k}:\n" + _emit_fast_plain_str_list(lst, indent) + raw[len(line) :]
+                                        else:
+                                            nl_line = "\n" + line
+                                            if raw.count(nl_line) != 1:
+                                                ok = False
+                                                break
+                                            raw = raw.replace(
+                                                nl_line,
+                                                f"\n{indent}{k}:\n" + _emit_fast_plain_str_list(lst, indent),
+                                                1,
+                                            )
+                                    if ok:
+                                        return raw
+                            elif (
+                                type(container) is list
+                                and len(container) >= 16
+                                and _is_fast_plain_str_list(container, 0)
+                            ):
+                                return _emit_fast_plain_str_list(container, "")
+                            return yaml.dump(  # type: ignore[no-any-return]
+                                container,
+                                default_flow_style=False,
+                                allow_unicode=True,
+                                sort_keys=sort_keys,
+                                Dumper=dumper,
+                            )
+
+                        omega_cls.to_yaml = _fast_to_yaml  # type: ignore[assignment]
             _PATCH_STATUS["omegaconf_yaml_loader"] = {"patched": True, "reason": "ok", "version": oc_ver}
         else:
             _PATCH_STATUS["omegaconf_yaml_loader"] = {"patched": False, "reason": loader_reason, "version": oc_ver}

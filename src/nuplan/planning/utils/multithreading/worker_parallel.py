@@ -98,17 +98,32 @@ class SingleMachineParallelExecutor(WorkerPool):
             )
         )
 
-        # Create executor
-        if plan.use_process_pool:
-            mp_ctx = multiprocessing.get_context(plan.mp_start_method) if plan.mp_start_method else None
-            self._executor: concurrent.futures.Executor = concurrent.futures.ProcessPoolExecutor(
-                max_workers=number_of_cpus_per_node,
-                mp_context=mp_ctx,
-                initializer=init_worker_process,
-                initargs=(plan.single_thread_blas,),
-            )
-        else:
-            self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=number_of_cpus_per_node)
+        # Defer executor creation until first use so runs using C++20 in-process execution
+        # or C++ parallel discovery never pay eager ProcessPoolExecutor fork overhead.
+        self._executor_inst: Optional[concurrent.futures.Executor] = None
+
+    @property
+    def _executor(self) -> concurrent.futures.Executor:
+        """Lazily materialize the underlying ProcessPoolExecutor / ThreadPoolExecutor on first access."""
+        ex = self._executor_inst
+        if ex is None:
+            plan = self._worker_plan
+            if plan.use_process_pool:
+                mp_ctx = multiprocessing.get_context(plan.mp_start_method) if plan.mp_start_method else None
+                ex = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=plan.max_workers,
+                    mp_context=mp_ctx,
+                    initializer=init_worker_process,
+                    initargs=(plan.single_thread_blas,),
+                )
+            else:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=plan.max_workers)
+            self._executor_inst = ex
+        return ex
+
+    @_executor.setter
+    def _executor(self, value: Optional[concurrent.futures.Executor]) -> None:
+        self._executor_inst = value
 
     @property
     def worker_plan(self) -> WorkerPlan:
@@ -127,7 +142,8 @@ class SingleMachineParallelExecutor(WorkerPool):
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the underlying executor cleanly."""
-        self._executor.shutdown(wait=wait)
+        if self._executor_inst is not None:
+            self._executor_inst.shutdown(wait=wait)
 
     def _resolve_chunksize(self, task: Task, total_items: int) -> int:
         """Compute ProcessPoolExecutor.map chunksize while preserving manual overrides and pre-chunked batches."""

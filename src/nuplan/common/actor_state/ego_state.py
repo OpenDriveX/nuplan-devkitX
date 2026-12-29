@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import Iterable, List, Union
+from typing import Any, Iterable, List, Optional, Union
 
+from nuplan._fast.config import is_exact_math_mode, is_fast_cpp_enabled, is_fast_enabled
 from nuplan.common.actor_state.agent_state import AgentState
 from nuplan.common.actor_state.car_footprint import CarFootprint
 from nuplan.common.actor_state.dynamic_car_state import DynamicCarState, get_acceleration_shifted, get_velocity_shifted
@@ -13,6 +14,22 @@ from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
 from nuplan.common.actor_state.waypoint import Waypoint
 from nuplan.common.utils.interpolatable_state import InterpolatableState
 from nuplan.common.utils.split_state import SplitState
+
+_FAST_BUILD_EGO_RA_CHECKED = False
+_FAST_BUILD_EGO_RA_FN: Optional[Any] = None
+
+
+def _get_fast_build_ego_ra_fn() -> Optional[Any]:
+    global _FAST_BUILD_EGO_RA_CHECKED, _FAST_BUILD_EGO_RA_FN
+    if not _FAST_BUILD_EGO_RA_CHECKED:
+        _FAST_BUILD_EGO_RA_CHECKED = True
+        try:
+            from nuplan._fast import _fast_sim_cpp as _cpp  # type: ignore[attr-defined]
+
+            _FAST_BUILD_EGO_RA_FN = getattr(_cpp, "build_ego_state_from_rear_axle_c", None)
+        except ImportError:
+            _FAST_BUILD_EGO_RA_FN = None
+    return _FAST_BUILD_EGO_RA_FN
 
 
 class EgoState(InterpolatableState):
@@ -238,6 +255,24 @@ class EgoState(InterpolatableState):
         :param tire_steering_rate: Steering rate of tires [rad/s]
         :return: The initialized EgoState
         """
+        if cls is EgoState and is_fast_enabled() and is_fast_cpp_enabled():
+            fast_fn = _FAST_BUILD_EGO_RA_FN if _FAST_BUILD_EGO_RA_CHECKED else _get_fast_build_ego_ra_fn()
+            if fast_fn is not None:
+                res = fast_fn(
+                    rear_axle_pose,
+                    rear_axle_velocity_2d,
+                    rear_axle_acceleration_2d,
+                    tire_steering_angle,
+                    time_point,
+                    vehicle_parameters,
+                    is_in_auto_mode,
+                    angular_vel,
+                    angular_accel,
+                    tire_steering_rate,
+                    is_exact_math_mode(),
+                )
+                if res is not None:
+                    return res  # type: ignore[no-any-return]
         car_footprint = CarFootprint.build_from_rear_axle(
             rear_axle_pose=rear_axle_pose, vehicle_parameters=vehicle_parameters
         )

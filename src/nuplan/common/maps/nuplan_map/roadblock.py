@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
-from typing import List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import pandas as pd
 from shapely.geometry import Polygon
@@ -9,9 +11,25 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import fast_get_col_values_for_key, fast_get_geom_at, fast_get_row_pos
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.abstract_map_objects import LaneGraphEdgeMapObject, RoadBlockGraphEdgeMapObject, StopLine
-from nuplan.common.maps.maps_datatypes import SemanticMapLayer, VectorLayer
+from nuplan.common.maps.maps_datatypes import SemanticMapLayer
 from nuplan.common.maps.nuplan_map.lane import NuPlanLane
 from nuplan.common.maps.nuplan_map.utils import get_all_rows_with_value, get_row_with_value
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer"})
 
 
 class NuPlanRoadBlock(RoadBlockGraphEdgeMapObject):
@@ -69,63 +87,35 @@ class NuPlanRoadBlock(RoadBlockGraphEdgeMapObject):
     def _boundaries_df(self, value: Optional[VectorLayer]) -> None:
         self._boundaries_df_raw = value
 
+    def _make_rbc(self, roadblock_connector_id: Any) -> RoadBlockGraphEdgeMapObject:
+        return roadblock_connector.NuPlanRoadBlockConnector(
+            str(roadblock_connector_id),
+            self._lanes_df,
+            self._lane_connectors_df,
+            self._baseline_paths_df,
+            self._boundaries_df_raw,  # type: ignore[arg-type]
+            self._roadblocks_df,
+            self._roadblock_connectors_df,
+            self._stop_lines_df,
+            self._intersections_df,
+            self._lane_connector_polygon_df,
+            self._map_data,
+        )
+
+    def _edge_ids(self, col: str) -> List[Any]:
+        if is_fast_enabled():
+            return list(fast_get_col_values_for_key(self._roadblock_connectors_df, col, self.id, "fid"))
+        return list(get_all_rows_with_value(self._roadblock_connectors_df, col, self.id)["fid"].tolist())
+
     @cached_property
     def incoming_edges(self) -> List[RoadBlockGraphEdgeMapObject]:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            roadblock_connectors_ids = fast_get_col_values_for_key(
-                self._roadblock_connectors_df, "to_lane_group_fid", self.id, "fid"
-            )
-        else:
-            roadblock_connectors_ids = get_all_rows_with_value(
-                self._roadblock_connectors_df, "to_lane_group_fid", self.id
-            )["fid"].tolist()
-
-        return [
-            roadblock_connector.NuPlanRoadBlockConnector(
-                str(roadblock_connector_id),
-                self._lanes_df,
-                self._lane_connectors_df,
-                self._baseline_paths_df,
-                self._boundaries_df_raw,  # type: ignore[arg-type]
-                self._roadblocks_df,
-                self._roadblock_connectors_df,
-                self._stop_lines_df,
-                self._intersections_df,
-                self._lane_connector_polygon_df,
-                self._map_data,
-            )
-            for roadblock_connector_id in roadblock_connectors_ids
-        ]
+        return [self._make_rbc(rid) for rid in self._edge_ids("to_lane_group_fid")]
 
     @cached_property
     def outgoing_edges(self) -> List[RoadBlockGraphEdgeMapObject]:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            roadblock_connectors_ids = fast_get_col_values_for_key(
-                self._roadblock_connectors_df, "from_lane_group_fid", self.id, "fid"
-            )
-        else:
-            roadblock_connectors_ids = get_all_rows_with_value(
-                self._roadblock_connectors_df, "from_lane_group_fid", self.id
-            )["fid"].to_list()
-
-        return [
-            roadblock_connector.NuPlanRoadBlockConnector(
-                str(roadblock_connector_id),
-                self._lanes_df,
-                self._lane_connectors_df,
-                self._baseline_paths_df,
-                self._boundaries_df_raw,  # type: ignore[arg-type]
-                self._roadblocks_df,
-                self._roadblock_connectors_df,
-                self._stop_lines_df,
-                self._intersections_df,
-                self._lane_connector_polygon_df,
-                self._map_data,
-            )
-            for roadblock_connector_id in roadblock_connectors_ids
-        ]
+        return [self._make_rbc(rid) for rid in self._edge_ids("from_lane_group_fid")]
 
     @cached_property
     def interior_edges(self) -> List[LaneGraphEdgeMapObject]:

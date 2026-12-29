@@ -817,117 +817,228 @@ inline double advance_const_accel(
         }
     }
 
-    // 3. Check if a_raw exits saturation on (0, h] using analytical critical points + uniform grid
-    //    + derivative sign-change interior extremum bisection (immune to arbitrary narrow spikes).
+    // 3. Exact earliest saturation-exit detection on (0, h] via 106-bit DD Bernstein root isolation
+    //    (de Casteljau subdivision on Q(u) = +-sat_fn(h*u) * (s_alpha(h*u)/G_scale)^2, degree <= 4
+    //    when gap_clamped and degree <= 8 when !gap_clamped). Guaranteed immune to double/multiple
+    //    derivative sign changes and arbitrarily narrow saturation-exit spikes!
     auto sat_fn = [&](double tau) noexcept -> double {
         const double xt = x + v * tau + 0.5 * a_const * tau * tau;
         const double vt = std::max(0.0, v + a_const * tau);
         const double ar = p.a_raw_mode(xt, vt, gap_clamped);
         return is_decel ? (ar + p.dmax) : (ar - p.amax);
     };
-    auto sat_deriv = [&](double tau) noexcept -> double {
-        const double xt = x + v * tau + 0.5 * a_const * tau * tau;
-        const double vt = std::max(0.0, v + a_const * tau);
-        return p.da_raw_dt(xt, vt, a_const, gap_clamped);
-    };
 
-    double cands[20];
-    int n_cands = 0;
-    auto push_cand = [&](double tc) noexcept {
-        if (std::isfinite(tc) && tc > 0.0 && tc < h && n_cands < 19) {
-            cands[n_cands++] = tc;
-        }
-    };
-
-    // Uniform 8-point grid
-    for (int s = 1; s < 8; ++s) {
-        push_cand(h * (0.125 * static_cast<double>(s)));
-    }
-    // Analytical critical points of s*(v) = gamma*v^2 + (ht - gamma*v_lead)*v + s0
-    if (std::fabs(a_const) > 1e-15) {
-        const double g = p.inv_2sqrt_ab;
-        const double b_v = p.ht - g * p.v_lead;
-        const double v_vert = -b_v / (2.0 * g);
-        push_cand((v_vert - v) / a_const);
-        const double disc_v = b_v * b_v - 4.0 * g * p.s0;
-        if (disc_v >= 0.0) {
-            const double sd = std::sqrt(disc_v);
-            push_cand(((-b_v - sd) / (2.0 * g) - v) / a_const);
-            push_cand(((-b_v + sd) / (2.0 * g) - v) / a_const);
-        }
-    }
-    // Analytical critical points of s*(tau) / s_alpha(tau) when gap is unclamped (exact quadratic!)
-    if (!gap_clamped) {
-        const double g = p.inv_2sqrt_ab;
-        const double c0 = p.s0 + v * p.ht + g * v * (v - p.v_lead);
-        const double c1 = a_const * (p.ht + g * (2.0 * v - p.v_lead));
-        const double c2 = g * a_const * a_const;
-        const double d0 = p.x_lead_eff - x;
-        const double d1 = -v;
-        const double d2 = -0.5 * a_const;
-        const double qa = c2 * d1 - c1 * d2;
-        const double qb = c2 * d0 - c0 * d2;  // half of linear coefficient (A*t^2 + 2*B*t + C = 0)
-        const double qc = c1 * d0 - c0 * d1;
-        if (std::fabs(qa) > 1e-18) {
-            const double disc = qb * qb - qa * qc;
-            if (disc >= 0.0) {
-                const double sd = std::sqrt(disc);
-                const double q = (qb >= 0.0) ? -(qb + sd) : -(qb - sd);
-                if (std::fabs(q) > 0.0) {
-                    push_cand(q / qa);
-                    push_cand(qc / q);
-                } else {
-                    push_cand(-qb / qa);
-                }
-            }
-        } else if (std::fabs(qb) > 1e-18) {
-            push_cand(-qc / (2.0 * qb));
-        }
-    }
-    cands[n_cands++] = h;
-    std::sort(cands, cands + n_cands);
-
-    double prev_t = 0.0;
-    double prev_f = sat_fn(0.0);
-    if (is_decel ? (prev_f > 0.0) : (prev_f < 0.0)) [[unlikely]] {
+    const double f0 = sat_fn(0.0);
+    if (is_decel ? (f0 > 0.0) : (f0 < 0.0)) [[unlikely]] {
         out_exited_sat = true;
         return 0.0;
     }
-    double prev_d = sat_deriv(0.0);
-    for (int s = 0; s < n_cands; ++s) {
-        const double cur_t = cands[s];
-        if (cur_t <= prev_t) continue;
-        const double cur_f = sat_fn(cur_t);
-        const bool exited = is_decel ? (cur_f > 0.0) : (cur_f < 0.0);
-        if (exited) {
-            out_exited_sat = true;
-            if ((is_decel ? (prev_f >= 0.0) : (prev_f <= 0.0)) && prev_t == 0.0) {
-                h = 0.0;
-            } else {
-                h = bisect_root(sat_fn, prev_t, prev_f, cur_t, cur_f, /*return_upper=*/true);
-            }
-            break;
-        }
-        const double cur_d = sat_deriv(cur_t);
-        // If derivative changes sign toward an interior extremum (max for DecelSat, min for AccelSat),
-        // locate the exact extremum and check whether sat_fn crossed 0 there.
-        const bool has_peak = is_decel ? (prev_d > 0.0 && cur_d < 0.0) : (prev_d < 0.0 && cur_d > 0.0);
-        if (has_peak) {
-            const double t_peak = bisect_root(sat_deriv, prev_t, prev_d, cur_t, cur_d, /*return_upper=*/false);
-            const double f_peak = sat_fn(t_peak);
-            if (is_decel ? (f_peak > 0.0) : (f_peak < 0.0)) {
-                out_exited_sat = true;
-                if ((is_decel ? (prev_f >= 0.0) : (prev_f <= 0.0)) && prev_t == 0.0) {
-                    h = 0.0;
-                } else {
-                    h = bisect_root(sat_fn, prev_t, prev_f, t_peak, f_peak, /*return_upper=*/true);
+
+    if (h > 0.0 && p.amax > 0.0 && p.s0 > 0.0) {
+        static constexpr double kBinom[9][9] = {
+            {1},
+            {1, 1},
+            {1, 2, 1},
+            {1, 3, 3, 1},
+            {1, 4, 6, 4, 1},
+            {1, 5, 10, 10, 5, 1},
+            {1, 6, 15, 20, 15, 6, 1},
+            {1, 7, 21, 35, 35, 21, 7, 1},
+            {1, 8, 28, 56, 70, 56, 28, 8, 1},
+        };
+        auto bern_mul = [&](const DD* a, int da, const DD* b, int db, DD* out) noexcept {
+            const int dc = da + db;
+            for (int k = 0; k <= dc; ++k) out[k] = DD(0.0);
+            for (int i = 0; i <= da; ++i) {
+                for (int j = 0; j <= db; ++j) {
+                    const double w = kBinom[da][i] * kBinom[db][j];
+                    out[i + j] = out[i + j] + (a[i] * b[j]) * DD(w);
                 }
+            }
+            for (int k = 0; k <= dc; ++k) {
+                out[k] = out[k] / DD(kBinom[dc][k]);
+            }
+        };
+
+        const DD dh(h);
+        const DD dv(v);
+        const DD da_c(a_const);
+        const DD dg(p.inv_2sqrt_ab);
+        const DD dht(p.ht);
+        const DD ds0(p.s0);
+        const DD dvl(p.v_lead);
+        const DD dinv_tv(p.inv_tv);
+
+        // Linear Bernstein V(u) = (v + a_const*h*u) / tv on u in [0, 1]
+        const DD v_end_dd = (v + a_const * h <= 0.0) ? DD(0.0) : (dv + da_c * dh);
+        const DD vb[2] = {dv * dinv_tv, v_end_dd * dinv_tv};
+        DD v2b[3], v4b[5];
+        bern_mul(vb, 1, vb, 1, v2b);
+        bern_mul(v2b, 2, v2b, 2, v4b);
+
+        // Quadratic Bernstein S*(u) = s0 + v(u)*ht + g*v(u)*(v(u) - v_lead)
+        const DD c0 = ds0 + dv * dht + dg * dv * (dv - dvl);
+        const DD c1h = (da_c * (dht + dg * (DD(2.0) * dv - dvl))) * dh;
+        const DD c2h2 = (dg * da_c * da_c) * (dh * dh);
+        const DD sb_raw[3] = {c0, c0 + DD(0.5) * c1h, c0 + c1h + c2h2};
+
+        // Gap G(u): constant s0 if gap_clamped, else quadratic (x_lead_eff - x) - v*h*u - 0.5*a*h^2*u^2
+        DD gb_raw[3];
+        double g_scale = p.s0;
+        if (!gap_clamped) {
+            const DD d0 = DD(p.x_lead_eff) - DD(x);
+            const DD d1h = -(dv * dh);
+            const DD d2h2 = DD(-0.5) * da_c * (dh * dh);
+            gb_raw[0] = d0;
+            gb_raw[1] = d0 + DD(0.5) * d1h;
+            gb_raw[2] = d0 + d1h + d2h2;
+            g_scale = std::max({p.s0, std::fabs(gb_raw[0].hi), std::fabs(gb_raw[1].hi), std::fabs(gb_raw[2].hi)});
+        }
+        const DD inv_gs = DD(1.0) / DD(g_scale);
+        const DD sb[3] = {sb_raw[0] * inv_gs, sb_raw[1] * inv_gs, sb_raw[2] * inv_gs};
+        DD s2b[5];
+        bern_mul(sb, 2, sb, 2, s2b);
+
+        const DD K = is_decel ? (DD(1.0) + DD(p.dmax) / DD(p.amax)) : DD(0.0);
+        DD kmv4[5];
+        for (int i = 0; i <= 4; ++i) kmv4[i] = K - v4b[i];
+
+        int deg = 4;
+        DD qb[9];
+        if (gap_clamped) {
+            deg = 4;
+            for (int i = 0; i <= 4; ++i) qb[i] = kmv4[i] - s2b[i];
+        } else {
+            deg = 8;
+            const DD gb[3] = {gb_raw[0] * inv_gs, gb_raw[1] * inv_gs, gb_raw[2] * inv_gs};
+            DD g2b[5];
+            bern_mul(gb, 2, gb, 2, g2b);
+            DD lhs8[9];
+            bern_mul(kmv4, 4, g2b, 4, lhs8);
+            const DD ones4[5] = {DD(1.0), DD(1.0), DD(1.0), DD(1.0), DD(1.0)};
+            DD s2_elev[9];
+            bern_mul(s2b, 4, ones4, 4, s2_elev);
+            for (int i = 0; i <= 8; ++i) qb[i] = lhs8[i] - s2_elev[i];
+        }
+        // Orient sign so exit ALWAYS corresponds to Q(u) > 0
+        if (!is_decel) {
+            for (int i = 0; i <= deg; ++i) qb[i] = -qb[i];
+        }
+
+        bool poly_finite = true;
+        for (int i = 0; i <= deg; ++i) {
+            if (!std::isfinite(qb[i].hi) || !std::isfinite(qb[i].lo)) {
+                poly_finite = false;
                 break;
             }
         }
-        prev_t = cur_t;
-        prev_f = cur_f;
-        prev_d = cur_d;
+
+        if (poly_finite) {
+            struct BernNode {
+                double u0;
+                double u1;
+                int depth;
+                DD b[9];
+            };
+            BernNode stk[64];
+            int sp = 0;
+            stk[sp].u0 = 0.0;
+            stk[sp].u1 = 1.0;
+            stk[sp].depth = 0;
+            for (int i = 0; i <= deg; ++i) stk[sp].b[i] = qb[i];
+            ++sp;
+
+            while (sp > 0) {
+                const BernNode cur = stk[--sp];
+                double b_max = cur.b[0].hi;
+                double b_abs = std::fabs(cur.b[0].hi);
+                int sign_changes = 0;
+                int last_s = (cur.b[0].hi > 0.0) ? 1 : ((cur.b[0].hi < 0.0) ? -1 : 0);
+                for (int i = 1; i <= deg; ++i) {
+                    const double vhi = cur.b[i].hi;
+                    if (vhi > b_max) b_max = vhi;
+                    const double av = std::fabs(vhi);
+                    if (av > b_abs) b_abs = av;
+                    const int s = (vhi > 0.0) ? 1 : ((vhi < 0.0) ? -1 : 0);
+                    if (s != 0) {
+                        if (last_s != 0 && s != last_s) ++sign_changes;
+                        last_s = s;
+                    }
+                }
+                // Convex-hull pruning: if every Bernstein control point is strictly negative,
+                // Q(u) < 0 everywhere on [u0, u1] -> guaranteed NO exit on this sub-interval!
+                if (b_max <= -1e-26 * b_abs - 1e-300) {
+                    continue;
+                }
+                // Variation-diminishing fast path: exactly 1 sign change from <= 0 to > 0
+                if (sign_changes == 1 && cur.b[0].hi <= 0.0 && cur.b[deg].hi > 0.0) {
+                    const double t0 = h * cur.u0;
+                    const double t1 = h * cur.u1;
+                    const double fl = sat_fn(t0);
+                    const double fr = sat_fn(t1);
+                    const bool lo_ex = is_decel ? (fl > 0.0) : (fl < 0.0);
+                    const bool hi_ex = is_decel ? (fr > 0.0) : (fr < 0.0);
+                    if (lo_ex) {
+                        out_exited_sat = true;
+                        h = t0;
+                        break;
+                    }
+                    if (hi_ex) {
+                        out_exited_sat = true;
+                        h = (t0 == 0.0 && (is_decel ? (fl >= 0.0) : (fl <= 0.0)))
+                            ? 0.0
+                            : bisect_root(sat_fn, t0, fl, t1, fr, /*return_upper=*/true);
+                        break;
+                    }
+                }
+                if (cur.depth >= 52 || (cur.u1 - cur.u0) <= 1e-14 || sp >= 62) {
+                    const double t0 = h * cur.u0;
+                    const double tm = h * (0.5 * (cur.u0 + cur.u1));
+                    const double t1 = h * cur.u1;
+                    const double fm = sat_fn(tm);
+                    if (is_decel ? (fm > 0.0) : (fm < 0.0)) {
+                        const double fl = sat_fn(t0);
+                        out_exited_sat = true;
+                        h = (is_decel ? (fl > 0.0) : (fl < 0.0))
+                            ? t0
+                            : bisect_root(sat_fn, t0, fl, tm, fm, /*return_upper=*/true);
+                        break;
+                    }
+                    const double fr = sat_fn(t1);
+                    if (is_decel ? (fr > 0.0) : (fr < 0.0)) {
+                        out_exited_sat = true;
+                        h = bisect_root(sat_fn, tm, fm, t1, fr, /*return_upper=*/true);
+                        break;
+                    }
+                    continue;
+                }
+                // Exact de Casteljau midpoint split in DD (left popped first -> guaranteed earliest root!)
+                DD tri[9];
+                for (int i = 0; i <= deg; ++i) tri[i] = cur.b[i];
+                DD left_b[9], right_b[9];
+                left_b[0] = tri[0];
+                right_b[deg] = tri[deg];
+                for (int r = 1; r <= deg; ++r) {
+                    for (int i = 0; i <= deg - r; ++i) {
+                        tri[i] = DD(0.5) * (tri[i] + tri[i + 1]);
+                    }
+                    left_b[r] = tri[0];
+                    right_b[deg - r] = tri[deg - r];
+                }
+                const double um = 0.5 * (cur.u0 + cur.u1);
+                // Push RIGHT first, then LEFT on top so LEFT is always explored first!
+                stk[sp].u0 = um;
+                stk[sp].u1 = cur.u1;
+                stk[sp].depth = cur.depth + 1;
+                for (int i = 0; i <= deg; ++i) stk[sp].b[i] = right_b[i];
+                ++sp;
+                stk[sp].u0 = cur.u0;
+                stk[sp].u1 = um;
+                stk[sp].depth = cur.depth + 1;
+                for (int i = 0; i <= deg; ++i) stk[sp].b[i] = left_b[i];
+                ++sp;
+            }
+        }
     }
 
     if (h > 0.0) {
@@ -1645,6 +1756,11 @@ PyObject* py_simple_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) 
         return nullptr;
     }
 
+    if (n_steps < 0) {
+        PyErr_SetString(PyExc_ValueError, "n_steps must be non-negative");
+        return nullptr;
+    }
+
     ScopedBuffer t_buf, l_buf, h_buf, c_buf, ang_buf;
     if (!t_buf.acquire(times_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) ||
         !l_buf.acquire(linear_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) ||
@@ -1652,15 +1768,38 @@ PyObject* py_simple_planner_rollout_exact_c(PyObject* /*self*/, PyObject* args) 
         !c_buf.acquire(centers_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
         return nullptr;
     }
+    const Py_ssize_t n_tot = n_steps + 1;
+    if (t_buf.view.ndim != 1 || t_buf.view.shape[0] < n_tot || t_buf.view.itemsize != sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError, "times_out must be contiguous int64[>= n_steps+1]");
+        return nullptr;
+    }
+    if (l_buf.view.ndim != 2 || l_buf.view.shape[0] < n_tot || l_buf.view.shape[1] != 8 ||
+        l_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "linear_out must be contiguous float64[>= n_steps+1, 8]");
+        return nullptr;
+    }
+    if (h_buf.view.ndim != 1 || h_buf.view.shape[0] < n_tot || h_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "headings_out must be contiguous float64[>= n_steps+1]");
+        return nullptr;
+    }
+    if (c_buf.view.ndim != 2 || c_buf.view.shape[0] < n_tot || c_buf.view.shape[1] != 2 ||
+        c_buf.view.itemsize != sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "centers_out must be contiguous float64[>= n_steps+1, 2]");
+        return nullptr;
+    }
     double* ang_st = nullptr;
     if (ang_states_obj != nullptr && ang_states_obj != Py_None) {
         if (!ang_buf.acquire(ang_states_obj, PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE)) {
             return nullptr;
         }
+        if (ang_buf.view.ndim != 2 || ang_buf.view.shape[0] < n_tot || ang_buf.view.shape[1] != 3 ||
+            ang_buf.view.itemsize != sizeof(double)) {
+            PyErr_SetString(PyExc_ValueError, "ang_states_out must be contiguous float64[>= n_steps+1, 3]");
+            return nullptr;
+        }
         ang_st = static_cast<double*>(ang_buf.view.buf);
     }
 
-    const Py_ssize_t n_tot = n_steps + 1;
     auto* times_us = static_cast<int64_t*>(t_buf.view.buf);
     auto* lin = static_cast<double*>(l_buf.view.buf);
     auto* hdgs = static_cast<double*>(h_buf.view.buf);

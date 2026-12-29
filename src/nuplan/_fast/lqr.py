@@ -645,12 +645,18 @@ def try_fast_lqr_track_step(
         float(tracker._stopping_proportional_gain),
         float(tracker._stopping_velocity),
     )
-    return DynamicCarState.build_from_rear_axle(
-        rear_axle_to_center_dist=initial_state.car_footprint.rear_axle_to_center_dist,
-        rear_axle_velocity_2d=initial_state.dynamic_car_state.rear_axle_velocity_2d,
-        rear_axle_acceleration_2d=StateVector2D(accel_cmd, 0),
-        tire_steering_rate=steering_rate_cmd,
-    )
+    a_vec = object.__new__(StateVector2D)
+    a_vec._x = float(accel_cmd)
+    a_vec._y = 0
+    a_vec._array = None
+    ndyn = object.__new__(DynamicCarState)
+    ndyn._rear_axle_to_center_dist = float(initial_state._car_footprint._vehicle_parameters.rear_axle_to_center)
+    ndyn._angular_velocity = 0.0
+    ndyn._angular_acceleration = 0.0
+    ndyn._rear_axle_velocity_2d = dyn._rear_axle_velocity_2d
+    ndyn._rear_axle_acceleration_2d = a_vec
+    ndyn._tire_steering_rate = float(steering_rate_cmd)
+    return ndyn
 
 
 def compute_lqr_initial_lateral_and_heading_error_fast(

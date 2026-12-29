@@ -3,13 +3,36 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import ClassVar, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
-import pandas
 
 from nuplan.common.utils.io_utils import safe_path_to_string
+
+if TYPE_CHECKING:
+    import pandas
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pandas":
+        import pandas
+
+        globals()["pandas"] = pandas
+        return pandas
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pandas"})
 
 
 @dataclass
@@ -44,6 +67,8 @@ class MetricStatisticsDataFrame:
         :param parquet_path: A path to a parquet file.
         :param columns: Optional subset of columns to project during parquet reading.
         """
+        pandas = _get_lazy_attr("pandas")
+
         path_str = safe_path_to_string(parquet_path)
         data_frame = pandas.read_parquet(path=path_str, columns=columns) if columns is not None else pandas.read_parquet(path=path_str)
         try:

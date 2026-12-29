@@ -13,9 +13,11 @@ import warnings
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    import geopandas as gpd
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
@@ -40,27 +42,48 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_pyogrio: Any = None
-_rasterio: Any = None
+
+_LAZY_ATTRS = ("gpd", "pyogrio", "rasterio")
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "pyogrio":
+        import pyogrio
+
+        globals()["pyogrio"] = pyogrio
+        return pyogrio
+    if name == "rasterio":
+        import rasterio
+
+        warnings.filterwarnings("ignore", category=rasterio.errors.NotGeoreferencedWarning)
+        globals()["rasterio"] = rasterio
+        return rasterio
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 def _get_pyogrio() -> Any:
-    global _pyogrio
-    if _pyogrio is None:
-        import pyogrio as _pg
-
-        _pyogrio = _pg
-    return _pyogrio
+    return _get_lazy_attr("pyogrio")
 
 
 def _get_rasterio() -> Any:
-    global _rasterio
-    if _rasterio is None:
-        import rasterio as _rio
-
-        warnings.filterwarnings("ignore", category=_rio.errors.NotGeoreferencedWarning)
-        _rasterio = _rio
-    return _rasterio
+    return _get_lazy_attr("rasterio")
 
 # Available map locations
 MAP_LOCATIONS = {'sg-one-north', 'us-ma-boston', 'us-nv-las-vegas-strip', 'us-pa-pittsburgh-hazelwood'}
@@ -308,6 +331,8 @@ class GPKGMapsDB(IMapsDB):
                 if fast_mode:
                     projection_system = fast_read_gpkg_projection(path_on_disk)
                 if projection_system is None:
+                    gpd = _get_lazy_attr("gpd")
+
                     map_meta = gpd.read_file(path_on_disk, layer="meta", engine="pyogrio")
                     projection_system = map_meta[map_meta["key"] == "projectedCoordSystem"]["value"].iloc[0]
                 if fast_mode:

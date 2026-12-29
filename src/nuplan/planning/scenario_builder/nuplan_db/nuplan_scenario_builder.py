@@ -9,7 +9,6 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.sqlite import discover_scenarios_grouped_fast
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters, get_pacifica_parameters
 from nuplan.common.maps.abstract_map_factory import AbstractMapFactory
-from nuplan.common.maps.nuplan_map.map_factory import NuPlanMapFactory, get_maps_db
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.scenario_builder.abstract_scenario_builder import AbstractScenarioBuilder, RepartitionStrategy
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
@@ -46,6 +45,32 @@ _ORIG_WORKER_MAP = worker_map
 _ORIG_GET_SCENARIOS_FROM_LOG_FILE = get_scenarios_from_log_file
 _ORIG_FILTER_NUM_SCENARIOS_PER_TYPE = filter_num_scenarios_per_type
 _LOCAL_WORKER_CLASS_NAMES = frozenset({"Sequential", "SingleMachineParallelExecutor", "RayDistributed"})
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NuPlanMapFactory":
+        from nuplan.common.maps.nuplan_map.map_factory import NuPlanMapFactory
+
+        globals()["NuPlanMapFactory"] = NuPlanMapFactory
+        return NuPlanMapFactory
+    if name == "get_maps_db":
+        from nuplan.common.maps.nuplan_map.map_factory import get_maps_db
+
+        globals()["get_maps_db"] = get_maps_db
+        return get_maps_db
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"NuPlanMapFactory", "get_maps_db"})
 
 
 class NuPlanScenarioBuilder(AbstractScenarioBuilder):
@@ -118,7 +143,10 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
 
     def get_map_factory(self) -> AbstractMapFactory:
         """Inherited. See superclass."""
-        return NuPlanMapFactory(get_maps_db(self._map_root, self._map_version))
+        map_factory_cls = _get_lazy_attr("NuPlanMapFactory")
+        get_maps_db_fn = _get_lazy_attr("get_maps_db")
+
+        return map_factory_cls(get_maps_db_fn(self._map_root, self._map_version))
 
     def _aggregate_dicts(self, dicts: List[ScenarioDict]) -> ScenarioDict:
         """
@@ -159,7 +187,7 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
             and get_scenarios_from_log_file is _ORIG_GET_SCENARIOS_FROM_LOG_FILE
             and _can_use_fast_discovery_hooks()
             and getattr(getattr(worker, "config", None), "number_of_nodes", 0) == 1
-            and type(worker).__name__ in _LOCAL_WORKER_CLASS_NAMES
+            and any(cls.__name__ in _LOCAL_WORKER_CLASS_NAMES for cls in type(worker).__mro__)
         ):
             return None
 
@@ -176,16 +204,13 @@ class NuPlanScenarioBuilder(AbstractScenarioBuilder):
             )
             return {}, False
 
-        if not all(os.path.isfile(lf) for lf in log_files):
-            return None
+        from nuplan._fast.hardware import resolve_native_cpp_threads
 
+        # Avoid 1,349 serial Python os.path.isfile() syscalls; C++ validates every file in parallel
+        # and returns None if any path is missing/non-regular so Python fallback raises identically.
         abs_log_files = [os.path.abspath(lf) for lf in log_files]
-        # Cap C++ discovery threads at 24 (and at most 1 thread per 2 DBs when >= 8 DBs) to avoid
-        # cross-socket malloc/VFS lock contention while saturating multi-file NVMe/page-cache I/O.
         n_files = len(abs_log_files)
-        worker_threads = max(1, int(worker.number_of_threads))
-        io_cap = min(24, max(1, n_files // 2)) if n_files >= 8 else n_files
-        n_threads = min(worker_threads, io_cap)
+        n_threads = resolve_native_cpp_threads(worker, n_files, max_auto_threads=48)
 
         can_equisample_in_cpp = (
             apply_num_per_type_early

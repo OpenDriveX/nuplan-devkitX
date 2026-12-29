@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Union, cast
 
 import numpy as np
 
@@ -30,6 +30,29 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
 from nuplan.planning.utils.multithreading.worker_utils import WorkerPool, worker_map
 
 logger = logging.getLogger(__name__)
+
+_LAZY_ATTRS = ("get_neighbor_vector_map",)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "get_neighbor_vector_map":
+        from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import get_neighbor_vector_map
+
+        globals()["get_neighbor_vector_map"] = get_neighbor_vector_map
+        return get_neighbor_vector_map
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 # Dictionary that holds a list of scenarios for each scenario type
 ScenarioDict = Dict[str, List[NuPlanScenario]]
@@ -137,9 +160,14 @@ def get_db_filenames_from_load_path(load_path: str) -> List[str]:
             assert len(db_filenames) > 0, f'S3 dir does not contain any dbs: {load_path}'
             os.environ['NUPLAN_DATA_ROOT_S3_URL'] = load_path  # TODO: Deprecate S3 data root env variable
         elif Path(load_path).expanduser().is_dir():  # Directory is local
-            db_filenames = [
-                str(path) for path in sorted(Path(load_path).expanduser().iterdir()) if path.suffix == '.db'
-            ]
+            if is_fast_enabled():
+                exp_dir = os.path.expanduser(load_path)
+                with os.scandir(exp_dir) as it:
+                    db_filenames = sorted(e.path for e in it if e.name.endswith('.db'))
+            else:
+                db_filenames = [
+                    str(path) for path in sorted(Path(load_path).expanduser().iterdir()) if path.suffix == '.db'
+                ]
         else:
             raise ValueError(f'Expected db load path to be file, dir or list of files/dirs, but got {load_path}')
 
@@ -650,11 +678,11 @@ def _ego_has_route(scenario: NuPlanScenario, map_radius: float) -> bool:
     to check for on-route lane segments.
     :return: True if there is at least one on-route lane segment in the VectorMap.
     """
-    from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import get_neighbor_vector_map
+    get_neighbor_vector_map_fn = _get_lazy_attr("get_neighbor_vector_map")
 
     ego_state = scenario.initial_ego_state
     ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
-    _, _, _, _, lane_seg_roadblock_ids = get_neighbor_vector_map(scenario.map_api, ego_coords, map_radius)
+    _, _, _, _, lane_seg_roadblock_ids = get_neighbor_vector_map_fn(scenario.map_api, ego_coords, map_radius)
     map_lane_roadblock_ids = set(lane_seg_roadblock_ids.roadblock_ids)
     return len(map_lane_roadblock_ids.intersection(scenario.get_route_roadblock_ids())) > 0
 

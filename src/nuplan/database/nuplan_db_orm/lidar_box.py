@@ -257,58 +257,19 @@ class LidarBox(Base):
         :param direction: Future or past ego poses to fetch, could be 'prev' or 'next'.
         :return: List of up to n or n seconds future or past ego poses.
         """
-        if direction == 'prev':
-            if mode == 'n_poses':
-                return (  # type: ignore
-                    self._session.query(EgoPose)
-                    .filter(
-                        EgoPose.timestamp < self.lidar_pc.ego_pose.timestamp,
-                        self.lidar_pc.lidar.log_token == EgoPose.log_token,
-                    )
-                    .order_by(EgoPose.timestamp.desc())
-                    .limit(number)
-                    .all()
-                )
-            elif mode == 'n_seconds':
-                return (  # type: ignore
-                    self._session.query(EgoPose)
-                    .filter(
-                        EgoPose.timestamp - self.lidar_pc.ego_pose.timestamp < 0,
-                        EgoPose.timestamp - self.lidar_pc.ego_pose.timestamp >= -number * 1e6,
-                        self.lidar_pc.lidar.log_token == EgoPose.log_token,
-                    )
-                    .order_by(EgoPose.timestamp.desc())
-                    .all()
-                )
-            else:
-                raise ValueError(f"Unknown mode: {mode}.")
-        elif direction == 'next':
-            if mode == 'n_poses':
-                return (  # type: ignore
-                    self._session.query(EgoPose)
-                    .filter(
-                        EgoPose.timestamp > self.lidar_pc.ego_pose.timestamp,
-                        self.lidar_pc.lidar.log_token == EgoPose.log_token,
-                    )
-                    .order_by(EgoPose.timestamp.asc())
-                    .limit(number)
-                    .all()
-                )
-            elif mode == 'n_seconds':
-                return (  # type: ignore
-                    self._session.query(EgoPose)
-                    .filter(
-                        EgoPose.timestamp - self.lidar_pc.ego_pose.timestamp > 0,
-                        EgoPose.timestamp - self.lidar_pc.ego_pose.timestamp <= number * 1e6,
-                        self.lidar_pc.lidar.log_token == EgoPose.log_token,
-                    )
-                    .order_by(EgoPose.timestamp.asc())
-                    .all()
-                )
-            else:
-                raise ValueError(f"Unknown mode: {mode}.")
-        else:
+        if direction not in ('prev', 'next'):
             raise ValueError(f"Unknown direction: {direction}.")
+        if mode not in ('n_poses', 'n_seconds'):
+            raise ValueError(f"Unknown mode: {mode}.")
+        cur_ts = self.lidar_pc.ego_pose.timestamp
+        order = EgoPose.timestamp.desc() if direction == 'prev' else EgoPose.timestamp.asc()
+        filters: List[Any] = [self.lidar_pc.lidar.log_token == EgoPose.log_token]
+        if mode == 'n_poses':
+            filters.append(EgoPose.timestamp < cur_ts if direction == 'prev' else EgoPose.timestamp > cur_ts)
+            return self._session.query(EgoPose).filter(*filters).order_by(order).limit(number).all()  # type: ignore
+        delta = EgoPose.timestamp - cur_ts
+        filters += [delta < 0, delta >= -number * 1e6] if direction == 'prev' else [delta > 0, delta <= number * 1e6]
+        return self._session.query(EgoPose).filter(*filters).order_by(order).all()  # type: ignore
 
     def _temporal_neighbors(self) -> Tuple[LidarBox, LidarBox, bool, bool]:
         """

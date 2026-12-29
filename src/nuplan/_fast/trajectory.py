@@ -9,7 +9,7 @@ from typing import Any, List, Optional, Tuple, Type
 import numpy as np
 import numpy.typing as npt
 
-from nuplan._fast.config import is_exact_math_mode
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import (
     _dd_sub,
     _exact_interp_heading_f64,
@@ -92,6 +92,51 @@ def init_fast_path_arrays(
     )
 
 
+def _interp_pose_core(
+    progress_list: List[float],
+    x_list: List[float],
+    y_list: List[float],
+    unwrapped_heading_list: List[float],
+    progress: float,
+    raw_heading_list: Optional[List[float]],
+    exact: bool,
+) -> Tuple[float, float, float, float]:
+    hi = bisect.bisect_left(progress_list, progress)
+    n = len(progress_list)
+    if hi < 1:
+        hi = 1
+    elif hi >= n:
+        hi = n - 1
+    lo = hi - 1
+    x_lo = progress_list[lo]
+    x_hi = progress_list[hi]
+    dx = x_hi - x_lo
+    if dx == 0.0:
+        raise AssertionError("angle is not finite")
+    if exact:
+        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
+        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
+        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
+        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
+        assert math.isfinite(hv), "angle is not finite"
+        return float(progress), x_val, y_val, hv
+    if scipy_interp1d_uses_de_boor():
+        w_hi = (progress - x_lo) / dx
+        w_lo = (x_hi - progress) / dx
+        p_val = w_hi * x_hi + w_lo * x_lo
+        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
+        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
+        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
+    else:
+        dp = progress - x_lo
+        p_val = ((x_hi - x_lo) / dx) * dp + x_lo
+        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
+        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
+        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
+    assert math.isfinite(h_raw), "angle is not finite"
+    return p_val, x_val, y_val, (h_raw + math.pi) % _TWO_PI - math.pi
+
+
 def fast_path_interp_pose(
     progress_list: List[float],
     x_list: List[float],
@@ -112,39 +157,10 @@ def fast_path_interp_pose(
             if interp_c is not None:
                 _, xv, yv, hv = interp_c(progress_arr, xy_arr, h_unwrapped_arr, progress)
                 return xv, yv, hv
-    hi = bisect.bisect_left(progress_list, progress)
-    n = len(progress_list)
-    if hi < 1:
-        hi = 1
-    elif hi >= n:
-        hi = n - 1
-    lo = hi - 1
-    x_lo = progress_list[lo]
-    x_hi = progress_list[hi]
-    dx = x_hi - x_lo
-    if dx == 0.0:
-        raise AssertionError("angle is not finite")
-    if exact:
-        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
-        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
-        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
-        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
-        assert math.isfinite(hv), "angle is not finite"
-        return x_val, y_val, hv
-    if scipy_interp1d_uses_de_boor():
-        w_hi = (progress - x_lo) / dx
-        w_lo = (x_hi - progress) / dx
-        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
-        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
-        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
-    else:
-        dp = progress - x_lo
-        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
-        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
-        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
-    assert math.isfinite(h_raw), "angle is not finite"
-    h_val = (h_raw + math.pi) % _TWO_PI - math.pi
-    return x_val, y_val, h_val
+    _, xv, yv, hv = _interp_pose_core(
+        progress_list, x_list, y_list, unwrapped_heading_list, progress, raw_heading_list, exact
+    )
+    return xv, yv, hv
 
 
 def fast_path_interp_scalar(
@@ -156,40 +172,9 @@ def fast_path_interp_scalar(
     raw_heading_list: Optional[List[float]] = None,
 ) -> ProgressStateSE2:
     """Local-origin exact (math_exact) or de Boor (bit_exact) linear + unwrapped angular interpolation."""
-    hi = bisect.bisect_left(progress_list, progress)
-    n = len(progress_list)
-    if hi < 1:
-        hi = 1
-    elif hi >= n:
-        hi = n - 1
-    lo = hi - 1
-    x_lo = progress_list[lo]
-    x_hi = progress_list[hi]
-    dx = x_hi - x_lo
-    if dx == 0.0:
-        raise AssertionError("angle is not finite")
-    if is_exact_math_mode():
-        x_val = _exact_lerp_f64(x_lo, x_hi, progress, x_list[lo], x_list[hi])
-        y_val = _exact_lerp_f64(x_lo, x_hi, progress, y_list[lo], y_list[hi])
-        h_src = raw_heading_list if raw_heading_list is not None else unwrapped_heading_list
-        hv = _exact_interp_heading_f64(x_lo, x_hi, progress, h_src[lo], h_src[hi])
-        assert math.isfinite(hv), "angle is not finite"
-        return ProgressStateSE2(progress=float(progress), x=x_val, y=y_val, heading=hv)
-    if scipy_interp1d_uses_de_boor():
-        w_hi = (progress - x_lo) / dx
-        w_lo = (x_hi - progress) / dx
-        p_val = w_hi * x_hi + w_lo * x_lo
-        x_val = w_hi * x_list[hi] + w_lo * x_list[lo]
-        y_val = w_hi * y_list[hi] + w_lo * y_list[lo]
-        h_raw = w_hi * unwrapped_heading_list[hi] + w_lo * unwrapped_heading_list[lo]
-    else:
-        dp = progress - x_lo
-        p_val = ((x_hi - x_lo) / dx) * dp + x_lo
-        x_val = ((x_list[hi] - x_list[lo]) / dx) * dp + x_list[lo]
-        y_val = ((y_list[hi] - y_list[lo]) / dx) * dp + y_list[lo]
-        h_raw = ((unwrapped_heading_list[hi] - unwrapped_heading_list[lo]) / dx) * dp + unwrapped_heading_list[lo]
-    assert math.isfinite(h_raw), "angle is not finite"
-    h_val = (h_raw + math.pi) % _TWO_PI - math.pi
+    p_val, x_val, y_val, h_val = _interp_pose_core(
+        progress_list, x_list, y_list, unwrapped_heading_list, progress, raw_heading_list, is_exact_math_mode()
+    )
     return ProgressStateSE2(progress=p_val, x=x_val, y=y_val, heading=h_val)
 
 
@@ -399,30 +384,39 @@ def fast_trim_path(path: Any, start: float, end: float) -> List[ProgressStateSE2
 # ---------------------------------------------------------------------------
 
 
-def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState]) -> None:
+def init_fast_ego_trajectory(traj_obj: Any, trajectory: List[EgoState], validate_cls: Optional[Type[Any]] = None) -> None:
     """Populate fast EgoState interpolation arrays on an ``InterpolatedTrajectory`` instance."""
     n = len(trajectory)
     times_us = np.empty(n, dtype=np.int64)
     linear = np.empty((n, 8), dtype=np.float64)
     headings = np.empty(n, dtype=np.float64)
+    exact_mode = is_exact_math_mode()
     cpp = get_fast_sim_cpp()
     init_c = getattr(cpp, "init_fast_ego_trajectory_c", None) if cpp is not None else None
     if init_c is not None:
-        times_list, needs_unwrap = init_c(trajectory, times_us, linear, headings)
+        times_list, needs_unwrap = init_c(
+            trajectory, times_us, linear, headings, 1 if exact_mode else 0, validate_cls
+        )
         traj_obj._fast_times_us = times_us
         traj_obj._fast_times_f64 = linear[:, 0]
         traj_obj._fast_times_list = times_list
         traj_obj._fast_linear = linear
         traj_obj._fast_heading_raw = headings
-        traj_obj._fast_heading_unwrapped = np.unwrap(headings) if needs_unwrap else headings
+        if needs_unwrap:
+            unwrap_c = getattr(cpp, "unwrap_1d_f64_c", None)
+            traj_obj._fast_heading_unwrapped = unwrap_c(headings) if unwrap_c is not None else np.unwrap(headings)
+        else:
+            traj_obj._fast_heading_unwrapped = headings
         traj_obj._fixed_state = [trajectory[0].car_footprint.vehicle_parameters]
         traj_obj._start_time = trajectory[0].time_point
         traj_obj._end_time = trajectory[-1].time_point
         traj_obj._lazy_ego_args = None
         traj_obj._function_interp_linear = None
         traj_obj._angular_interpolator = None
-        traj_obj._fast_init_exact = is_exact_math_mode()
+        traj_obj._fast_init_exact = exact_mode
         return
+    if validate_cls is not None:
+        assert all(isinstance(point, validate_cls) for point in trajectory)
     for idx, pt in enumerate(trajectory):
         t_us = int(pt._time_point.time_us)
         ra = pt.car_footprint.rear_axle
@@ -520,9 +514,62 @@ def build_trajectory_from_ego_arrays(
     """
     n_fut = int(future_poses_xyh.shape[0])
     assert n_fut >= 1, "Need at least 1 future pose!"
-    n = n_fut + 1
     vp = current_ego.car_footprint.vehicle_parameters
     r = float(vp.rear_axle_to_center)
+    exact = is_exact_math_mode()
+
+    from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw
+
+    cpp = get_fast_sim_cpp_raw() if is_fast_enabled() else None
+    build_c = getattr(cpp, "build_trajectory_from_ego_arrays_c", None) if cpp is not None else None
+    if (
+        build_c is not None
+        and isinstance(future_times_us, np.ndarray)
+        and isinstance(future_poses_xyh, np.ndarray)
+        and isinstance(future_vel_body, np.ndarray)
+        and isinstance(future_acc_body, np.ndarray)
+        and future_times_us.ndim == 1
+        and future_poses_xyh.ndim == 2
+        and future_vel_body.ndim == 2
+        and future_acc_body.ndim == 2
+        and future_times_us.dtype == np.int64
+        and future_poses_xyh.dtype == np.float64
+        and future_vel_body.dtype == np.float64
+        and future_acc_body.dtype == np.float64
+        and future_times_us.flags.c_contiguous
+        and future_poses_xyh.flags.c_contiguous
+        and future_vel_body.flags.c_contiguous
+        and future_acc_body.flags.c_contiguous
+    ):
+        c_res = build_c(current_ego, future_times_us, future_poses_xyh, future_vel_body, future_acc_body, r, exact)
+        if c_res is not None:
+            times_us, times_list, linear, headings, headings_unwrapped = c_res
+            obj = cls.__new__(cls)
+            obj._trajectory_class = EgoState
+            obj._trajectory = None
+            obj._fast_ego_enabled = True
+            obj._fast_times_us = times_us
+            obj._fast_times_f64 = linear[:, 0]
+            obj._fast_times_list = times_list
+            obj._fast_linear = linear
+            obj._fast_heading_raw = headings
+            obj._fast_heading_unwrapped = headings_unwrapped
+            obj._fixed_state = [vp]
+            obj._start_time = current_ego.time_point
+            obj._end_time = TimePoint(times_list[-1])
+            obj._lazy_ego_args = (
+                current_ego,
+                future_times_us,
+                future_poses_xyh,
+                future_vel_body,
+                future_acc_body,
+            )
+            obj._function_interp_linear = None
+            obj._angular_interpolator = None
+            obj._fast_init_exact = exact
+            return obj
+
+    n = n_fut + 1
 
     times_us = np.empty(n, dtype=np.int64)
     times_us[0] = int(current_ego._time_point.time_us)
@@ -547,7 +594,7 @@ def build_trajectory_from_ego_arrays(
 
     fh = future_poses_xyh[:, 2]
     linear[1:, 0] = future_times_us.astype(np.float64)
-    if is_exact_math_mode():
+    if exact:
         linear[1:, 1] = future_poses_xyh[:, 0]
         linear[1:, 2] = future_poses_xyh[:, 1]
     else:
@@ -583,7 +630,62 @@ def build_trajectory_from_ego_arrays(
     )
     obj._function_interp_linear = None
     obj._angular_interpolator = None
-    obj._fast_init_exact = is_exact_math_mode()
+    obj._fast_init_exact = exact
+    return obj
+
+
+def build_ml_trajectory_fast(
+    cls: Type[Any],
+    predicted_poses: Any,
+    ego_history: Any,
+    future_horizon: float,
+    step_interval: float,
+) -> Optional[Any]:
+    """Fused C++20 MLPlanner post-transform + lazy InterpolatedTrajectory constructor."""
+    from nuplan._fast.geometry_cpp import get_fast_sim_cpp_raw
+
+    cpp = get_fast_sim_cpp_raw()
+    fn = getattr(cpp, "build_ml_trajectory_arrays_c", None) if cpp is not None else None
+    if fn is None:
+        return None
+    current_ego = ego_history[-1]
+    vp = current_ego.car_footprint.vehicle_parameters
+    exact = is_exact_math_mode()
+    c_res = fn(
+        predicted_poses,
+        ego_history,
+        float(future_horizon),
+        float(step_interval),
+        float(vp.rear_axle_to_center),
+        exact,
+    )
+    if c_res is None:
+        return None
+    times_us, times_list, linear, headings, headings_unwrapped, abs_poses = c_res
+
+    obj = cls.__new__(cls)
+    obj._trajectory_class = EgoState
+    obj._trajectory = None
+    obj._fast_ego_enabled = True
+    obj._fast_times_us = times_us
+    obj._fast_times_f64 = linear[:, 0]
+    obj._fast_times_list = times_list
+    obj._fast_linear = linear
+    obj._fast_heading_raw = headings
+    obj._fast_heading_unwrapped = headings_unwrapped
+    obj._fixed_state = [vp]
+    obj._start_time = current_ego._time_point
+    obj._end_time = TimePoint(times_list[-1])
+    obj._lazy_ego_args = (
+        current_ego,
+        times_us[1:],
+        abs_poses,
+        linear[1:, 3:5],
+        linear[1:, 5:7],
+    )
+    obj._function_interp_linear = None
+    obj._angular_interpolator = None
+    obj._fast_init_exact = exact
     return obj
 
 
@@ -652,12 +754,30 @@ def ensure_lazy_ego_trajectory(traj_obj: Any) -> List[Any]:
             orig_exact = getattr(
                 traj_obj, "_fast_rollout_orig_exact", getattr(traj_obj, "_fast_init_exact", is_exact_math_mode())
             )
-            wb_lazy = float(vp.wheel_base) if (int_zero_acc_y and ang_states is None) else 1.0
             prev_av = (
                 float(first_ego._dynamic_car_state._angular_velocity)
                 if (int_zero_acc_y and ang_states is None and first_ego is not None)
                 else 0.0
             )
+            cpp = get_fast_sim_cpp()
+            mat_c = getattr(cpp, "materialize_lazy_rollout_c", None) if cpp is not None else None
+            if mat_c is not None:
+                traj_obj._trajectory = mat_c(
+                    first_ego,
+                    times_list,
+                    linear,
+                    headings,
+                    centers,
+                    np.ascontiguousarray(orig_xy),
+                    1 if orig_exact else 0,
+                    vp,
+                    ang_states,
+                    1 if int_zero_acc_y else 0,
+                    prev_av,
+                    (EgoState, CarFootprint, DynamicCarState, StateSE2, StateVector2D, TimePoint),
+                )
+                return traj_obj._trajectory
+            wb_lazy = float(vp.wheel_base) if (int_zero_acc_y and ang_states is None) else 1.0
             for k in range(start_k, n):
                 h = float(headings[k])
                 cf = _CF_NEW(CarFootprint)

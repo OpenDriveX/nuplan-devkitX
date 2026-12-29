@@ -14,18 +14,30 @@ class ModelCheckpointAtEpochEnd(pl.callbacks.ModelCheckpoint):
         dirpath: Optional[str] = None,
         monitor: Optional[str] = None,
         mode: str = 'max',
+        save_safetensors: bool = False,
+        file_extension: Optional[str] = None,
     ):
         """
         Initialize the callback
         :param save_top_k: Choose how many best checkpoints we want to save:
             save_top_k == 0 means no models are saved.
             save_top_k == -1 means all models are saved.
-        :param save_last: Whether to save the last model as last.ckpt.
+        :param save_last: Whether to save the last model as last.ckpt (or last.safetensors).
         :param dirpath: Directory where the checkpoints are saved.
         :param monitor: The metrics to monitor for saving best checkpoints.
         :param mode: How we want to choose the best model: min, max or auto for the metrics we choose.
+        :param save_safetensors: Save weights in ``.safetensors`` format with ``.state.pt`` resume sidecar.
+        :param file_extension: Optional explicit checkpoint filename extension.
         """
-        super().__init__(save_last=save_last, save_top_k=save_top_k, dirpath=dirpath, monitor=monitor, mode=mode)
+        super().__init__(
+            save_last=save_last,
+            save_top_k=save_top_k,
+            dirpath=dirpath,
+            monitor=monitor,
+            mode=mode,
+            save_safetensors=save_safetensors,
+            file_extension=file_extension,
+        )
 
     def on_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         """
@@ -34,7 +46,7 @@ class ModelCheckpointAtEpochEnd(pl.callbacks.ModelCheckpoint):
         :param pl_module: LightningModule.
         """
         checkpoint_dir = Path(trainer.checkpoint_callback.dirpath).parent / 'checkpoints'
-        checkpoint_name = f'epoch={trainer.current_epoch}.ckpt'
+        checkpoint_name = f'epoch={trainer.current_epoch}{self.file_extension}'
         checkpoint_path = checkpoint_dir / checkpoint_name
         trainer.save_checkpoint(str(checkpoint_path))
 

@@ -152,3 +152,48 @@ class PlannerExpertAverageL2ErrorStatistics(MetricBase):
         self.final_heading_errors = final_heading_errors
 
         return results
+
+
+class _PlannerExpertDerivedErrorBase(MetricBase):
+    """Shared base for open-loop heading/final metrics derived from PlannerExpertAverageL2ErrorStatistics."""
+
+    _error_attr: str = ""
+    _metric_key: str = ""
+    _unit: str = ""
+
+    def __init__(
+        self,
+        name: str,
+        category: str,
+        planner_expert_average_l2_error_within_bound_metric: PlannerExpertAverageL2ErrorStatistics,
+        max_error_threshold: float,
+        metric_score_unit: Optional[str] = None,
+    ) -> None:
+        super().__init__(name=name, category=category, metric_score_unit=metric_score_unit)
+        self._planner_expert_average_l2_error_within_bound_metric = planner_expert_average_l2_error_within_bound_metric
+        self._max_error_threshold = max_error_threshold
+
+    def compute_score(
+        self,
+        scenario: AbstractScenario,
+        metric_statistics: List[Statistic],
+        time_series: Optional[TimeSeries] = None,
+    ) -> float:
+        """Inherited, see superclass."""
+        return float(max(0, 1 - metric_statistics[-1].value / self._max_error_threshold))
+
+    def compute(self, history: SimulationHistory, scenario: AbstractScenario) -> List[MetricStatistics]:
+        """Return the estimated metric."""
+        base = self._planner_expert_average_l2_error_within_bound_metric
+        results: List[MetricStatistics] = self._construct_open_loop_metric_results(
+            scenario,
+            base.comparison_horizon,
+            self._max_error_threshold,
+            metric_values=getattr(base, self._error_attr),
+            name=self._metric_key,
+            unit=self._unit,
+            timestamps_sampled=base.ego_timestamps_sampled,
+            metric_score_unit=self.metric_score_unit,
+            selected_frames=base.selected_frames,
+        )
+        return results

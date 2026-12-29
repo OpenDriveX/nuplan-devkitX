@@ -2,17 +2,37 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+    VectorLayer = gpd.GeoDataFrame
 
 Transform = npt.NDArray[np.float32]  # 4x4 homogeneous transformation matrix
 
 PointCloud = npt.NDArray[np.float32]  # Nx4 array of lidar points (TODO: wrap in dataclass)
 
-VectorLayer = gpd.GeoDataFrame
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    if name == "VectorLayer":
+        gpd = globals()["gpd"] if "gpd" in globals() else __getattr__("gpd")
+
+        globals()["VectorLayer"] = gpd.GeoDataFrame
+        return gpd.GeoDataFrame
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd", "VectorLayer"})
 
 
 class SemanticMapLayer(IntEnum):

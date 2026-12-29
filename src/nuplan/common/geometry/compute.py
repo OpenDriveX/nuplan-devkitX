@@ -1,5 +1,5 @@
 import math
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -21,7 +21,31 @@ from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
 from nuplan.common.geometry.transform import translate_laterally, translate_longitudinally
 
 _TWO_PI = 2 * np.pi
-_INTERP1D_TYPE = None
+_INTERP1D_TYPE: Any = None
+_LAZY_ATTRS = ("interp1d",)
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    global _INTERP1D_TYPE
+    if name == "interp1d":
+        from scipy.interpolate import interp1d
+
+        _INTERP1D_TYPE = interp1d
+        globals()["interp1d"] = interp1d
+        return interp1d
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 def lateral_distance(reference: StateSE2, other: Point2D) -> float:
@@ -197,17 +221,13 @@ class AngularInterpolator:
         :param states: x values for interpolation
         :param angular_states: y values for interpolation
         """
-        global _INTERP1D_TYPE
-        if _INTERP1D_TYPE is None:
-            from scipy.interpolate import interp1d as _interp1d
-
-            _INTERP1D_TYPE = _interp1d
+        interp1d_fn = _get_lazy_attr("interp1d")
         _angular_states = np.unwrap(angular_states, axis=0)
 
-        self.interpolator = _INTERP1D_TYPE(states, _angular_states, axis=0)
+        self.interpolator = interp1d_fn(states, _angular_states, axis=0)
         self._exact_x: Optional[npt.NDArray[np.float64]] = None
         self._exact_y: Optional[npt.NDArray[np.float64]] = None
-        if isinstance(self.interpolator, _INTERP1D_TYPE):
+        if _INTERP1D_TYPE is not None and isinstance(self.interpolator, _INTERP1D_TYPE):
             xs = np.asarray(states, dtype=np.float64)
             ys = np.asarray(angular_states, dtype=np.float64)
             if xs.ndim == 1 and ys.ndim >= 1 and ys.shape[0] == xs.shape[0] and xs.shape[0] >= 2:

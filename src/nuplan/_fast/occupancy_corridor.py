@@ -39,6 +39,7 @@ def fast_propagate_idm_agents_batch_algo(
         fidx.id_to_slot,
         fidx._cpp_state,
         exact_cap,
+        fidx.order_seq,
     )
     fidx.version += len(batch_items)
     fidx.lazy_count += lazy_delta

@@ -23,11 +23,7 @@ PyObject* py_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyObject* a
         PyErr_SetString(PyExc_TypeError, "state_tuple must be a 14-tuple");
         return nullptr;
     }
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
     const PrecomputedPathSegments* pre_ptr = nullptr;
     if (pre_segs_cap != nullptr && pre_segs_cap != Py_None &&
         PyCapsule_IsValid(pre_segs_cap, kPreSegsCapsuleName)) {
@@ -43,31 +39,15 @@ PyObject* py_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyObject* a
         Py_RETURN_NONE;
     }
 
-    ScopedBuffer b_buf, k_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
-    if (!b_buf.acquire(PyTuple_GET_ITEM(state_tuple, 0)) ||
-        !k_buf.acquire(PyTuple_GET_ITEM(state_tuple, 1)) ||
-        !cx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 2)) ||
-        !cy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 3)) ||
-        !hx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 4)) ||
-        !hy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 5)) ||
-        !ux_buf.acquire(PyTuple_GET_ITEM(state_tuple, 6)) ||
-        !uy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 7)) ||
-        !ehw_buf.acquire(PyTuple_GET_ITEM(state_tuple, 9))) {
+    SlotStateArrays ss;
+    if (!ss.acquire(state_tuple)) {
         return nullptr;
     }
     const ExactCorridorHit hit = corridor_query_nearest_path_exact_raw(
         static_cast<const double*>(prog_buf.view.buf),
         static_cast<const double*>(xy_buf.view.buf),
         pn, progress, q_half_w, n, self_idx,
-        static_cast<const double*>(b_buf.view.buf),
-        static_cast<const uint8_t*>(k_buf.view.buf),
-        static_cast<const double*>(cx_buf.view.buf),
-        static_cast<const double*>(cy_buf.view.buf),
-        static_cast<const double*>(hx_buf.view.buf),
-        static_cast<const double*>(hy_buf.view.buf),
-        static_cast<const double*>(ux_buf.view.buf),
-        static_cast<const double*>(uy_buf.view.buf),
-        static_cast<const double*>(ehw_buf.view.buf),
+        ss.aabbs, ss.kinds, ss.cx, ss.cy, ss.hx, ss.hy, ss.ux, ss.uy, ss.ehw,
         PyTuple_GET_ITEM(state_tuple, 8),
         PyTuple_GET_ITEM(state_tuple, 10),
         PyTuple_GET_ITEM(state_tuple, 11),
@@ -105,16 +85,8 @@ PyObject* py_planner_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyO
     const Py_ssize_t pn = prog_buf.view.shape[0];
     if (pn < 2 || n <= 0) Py_RETURN_NONE;
 
-    ScopedBuffer b_buf, k_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
-    if (!b_buf.acquire(PyTuple_GET_ITEM(state_tuple, 0)) ||
-        !k_buf.acquire(PyTuple_GET_ITEM(state_tuple, 1)) ||
-        !cx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 2)) ||
-        !cy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 3)) ||
-        !hx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 4)) ||
-        !hy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 5)) ||
-        !ux_buf.acquire(PyTuple_GET_ITEM(state_tuple, 6)) ||
-        !uy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 7)) ||
-        !ehw_buf.acquire(PyTuple_GET_ITEM(state_tuple, 9))) {
+    SlotStateArrays ss;
+    if (!ss.acquire(state_tuple)) {
         return nullptr;
     }
 
@@ -128,26 +100,15 @@ PyObject* py_planner_corridor_query_nearest_path_exact_c(PyObject* /*self*/, PyO
     const OBB2D ego_obb = make_obb(
         ego_cx, ego_cy, 0.5 * ego_l, 0.5 * ego_w, std::cos(ego_h), std::sin(ego_h));
 
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
 
     thread_local ExactCorridor q_corr;
     q_corr.build_rel(tl_q_pts.data(), qm, ox, oy, q_half_w, true);
     const ExactPlannerHit hit = planner_corridor_query_exact_corr(
         q_corr, ego_obb, n,
-        static_cast<const double*>(b_buf.view.buf),
-        static_cast<const uint8_t*>(k_buf.view.buf),
-        static_cast<const double*>(cx_buf.view.buf),
-        static_cast<const double*>(cy_buf.view.buf),
-        static_cast<const double*>(hx_buf.view.buf),
-        static_cast<const double*>(hy_buf.view.buf),
-        static_cast<const double*>(ux_buf.view.buf),
-        static_cast<const double*>(uy_buf.view.buf),
+        ss.aabbs, ss.kinds, ss.cx, ss.cy, ss.hx, ss.hy, ss.ux, ss.uy,
         PyTuple_GET_ITEM(state_tuple, 8),
-        static_cast<const double*>(ehw_buf.view.buf),
+        ss.ehw,
         PyTuple_GET_ITEM(state_tuple, 10),
         PyTuple_GET_ITEM(state_tuple, 11),
         ego_token_obj,
@@ -190,10 +151,7 @@ PyObject* py_build_precomputed_path_segments_c(PyObject* /*self*/, PyObject* arg
 // ---------------------------------------------------------------------------
 
 void exact_corridor_cache_swap_pop(PyObject* cap, Py_ssize_t slot, Py_ssize_t last) noexcept {
-    if (!cap || cap == Py_None || !PyCapsule_IsValid(cap, kExactCorrCacheName)) {
-        return;
-    }
-    auto* c = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(cap, kExactCorrCacheName));
+    auto* c = unwrap_exact_corr_cache(cap);
     if (!c) return;
     const size_t su = static_cast<size_t>(slot);
     const size_t lu = static_cast<size_t>(last);
@@ -288,11 +246,7 @@ PyObject* py_upsert_idm_path_range_exact_c(PyObject* /*self*/, PyObject* args) {
         std::isfinite(x) && std::isfinite(y) && std::isfinite(h) &&
         std::isfinite(ahx) && std::isfinite(ahy) && std::isfinite(hw);
 
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
 
     auto* b_arr = static_cast<double*>(bounds_buf.view.buf);
     auto* k_arr = static_cast<uint8_t*>(kinds_buf.view.buf);
@@ -489,11 +443,7 @@ PyObject* py_upsert_corridor_rel_exact_c(PyObject* /*self*/, PyObject* args) {
         }
     }
 
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
 
     auto* b_arr = static_cast<double*>(bounds_buf.view.buf);
     auto* k_arr = static_cast<uint8_t*>(kinds_buf.view.buf);
@@ -892,39 +842,27 @@ PyObject* py_exact_corridor_slot_dist_geom_c(PyObject* /*self*/, PyObject* args)
     if (slot < 0 || !PyTuple_Check(state_tuple) || PyTuple_GET_SIZE(state_tuple) != 14) {
         Py_RETURN_NONE;
     }
-    ExactCorridorCache* corr_cache = nullptr;
-    if (exact_cache_cap != nullptr && exact_cache_cap != Py_None &&
-        PyCapsule_IsValid(exact_cache_cap, kExactCorrCacheName)) {
-        corr_cache = static_cast<ExactCorridorCache*>(PyCapsule_GetPointer(exact_cache_cap, kExactCorrCacheName));
-    }
+    ExactCorridorCache* corr_cache = unwrap_exact_corr_cache(exact_cache_cap);
     ExactGeomSet gs;
     if (!extract_py_geom_exact(geom_obj, gs)) {
         Py_RETURN_NONE;
     }
 
-    ScopedBuffer b_buf, k_buf, cx_buf, cy_buf, hx_buf, hy_buf, ux_buf, uy_buf, ehw_buf;
-    if (!b_buf.acquire(PyTuple_GET_ITEM(state_tuple, 0)) ||
-        !k_buf.acquire(PyTuple_GET_ITEM(state_tuple, 1)) ||
-        !cx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 2)) ||
-        !cy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 3)) ||
-        !hx_buf.acquire(PyTuple_GET_ITEM(state_tuple, 4)) ||
-        !hy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 5)) ||
-        !ux_buf.acquire(PyTuple_GET_ITEM(state_tuple, 6)) ||
-        !uy_buf.acquire(PyTuple_GET_ITEM(state_tuple, 7)) ||
-        !ehw_buf.acquire(PyTuple_GET_ITEM(state_tuple, 9))) {
+    SlotStateArrays ss;
+    if (!ss.acquire(state_tuple)) {
         return nullptr;
     }
-    const auto* b_arr = static_cast<const double*>(b_buf.view.buf);
-    const auto* k_arr = static_cast<const uint8_t*>(k_buf.view.buf);
-    const auto* cx_arr = static_cast<const double*>(cx_buf.view.buf);
-    const auto* cy_arr = static_cast<const double*>(cy_buf.view.buf);
-    const auto* hx_arr = static_cast<const double*>(hx_buf.view.buf);
-    const auto* hy_arr = static_cast<const double*>(hy_buf.view.buf);
-    const auto* ux_arr = static_cast<const double*>(ux_buf.view.buf);
-    const auto* uy_arr = static_cast<const double*>(uy_buf.view.buf);
-    const auto* ehw_arr = static_cast<const double*>(ehw_buf.view.buf);
+    const auto* b_arr = ss.aabbs;
+    const auto* k_arr = ss.kinds;
+    const auto* cx_arr = ss.cx;
+    const auto* cy_arr = ss.cy;
+    const auto* hx_arr = ss.hx;
+    const auto* hy_arr = ss.hy;
+    const auto* ux_arr = ss.ux;
+    const auto* uy_arr = ss.uy;
+    const auto* ehw_arr = ss.ehw;
 
-    if (slot >= k_buf.view.shape[0]) {
+    if (slot >= ss.k_buf.view.shape[0]) {
         Py_RETURN_NONE;
     }
     const uint8_t kind = k_arr[slot];

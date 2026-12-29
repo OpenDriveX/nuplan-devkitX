@@ -75,11 +75,16 @@ nuboard-export = [
 ]
 torch = [
     "casadi>=3.6",
-    "torch>=2.1",
+    "torch>=2.16.0",
     "torchvision>=0.16",
     "torchmetrics>=1.2",
-    "timm>=0.9",
+    "timm>=1.0.20",
+    "safetensors>=0.8.0",
+    "trackio>=0.47.1",
     "scalene>=1.5",
+]
+accelerate = [
+    "accelerate>=1.16",
 ]
 dev = [
     "cibuildwheel>=3.0; python_version >= '3.11'",
@@ -97,10 +102,12 @@ all = [
     "urllib3>=2.0",
     "casadi>=3.6",
     "playwright>=1.45",
-    "torch>=2.1",
+    "torch>=2.16.0",
     "torchvision>=0.16",
     "torchmetrics>=1.2",
-    "timm>=0.9",
+    "timm>=1.0.20",
+    "safetensors>=0.8.0",
+    "trackio>=0.47.1",
     "scalene>=1.5",
 ]
 

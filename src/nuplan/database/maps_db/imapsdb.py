@@ -1,9 +1,25 @@
-from abc import ABC, abstractmethod
-from typing import Sequence
+from __future__ import annotations
 
-import geopandas as gpd
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any, Sequence
 
 from nuplan.database.maps_db.layer import MapLayer
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd"})
 
 
 class IMapsDB(ABC):

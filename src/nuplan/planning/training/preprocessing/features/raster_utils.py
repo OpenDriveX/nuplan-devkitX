@@ -2,12 +2,22 @@ from __future__ import annotations
 
 from array import array
 from copy import deepcopy
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial.transform import Rotation as R
+
+_MAP_ALIGN_TRANSFORM = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+
+def __getattr__(name: str) -> object:
+    if name == "R":
+        from scipy.spatial.transform import Rotation as _R
+
+        globals()["R"] = _R
+        return _R
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.agent_state import AgentState
@@ -87,9 +97,8 @@ def _get_layer_coords(
     if len(geometry):
         global_transform = np.linalg.inv(agent.center.as_matrix())
 
-        # By default the map is right-oriented, this makes it top-oriented.
-        map_align_transform = R.from_euler('z', 90, degrees=True).as_matrix().astype(np.float32)
-        transform = map_align_transform @ global_transform
+        # By default the map is right-oriented, this makes it top-oriented (exact +90 deg Z rotation).
+        transform = _MAP_ALIGN_TRANSFORM @ global_transform
 
         if map_layer_geometry == 'polygon':
             _object_coords = _polygon_to_coords(geometry)
@@ -216,6 +225,41 @@ def get_roadmap_raster(
     return roadmap_raster
 
 
+def _rasterize_agent_boxes(
+    focus_center: StateSE2,
+    tracked_objects: Any,
+    x_range: Tuple[float, float],
+    y_range: Tuple[float, float],
+    raster_shape: Tuple[int, int],
+    polygon_bit_shift: int,
+) -> npt.NDArray[np.float32]:
+    xmin, xmax = x_range
+    ymin, ymax = y_range
+    height, width = raster_shape
+    agents_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
+
+    global_to_ego = np.linalg.inv(focus_center.as_matrix())
+    north_aligned_transform = StateSE2(0, 0, np.pi / 2).as_matrix()
+
+    for tracked_object in tracked_objects:
+        raster_object_pose = StateSE2.from_matrix(
+            north_aligned_transform @ global_to_ego @ tracked_object.center.as_matrix()
+        )
+        if not (xmin < raster_object_pose.x < xmax and ymin < raster_object_pose.y < ymax):
+            continue
+        box_bottom_corners = OrientedBox(
+            raster_object_pose, tracked_object.box.length, tracked_object.box.width, tracked_object.box.height
+        ).all_corners()
+        x_corners = (np.asarray([c.x for c in box_bottom_corners]) - xmin) / (xmax - xmin) * width
+        y_corners = (np.asarray([c.y for c in box_bottom_corners]) - ymin) / (ymax - ymin) * height
+        box_2d_coords = (np.expand_dims(np.stack([x_corners, y_corners], axis=1), axis=0) * 2**polygon_bit_shift).astype(
+            np.int32
+        )
+        cv2.fillPoly(agents_raster, box_2d_coords, color=1.0, shift=polygon_bit_shift, lineType=cv2.LINE_AA)
+
+    return np.ascontiguousarray(np.flip(np.asarray(agents_raster), axis=0), dtype=np.float32)
+
+
 def get_agents_raster(
     ego_state: EgoState,
     detections: DetectionsTracks,
@@ -224,65 +268,15 @@ def get_agents_raster(
     raster_shape: Tuple[int, int],
     polygon_bit_shift: int = 9,
 ) -> npt.NDArray[np.float32]:
-    """
-    Construct the agents layer of the raster by transforming all detected boxes around the agent
-    and creating polygons of them in a raster grid.
-    :param ego_state: SE2 state of ego.
-    :param detections: list of 3D bounding box of detected agents.
-    :param x_range: [m] min and max range from the edges of the grid in x direction.
-    :param y_range: [m] min and max range from the edges of the grid in y direction.
-    :param raster_shape: shape of the target raster.
-    :param polygon_bit_shift: bit shift of the polygon used in opencv.
-    :return: constructed agents raster layer.
-    """
-    xmin, xmax = x_range
-    ymin, ymax = y_range
-    width, height = raster_shape
-
-    agents_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
-
-    ego_to_global = ego_state.rear_axle.as_matrix()
-    global_to_ego = np.linalg.inv(ego_to_global)
-    north_aligned_transform = StateSE2(0, 0, np.pi / 2).as_matrix()
-
-    # Retrieve the scenario's boxes.
-    tracked_objects = [deepcopy(tracked_object) for tracked_object in detections.tracked_objects]
-
-    for tracked_object in tracked_objects:
-        # Transform the box relative to agent.
-        raster_object_matrix = north_aligned_transform @ global_to_ego @ tracked_object.center.as_matrix()
-        raster_object_pose = StateSE2.from_matrix(raster_object_matrix)
-        # Filter out boxes outside the raster.
-        valid_x = x_range[0] < raster_object_pose.x < x_range[1]
-        valid_y = y_range[0] < raster_object_pose.y < y_range[1]
-        if not (valid_x and valid_y):
-            continue
-
-        # Get the 2D coordinate of the detected agents.
-        raster_oriented_box = OrientedBox(
-            raster_object_pose, tracked_object.box.length, tracked_object.box.width, tracked_object.box.height
-        )
-        box_bottom_corners = raster_oriented_box.all_corners()
-        x_corners = np.asarray([corner.x for corner in box_bottom_corners])  # type: ignore
-        y_corners = np.asarray([corner.y for corner in box_bottom_corners])  # type: ignore
-
-        # Discretize
-        y_corners = (y_corners - ymin) / (ymax - ymin) * height  # type: ignore
-        x_corners = (x_corners - xmin) / (xmax - xmin) * width  # type: ignore
-
-        box_2d_coords = np.stack([x_corners, y_corners], axis=1)  # type: ignore
-        box_2d_coords = np.expand_dims(box_2d_coords, axis=0)
-
-        # Draw the box as a filled polygon on the raster layer.
-        box_2d_coords = (box_2d_coords * 2**polygon_bit_shift).astype(np.int32)
-        cv2.fillPoly(agents_raster, box_2d_coords, color=1.0, shift=polygon_bit_shift, lineType=cv2.LINE_AA)
-
-    # Flip the agents_raster along the horizontal axis.
-    agents_raster = np.asarray(agents_raster)
-    agents_raster = np.flip(agents_raster, axis=0)
-    agents_raster = np.ascontiguousarray(agents_raster, dtype=np.float32)
-
-    return agents_raster
+    """Construct the agents layer of the raster around ego."""
+    return _rasterize_agent_boxes(
+        ego_state.rear_axle,
+        [deepcopy(tracked_object) for tracked_object in detections.tracked_objects],
+        x_range,
+        y_range,
+        raster_shape,
+        polygon_bit_shift,
+    )
 
 
 def get_focus_agent_raster(
@@ -321,61 +315,10 @@ def get_non_focus_agents_raster(
     raster_shape: Tuple[int, int],
     polygon_bit_shift: int = 9,
 ) -> npt.NDArray[np.float32]:
-    """
-    Construct the agents layer of the raster by transforming all other agents around the focus agent
-    and creating polygons of them in a raster grid.
-    :param focus_agent: focus agent used for rasterization.
-    :param other agents: list of agents including the ego AV but excluding the focus agent.
-    :param x_range: [m] min and max range from the edges of the grid in x direction.
-    :param y_range: [m] min and max range from the edges of the grid in y direction.
-    :param raster_shape: shape of the target raster.
-    :param polygon_bit_shift: bit shift of the polygon used in opencv.
-    :return: constructed agents raster layer.
-    """
-    xmin, xmax = x_range
-    ymin, ymax = y_range
-    width, height = raster_shape
-
-    agents_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
-
-    ego_to_global = focus_agent.center.as_matrix()
-    global_to_ego = np.linalg.inv(ego_to_global)
-    north_aligned_transform = StateSE2(0, 0, np.pi / 2).as_matrix()
-
-    for tracked_object in other_agents:
-        raster_object_matrix = north_aligned_transform @ global_to_ego @ tracked_object.center.as_matrix()
-        raster_object_pose = StateSE2.from_matrix(raster_object_matrix)
-        # Filter out boxes outside the raster.
-        valid_x = x_range[0] < raster_object_pose.x < x_range[1]
-        valid_y = y_range[0] < raster_object_pose.y < y_range[1]
-        if not (valid_x and valid_y):
-            continue
-
-        # Get the 2D coordinate of the detected agents.
-        raster_oriented_box = OrientedBox(
-            raster_object_pose, tracked_object.box.length, tracked_object.box.width, tracked_object.box.height
-        )
-        box_bottom_corners = raster_oriented_box.all_corners()
-        x_corners = np.asarray([corner.x for corner in box_bottom_corners])  # type: ignore
-        y_corners = np.asarray([corner.y for corner in box_bottom_corners])  # type: ignore
-
-        # Discretize
-        y_corners = (y_corners - ymin) / (ymax - ymin) * height  # type: ignore
-        x_corners = (x_corners - xmin) / (xmax - xmin) * width  # type: ignore
-
-        box_2d_coords = np.stack([x_corners, y_corners], axis=1)  # type: ignore
-        box_2d_coords = np.expand_dims(box_2d_coords, axis=0)
-
-        # Draw the box as a filled polygon on the raster layer.
-        box_2d_coords = (box_2d_coords * 2**polygon_bit_shift).astype(np.int32)
-        cv2.fillPoly(agents_raster, box_2d_coords, color=1.0, shift=polygon_bit_shift, lineType=cv2.LINE_AA)
-
-    # Flip the agents_raster along the horizontal axis.
-    agents_raster = np.asarray(agents_raster)
-    agents_raster = np.flip(agents_raster, axis=0)
-    agents_raster = np.ascontiguousarray(agents_raster, dtype=np.float32)
-
-    return agents_raster
+    """Construct the agents layer of the raster around the focus agent."""
+    return _rasterize_agent_boxes(
+        focus_agent.center, other_agents, x_range, y_range, raster_shape, polygon_bit_shift
+    )
 
 
 def get_ego_raster(
@@ -406,38 +349,26 @@ def get_ego_raster(
     return np.asarray(ego_raster)
 
 
-def get_baseline_paths_raster(
+def _rasterize_baseline_paths(
     focus_agent: AgentState,
     map_api: AbstractMap,
     x_range: Tuple[float, float],
     y_range: Tuple[float, float],
     raster_shape: Tuple[int, int],
     resolution: float,
-    baseline_path_thickness: int = 1,
+    baseline_path_thickness: int,
+    traffic_light_connectors: Optional[Dict[TrafficLightStatusType, List[str]]] = None,
 ) -> npt.NDArray[np.float32]:
-    """
-    Construct the baseline paths layer by converting vector map to raster map.
-    This funciton is for ego raster model, the baselin path only has one channel.
-    :param ego_state: SE2 state of ego.
-    :param map_api: map api
-    :param x_range: [m] min and max range from the edges of the grid in x direction.
-    :param y_range: [m] min and max range from the edges of the grid in y direction.
-    :param raster_shape: shape of the target raster.
-    :param resolution: [m] pixel size in meters.
-    :param baseline_path_thickness: [pixel] the thickness of polylines used in opencv.
-    :return baseline_paths_raster: the constructed baseline paths layer.
-    """
-    # Assume the raster has a square shape.
     if (x_range[1] - x_range[0]) != (y_range[1] - y_range[0]):
         raise ValueError(
-            f'Raster shape is assumed to be square but got width: \
-            {y_range[1] - y_range[0]} and height: {x_range[1] - x_range[0]}'
+            f'Raster shape is assumed to be square but got width: '
+            f'{y_range[1] - y_range[0]} and height: {x_range[1] - x_range[0]}'
         )
-
     radius = (x_range[1] - x_range[0]) / 2
-    baseline_paths_raster: npt.NDArray[np.float32] = np.zeros(raster_shape, dtype=np.float32)
+    out_shape = (*raster_shape, 3) if traffic_light_connectors is not None else raster_shape
+    baseline_paths_raster: npt.NDArray[np.float32] = np.zeros(out_shape, dtype=np.float32)
 
-    for map_features in ['LANE', 'LANE_CONNECTOR']:
+    for map_features in ('LANE', 'LANE_CONNECTOR'):
         baseline_paths_coords, lane_ids = _get_layer_coords(
             agent=focus_agent,
             map_api=map_api,
@@ -445,7 +376,15 @@ def get_baseline_paths_raster(
             map_layer_geometry='linestring',
             radius=radius,
         )
-        lane_colors: npt.NDArray[np.uint8] = np.ones(len(lane_ids)).astype(np.uint8)
+        if traffic_light_connectors is None:
+            lane_colors: npt.NDArray[np.uint8] = np.ones(len(lane_ids), dtype=np.uint8)
+        else:
+            lane_ids_arr = np.asarray(lane_ids)
+            lane_colors = np.full((len(lane_ids), 3), BASELINE_TL_COLOR[TrafficLightStatusType.UNKNOWN], dtype=np.uint8)
+            if len(traffic_light_connectors) > 0:
+                for tl_status in TrafficLightStatusType:
+                    if tl_status != TrafficLightStatusType.UNKNOWN and len(traffic_light_connectors[tl_status]) > 0:
+                        lane_colors[np.isin(lane_ids_arr, traffic_light_connectors[tl_status])] = BASELINE_TL_COLOR[tl_status]
         baseline_paths_raster = _draw_linestring_image(
             image=baseline_paths_raster,
             object_coords=baseline_paths_coords,
@@ -455,10 +394,22 @@ def get_baseline_paths_raster(
             lane_colors=lane_colors,
         )
 
-    # Flip the agents_raster along the horizontal axis.
-    baseline_paths_raster = np.flip(baseline_paths_raster, axis=0)
-    baseline_paths_raster = np.ascontiguousarray(baseline_paths_raster, dtype=np.float32)
-    return baseline_paths_raster
+    return np.ascontiguousarray(np.flip(baseline_paths_raster, axis=0), dtype=np.float32)
+
+
+def get_baseline_paths_raster(
+    focus_agent: AgentState,
+    map_api: AbstractMap,
+    x_range: Tuple[float, float],
+    y_range: Tuple[float, float],
+    raster_shape: Tuple[int, int],
+    resolution: float,
+    baseline_path_thickness: int = 1,
+) -> npt.NDArray[np.float32]:
+    """Construct the 1-channel baseline paths layer."""
+    return _rasterize_baseline_paths(
+        focus_agent, map_api, x_range, y_range, raster_shape, resolution, baseline_path_thickness, None
+    )
 
 
 def get_baseline_paths_agents_raster(
@@ -471,61 +422,7 @@ def get_baseline_paths_agents_raster(
     traffic_light_connectors: Dict[TrafficLightStatusType, List[str]],
     baseline_path_thickness: int = 1,
 ) -> npt.NDArray[np.float32]:
-    """
-    Construct the baseline paths layer by converting vector map to raster map.
-    This function is for agents raster model, it has 3 channels for baseline path.
-    :param focus_agent: agent state representing ego.
-    :param map_api: map api
-    :param x_range: [m] min and max range from the edges of the grid in x direction.
-    :param y_range: [m] min and max range from the edges of the grid in y direction.
-    :param raster_shape: shape of the target raster.
-    :param resolution: [m] pixel size in meters.
-    :param traffic_light_connectors: a dict mapping tl status type to a list of lane ids in this status.
-    :param baseline_path_thickness: [pixel] the thickness of polylines used in opencv.
-    :return baseline_paths_raster: the constructed baseline paths layer.
-    """
-    # Assume the raster has a square shape.
-    if (x_range[1] - x_range[0]) != (y_range[1] - y_range[0]):
-        raise ValueError(
-            f'Raster shape is assumed to be square but got width: \
-            {y_range[1] - y_range[0]} and height: {x_range[1] - x_range[0]}'
-        )
-
-    radius = (x_range[1] - x_range[0]) / 2
-    baseline_paths_raster: npt.NDArray[np.float32] = np.zeros((*raster_shape, 3), dtype=np.float32)
-
-    for map_features in ['LANE', 'LANE_CONNECTOR']:
-        baseline_paths_coords, lane_ids = _get_layer_coords(
-            agent=focus_agent,
-            map_api=map_api,
-            map_layer_name=SemanticMapLayer[map_features],
-            map_layer_geometry='linestring',
-            radius=radius,
-        )
-
-        # Get a list indicating the color of each lane
-        lane_ids = np.asarray(lane_ids)  # type: ignore
-        lane_colors: npt.NDArray[np.uint8] = np.full(
-            (len(lane_ids), 3), BASELINE_TL_COLOR[TrafficLightStatusType.UNKNOWN], dtype=np.uint8
-        )
-
-        # If we have valid traffic light informaiton for intersection connectors
-        if len(traffic_light_connectors) > 0:
-            for tl_status in TrafficLightStatusType:
-                if tl_status != TrafficLightStatusType.UNKNOWN and len(traffic_light_connectors[tl_status]) > 0:
-                    lanes_in_tl_status = np.isin(lane_ids, traffic_light_connectors[tl_status])
-                    lane_colors[lanes_in_tl_status] = BASELINE_TL_COLOR[tl_status]
-
-        baseline_paths_raster = _draw_linestring_image(
-            image=baseline_paths_raster,
-            object_coords=baseline_paths_coords,
-            radius=radius,
-            resolution=resolution,
-            baseline_path_thickness=baseline_path_thickness,
-            lane_colors=lane_colors,
-        )
-
-    # Flip the agents_raster along the horizontal axis.
-    baseline_paths_raster = np.flip(baseline_paths_raster, axis=0)
-    baseline_paths_raster = np.ascontiguousarray(baseline_paths_raster, dtype=np.float32)
-    return baseline_paths_raster
+    """Construct the 3-channel baseline paths layer with traffic light status."""
+    return _rasterize_baseline_paths(
+        focus_agent, map_api, x_range, y_range, raster_shape, resolution, baseline_path_thickness, traffic_light_connectors
+    )

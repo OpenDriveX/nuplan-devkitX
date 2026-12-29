@@ -4,10 +4,9 @@ from typing import Any, Callable, Dict, Optional, cast
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler, OneCycleLR
+from torch.optim.lr_scheduler import LRScheduler, OneCycleLR, SequentialLR
 
 from nuplan.planning.script.builders.utils.utils_type import is_target_type
-from nuplan.planning.utils.lr_schedulers.sequential_lr_scheduler import SequentialLR
 
 logger = logging.getLogger(__name__)
 

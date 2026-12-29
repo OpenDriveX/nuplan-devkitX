@@ -23,16 +23,27 @@ from nuplan.common.utils.interpolatable_state import InterpolatableState
 from nuplan.common.utils.split_state import SplitState
 from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
 
-sp_interp: Any = None
+_LAZY_ATTRS = ("sp_interp",)
 
 
 def _get_sp_interp() -> Any:
-    global sp_interp
-    if sp_interp is None:
-        import scipy.interpolate as _sp_interp
+    module_globals = globals()
+    if "sp_interp" in module_globals:
+        return module_globals["sp_interp"]
+    return __getattr__("sp_interp")
 
-        sp_interp = _sp_interp
-    return sp_interp
+
+def __getattr__(name: str) -> Any:
+    if name == "sp_interp":
+        import scipy.interpolate as sp_interp
+
+        globals()["sp_interp"] = sp_interp
+        return sp_interp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 class InterpolatedTrajectory(AbstractTrajectory):
@@ -46,16 +57,18 @@ class InterpolatedTrajectory(AbstractTrajectory):
         assert trajectory, "Trajectory can't be empty!"
         assert isinstance(trajectory[0], InterpolatableState)
         self._trajectory_class = trajectory[0].__class__
-        assert all(isinstance(point, self._trajectory_class) for point in trajectory)
         if len(trajectory) <= 1:
+            assert all(isinstance(point, self._trajectory_class) for point in trajectory)
             raise ValueError(f"There is not enough states in trajectory: {len(trajectory)}!")
 
         self._trajectory = trajectory
         self._fast_ego_enabled = is_fast_enabled() and self._trajectory_class is EgoState
 
         if self._fast_ego_enabled:
-            init_fast_ego_trajectory(self, trajectory)  # type: ignore[arg-type]
+            init_fast_ego_trajectory(self, trajectory, validate_cls=EgoState)  # type: ignore[arg-type]
             return
+
+        assert all(isinstance(point, self._trajectory_class) for point in trajectory)
 
         # Time points for interpolation axis
         time_series = [point.time_us for point in trajectory]

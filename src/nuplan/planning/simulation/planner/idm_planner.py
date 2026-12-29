@@ -116,10 +116,11 @@ class IDMPlanner(AbstractIDMPlanner):
             and "_get_red_light_leading_idm_state" not in self.__dict__
         ):
             cpp_mod = get_fast_sim_cpp()
+            exact_mode = is_exact_math_mode()
             plan_fn = (
                 getattr(
                     cpp_mod,
-                    "idm_planner_plan_exact_c" if is_exact_math_mode() else "idm_planner_plan_algo_c",
+                    "idm_planner_plan_exact_c" if exact_mode else "idm_planner_plan_algo_c",
                     None,
                 )
                 if cpp_mod is not None
@@ -162,6 +163,7 @@ class IDMPlanner(AbstractIDMPlanner):
                                     poly = lane_conn.polygon
                                     lc_cache[id_] = poly
                                 red_obj: Any = poly
+                                hcap_val: Any = None
                                 if build_red_hits is not None:
                                     cached_hits = hits_cache.get(id_)
                                     if cached_hits is None or cached_hits[0] is not pre_cap:
@@ -170,8 +172,13 @@ class IDMPlanner(AbstractIDMPlanner):
                                     else:
                                         hcap = cached_hits[1]
                                     if hcap is not None:
-                                        red_obj = hcap
-                                red_entries.append((f"{self._red_light_token}_{id_}", red_obj))
+                                        hcap_val = hcap
+                                        if exact_mode:
+                                            red_obj = hcap
+                                if exact_mode or hcap_val is None:
+                                    red_entries.append((f"{self._red_light_token}_{id_}", red_obj))
+                                else:
+                                    red_entries.append((f"{self._red_light_token}_{id_}", poly, hcap_val))
 
                 n_samples = self._planned_trajectory_samples
                 n_tot = n_samples + 1
@@ -200,7 +207,11 @@ class IDMPlanner(AbstractIDMPlanner):
                     float(self._occupancy_map_radius),
                     ego_path._progress_arr,  # type: ignore[attr-defined]
                     ego_path._xy_arr,  # type: ignore[attr-defined]
-                    getattr(ego_path, "_h_raw_arr", ego_path._h_unwrapped_arr),  # type: ignore[attr-defined]
+                    (
+                        getattr(ego_path, "_h_raw_arr", ego_path._h_unwrapped_arr)
+                        if exact_mode
+                        else ego_path._h_unwrapped_arr
+                    ),  # type: ignore[attr-defined]
                     float(ego_path._start_progress),  # type: ignore[attr-defined]
                     float(ego_path._end_progress),  # type: ignore[attr-defined]
                     pre_cap,
@@ -212,7 +223,8 @@ class IDMPlanner(AbstractIDMPlanner):
                     headings,
                     centers,
                     self._get_ego_path_linestring_xy(),
-                    self._get_ego_path_linestring_exact_index(),
+                    self._get_ego_path_linestring_exact_index() if exact_mode else None,
+                    None if exact_mode else self._ego_path_linestring,
                 )
                 return build_lazy_rollout_trajectory(
                     InterpolatedTrajectory,

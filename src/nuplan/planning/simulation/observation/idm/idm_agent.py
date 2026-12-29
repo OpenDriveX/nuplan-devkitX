@@ -455,17 +455,34 @@ class IDMAgent:
         # Caching
         exact_mode = is_exact_math_mode()
         fast_mode = is_fast_enabled()
+        has_pred = bool(num_samples and sampling_time)
+        pred_key = (int(num_samples), float(sampling_time)) if has_pred else None
         if (
             not self._requires_state_update
             and self._full_agent_state is not None
             and self._fast_state_exact == exact_mode
+            and (
+                (not has_pred and (self._path is None or not self._full_agent_state._predictions))
+                or (
+                    has_pred
+                    and (
+                        (not exact_mode and not self._full_agent_state._predictions)
+                        or (
+                            bool(self._full_agent_state._predictions)
+                            and getattr(self, "_fast_state_pred_key", None) == pred_key
+                        )
+                    )
+                )
+            )
             and (fast_mode or self._full_agent_state._velocity._array is not None)
         ):
             return self._full_agent_state
 
         if self._path is not None:
-            if fast_mode and not (num_samples and sampling_time) and self._path._fast_enabled:
-                return fast_build_idm_agent_state(self, progress, exact_mode)
+            if fast_mode and not has_pred and self._path._fast_enabled:
+                ag = fast_build_idm_agent_state(self, progress, exact_mode)
+                self._fast_state_pred_key = None
+                return ag
 
             init_pose = self._path.get_state_at_progress(progress)
             box = OrientedBox.from_new_pose(
@@ -473,7 +490,7 @@ class IDMAgent:
             )
             future_trajectory = None
 
-            if num_samples and sampling_time:
+            if has_pred:
                 progress_samples = [
                     self._clamp_progress(progress + self.velocity * sampling_time * (step + 1))
                     for step in range(num_samples)
@@ -515,6 +532,7 @@ class IDMAgent:
             self._fast_pose_h = self._initial_state.box._center.heading
         self._requires_state_update = False
         self._fast_state_exact = exact_mode
+        self._fast_state_pred_key = pred_key
         return self._full_agent_state
 
     def _clamp_progress(self, progress: float) -> float:

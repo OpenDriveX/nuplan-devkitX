@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional, Tuple, Type
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
 from nuplan.planning.simulation.callback.multi_callback import MultiCallback
@@ -48,8 +49,17 @@ class Simulation:
         self._scenario = simulation_setup.scenario
         self._callback = MultiCallback([]) if callback is None else callback
 
-        # History where the steps of a simulation are stored
-        self._history = SimulationHistory(self._scenario.map_api, self._scenario.get_mission_goal())
+        # History where the steps of a simulation are stored.
+        # In fast mode, defer eager map_api / mission_goal resolution until first access so
+        # build_simulations avoids opening all city GPKG maps in the parent process before execution.
+        if is_fast_enabled():
+            scen = self._scenario
+            self._history = SimulationHistory(
+                lambda _s=scen: _s.map_api,
+                lambda _s=scen: _s.get_mission_goal(),
+            )
+        else:
+            self._history = SimulationHistory(self._scenario.map_api, self._scenario.get_mission_goal())
 
         # Rolling window of past states
         # We add self._scenario.database_interval to the buffer duration here to ensure that the minimum
@@ -203,6 +213,44 @@ class Simulation:
         :return History from the simulation.
         """
         return self._history
+
+    @classmethod
+    def _try_fast_execute_runners(
+        cls,
+        runners: Any,
+        *,
+        worker: Any,
+        num_gpus: Optional[Any] = None,
+        num_cpus: Optional[int] = None,
+        exit_on_failure: bool = False,
+        verbose: bool = False,
+    ) -> Optional[Any]:
+        """Try GIL-free C++20 native batch execution for stock & external-planner Simulation runners."""
+        if cls is not Simulation:
+            return None
+        from nuplan._fast.native_eval import try_fast_execute_nuplan_runners
+
+        res = try_fast_execute_nuplan_runners(
+            runners,
+            worker=worker,
+            num_gpus=num_gpus,
+            num_cpus=num_cpus,
+            exit_on_failure=exit_on_failure,
+            verbose=verbose,
+        )
+        if res is not None:
+            return res
+
+        from nuplan._fast.external_eval import try_fast_execute_external_planner_runners
+
+        return try_fast_execute_external_planner_runners(
+            runners,
+            worker=worker,
+            num_gpus=num_gpus,
+            num_cpus=num_cpus,
+            exit_on_failure=exit_on_failure,
+            verbose=verbose,
+        )
 
     @property
     def history_buffer(self) -> SimulationHistoryBuffer:

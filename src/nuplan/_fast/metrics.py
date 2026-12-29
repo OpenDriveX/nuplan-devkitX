@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import decimal
 import math
+import sys
 import threading
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Type
 
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
 
 from nuplan._fast.config import is_exact_math_mode
+
+if TYPE_CHECKING:
+    import pandas as pd
+
 from nuplan._fast.exact_math import exact_agent_relative_angle, exact_swept_obb_ttc_polar
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan.common.actor_state.agent import Agent
@@ -21,6 +25,27 @@ from nuplan.common.actor_state.oriented_box import OrientedBox, in_collision
 from nuplan.common.actor_state.state_representation import StateSE2
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pd":
+        import pandas as pd
+
+        globals()["pd"] = pd
+        return pd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pd"})
 
 _RAD_30 = float(np.deg2rad(30))
 _RAD_150 = float(np.deg2rad(150))
@@ -269,7 +294,14 @@ def fast_savgol_filter(
 
         return savgol_filter(arr, window_length=w, polyorder=p, deriv=d, delta=delta, axis=axis)
 
-    if exact or (arr.dtype == np.float64 and math.isfinite(dt) and dt > 0.0 and w >= 2 and get_fast_sim_cpp() is not None):
+    if exact or (
+        arr.dtype == np.float64
+        and math.isfinite(dt)
+        and dt > 0.0
+        and w >= 2
+        and "scipy.signal" not in sys.modules
+        and get_fast_sim_cpp() is not None
+    ):
         if not math.isfinite(dt) or dt <= 0.0:
             from scipy.signal import savgol_filter
 
@@ -652,7 +684,7 @@ def fast_compute_ttc_projection(
     return None
 
 
-def fast_compute_ttc_exact(
+def _compute_ttc_loop(
     ego_states: List[EgoState],
     ego_timestamps: npt.NDArray[np.int64],
     ego_velocities: npt.NDArray[np.float64],
@@ -661,24 +693,15 @@ def fast_compute_ttc_exact(
     timestamps_at_fault_collisions: List[int],
     timestamps_in_common_or_connected_route_objs: List[int],
     map_api: AbstractMap,
-    time_horizon: float,
     stopped_speed_threshold: float,
+    inter_mask: Optional[npt.NDArray[np.uint8]],
+    solve_frame_fn: Any,
 ) -> npt.NDArray[np.float64]:
-    """Continuous-time analytical swept-OBB SAT TTC across the full history (<= 1e-14 s error)."""
-    n_frames = len(ego_states)
-    out = np.full(n_frames, np.inf, dtype=np.float64)
+    out = np.full(len(ego_states), np.inf, dtype=np.float64)
     at_fault_set = set(timestamps_at_fault_collisions)
     common_set = set(timestamps_in_common_or_connected_route_objs)
-    collision_time_dict = {
-        collision.timestamp: list(collision.collisions_id_data.keys()) for collision in all_collisions
-    }
+    collision_time_dict = {c.timestamp: list(c.collisions_id_data.keys()) for c in all_collisions}
     collided_track_ids: Set[str] = set()
-
-    cpp = get_fast_sim_cpp()
-    frame_c = getattr(cpp, "compute_ttc_frame_exact_c", None) if cpp is not None else None
-    rad30 = _RAD_30
-    rad150 = _RAD_150
-
     for idx, (ego_state, ts, ego_spd, obs) in enumerate(
         zip(ego_states, ego_timestamps, ego_velocities, observations)
     ):
@@ -692,71 +715,75 @@ def fast_compute_ttc_exact(
         spd_f = float(ego_spd)
         if spd_f <= stopped_speed_threshold:
             continue
-
         ego_ra = ego_state.rear_axle
-        include_lateral = (ts_int not in common_set) or map_api.is_in_layer(
-            ego_ra, layer=SemanticMapLayer.INTERSECTION
-        )
+        if ts_int not in common_set:
+            include_lateral = True
+        elif inter_mask is not None:
+            include_lateral = bool(inter_mask[idx])
+        else:
+            include_lateral = map_api.is_in_layer(ego_ra, layer=SemanticMapLayer.INTERSECTION)
+        ttc = solve_frame_fn(ego_state, ego_ra, spd_f, include_lateral, obs.tracked_objects.tracked_objects, collided_track_ids)
+        if ttc is not None:
+            out[idx] = float(ttc)
+    return out
+
+
+def fast_compute_ttc_exact(
+    ego_states: List[EgoState],
+    ego_timestamps: npt.NDArray[np.int64],
+    ego_velocities: npt.NDArray[np.float64],
+    observations: List[Any],
+    all_collisions: List[Any],
+    timestamps_at_fault_collisions: List[int],
+    timestamps_in_common_or_connected_route_objs: List[int],
+    map_api: AbstractMap,
+    time_horizon: float,
+    stopped_speed_threshold: float,
+) -> npt.NDArray[np.float64]:
+    """Continuous-time analytical swept-OBB SAT TTC across the full history (<= 1e-14 s error)."""
+    cpp = get_fast_sim_cpp()
+    frame_c = getattr(cpp, "compute_ttc_frame_exact_c", None) if cpp is not None else None
+    rad30, rad150 = _RAD_30, _RAD_150
+
+    def _solve(ego_state: EgoState, ego_ra: Any, spd_f: float, include_lateral: bool, objs: Any, collided: Set[str]) -> Optional[float]:
         ego_box = ego_state.car_footprint.oriented_box
         ec = ego_box._center
-        objs = obs.tracked_objects.tracked_objects
-
         if frame_c is not None:
-            ttc = frame_c(
-                float(ego_ra.x),
-                float(ego_ra.y),
-                float(ego_ra.heading),
-                float(ec.x),
-                float(ec.y),
-                float(ec.heading),
-                float(ego_box._length),
-                float(ego_box._width),
-                spd_f,
-                1 if include_lateral else 0,
-                float(time_horizon),
-                collided_track_ids,
-                objs,
-                Agent,
+            return frame_c(
+                float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading),
+                float(ec.x), float(ec.y), float(ec.heading),
+                float(ego_box._length), float(ego_box._width), spd_f,
+                1 if include_lateral else 0, float(time_horizon), collided, objs, Agent,
             )
-            if ttc is not None:
-                out[idx] = float(ttc)
-            continue
-
-        # Pure-Python <= 1e-14 analytical swept-OBB SAT fallback (106-bit DD polar velocities)
         ex, ey, eh = float(ec.x), float(ec.y), float(ec.heading)
         ego_l, ego_w = float(ego_box._length), float(ego_box._width)
         ra_x, ra_y, ra_h = float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading)
         best = math.inf
         for obj in objs:
-            if obj._metadata.track_token in collided_track_ids:
+            if obj._metadata.track_token in collided:
                 continue
             tbox = obj._box
             tc = tbox._center
             ang = exact_agent_relative_angle(ra_x, ra_y, ra_h, float(tc.x), float(tc.y))
-            if math.isnan(ang):
-                keep = include_lateral
-            elif ang < rad30:
-                keep = True
-            else:
-                keep = include_lateral and not (ang > rad150)
-            if not keep:
+            if not (True if (not math.isnan(ang) and ang < rad30) else (include_lateral and (math.isnan(ang) or not (ang > rad150)))):
                 continue
             tspd = float(obj.velocity.magnitude()) if isinstance(obj, Agent) else 0.0
-            th = float(tc.heading)
             h_lim = time_horizon if best == math.inf else min(time_horizon, best)
             ttc_val = exact_swept_obb_ttc_polar(
                 ex, ey, eh, ego_l, ego_w, spd_f,
-                float(tc.x), float(tc.y), th, float(tbox._length), float(tbox._width), tspd,
-                h_lim,
+                float(tc.x), float(tc.y), float(tc.heading), float(tbox._length), float(tbox._width), tspd, h_lim,
             )
             if ttc_val is not None and ttc_val < best:
                 best = ttc_val
                 if best == 0.0:
                     break
-        if best < math.inf:
-            out[idx] = best
+        return best if best < math.inf else None
 
-    return out
+    return _compute_ttc_loop(
+        ego_states, ego_timestamps, ego_velocities, observations, all_collisions,
+        timestamps_at_fault_collisions, timestamps_in_common_or_connected_route_objs,
+        map_api, stopped_speed_threshold, None, _solve,
+    )
 
 
 def fast_compute_ttc_algo(
@@ -778,56 +805,34 @@ def fast_compute_ttc_algo(
     if frame_c is None:
         return None
     n_frames = len(ego_states)
-    out = np.full(n_frames, np.inf, dtype=np.float64)
     steps = np.ascontiguousarray(np.arange(time_step_size, time_horizon, time_step_size), dtype=np.float64)
-    at_fault_set = set(timestamps_at_fault_collisions)
-    common_set = set(timestamps_in_common_or_connected_route_objs)
-    collision_time_dict = {
-        collision.timestamp: list(collision.collisions_id_data.keys()) for collision in all_collisions
-    }
-    collided_track_ids: Set[str] = set()
+    if steps.shape[0] == 0:
+        return np.full(n_frames, np.inf, dtype=np.float64)
 
-    for idx, (ego_state, ts, ego_spd, obs) in enumerate(
-        zip(ego_states, ego_timestamps, ego_velocities, observations)
-    ):
-        ts_int = int(ts)
-        new_col = collision_time_dict.get(ts_int)
-        if new_col:
-            collided_track_ids.update(new_col)
-        if ts_int in at_fault_set:
-            out[idx] = 0.0
-            continue
-        spd_f = float(ego_spd)
-        if spd_f <= stopped_speed_threshold or steps.shape[0] == 0:
-            continue
-        ego_ra = ego_state.rear_axle
-        include_lateral = (ts_int not in common_set) or map_api.is_in_layer(
-            ego_ra, layer=SemanticMapLayer.INTERSECTION
-        )
+    inter_mask: Optional[npt.NDArray[np.uint8]] = None
+    batch_in_fn = getattr(map_api, "_batch_is_in_layer_xy", None)
+    supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
+    if batch_in_fn is not None and n_frames > 0 and (supports_batch is None or supports_batch(SemanticMapLayer.INTERSECTION)):
+        ixs = np.array([float(st.rear_axle.x) for st in ego_states], dtype=np.float64)
+        iys = np.array([float(st.rear_axle.y) for st in ego_states], dtype=np.float64)
+        inter_mask = batch_in_fn(ixs, iys, SemanticMapLayer.INTERSECTION)
+
+    def _solve(ego_state: EgoState, ego_ra: Any, spd_f: float, include_lateral: bool, objs: Any, collided: Set[str]) -> Optional[float]:
         ego_box = ego_state.car_footprint.oriented_box
         ec = ego_box._center
-        objs = obs.tracked_objects.tracked_objects
-        ttc = frame_c(
-            float(ego_ra.x),
-            float(ego_ra.y),
-            float(ego_ra.heading),
-            float(ec.x),
-            float(ec.y),
-            float(ec.heading),
-            float(ego_box._length),
-            float(ego_box._width),
-            spd_f,
-            1 if include_lateral else 0,
-            float(time_step_size),
-            float(time_horizon),
-            steps,
-            collided_track_ids,
-            objs,
-            Agent,
+        return frame_c(
+            float(ego_ra.x), float(ego_ra.y), float(ego_ra.heading),
+            float(ec.x), float(ec.y), float(ec.heading),
+            float(ego_box._length), float(ego_box._width), spd_f,
+            1 if include_lateral else 0, float(time_step_size), float(time_horizon),
+            steps, collided, objs, Agent,
         )
-        if ttc is not None:
-            out[idx] = float(ttc)
-    return out
+
+    return _compute_ttc_loop(
+        ego_states, ego_timestamps, ego_velocities, observations, all_collisions,
+        timestamps_at_fault_collisions, timestamps_in_common_or_connected_route_objs,
+        map_api, stopped_speed_threshold, inter_mask, _solve,
+    )
 
 
 _CONCAT_DTYPE_CACHE: Dict[Tuple[Tuple[type, ...], bool], Any] = {}
@@ -856,6 +861,8 @@ def _resolve_concat_column_dtype(type_samples: Dict[type, Any], has_missing: boo
     cached = _CONCAT_DTYPE_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    pd = _get_lazy_attr("pd")
+
     probe_dfs: List[pd.DataFrame] = []
     if has_missing:
         probe_dfs.append(pd.DataFrame({"_k": [0]}))
@@ -881,8 +888,18 @@ def _get_pandas_pyarrow_str_type(pa_mod: Any) -> Any:
     """Return the exact Arrow string type ``pd.DataFrame.to_parquet`` emits on the active pandas version."""
     global _PANDAS_PA_STR_TYPE
     if _PANDAS_PA_STR_TYPE is None:
+        pd_mod = sys.modules.get("pandas")
+        if pd_mod is not None:
+            try:
+                _PANDAS_PA_STR_TYPE = pa_mod.Table.from_pandas(pd_mod.DataFrame({"_s": ["a"]})).schema.field("_s").type
+                return _PANDAS_PA_STR_TYPE
+            except Exception:
+                pass
         try:
-            _PANDAS_PA_STR_TYPE = pa_mod.Table.from_pandas(pd.DataFrame({"_s": ["a"]})).schema.field("_s").type
+            import importlib.metadata
+
+            major = int(importlib.metadata.version("pandas").split(".", 1)[0])
+            _PANDAS_PA_STR_TYPE = pa_mod.large_string() if major >= 3 else pa_mod.string()
         except Exception:
             _PANDAS_PA_STR_TYPE = pa_mod.string()
     return _PANDAS_PA_STR_TYPE
@@ -1044,13 +1061,19 @@ class _ColumnarMetricBuffer:
             if tkeys <= _SIMPLE_NONE_SET:
                 arr = pa.nulls(n, type=pa.null())
             elif tkeys <= _SIMPLE_STR_NONE_SET:
-                arr = pa.array(vals, type=str_pa_type)
+                # pandas pd.concat of 1-row DataFrames with mixed str + None produces object dtype
+                # which PyArrow serializes as pa.string(), whereas pure str uses str_pa_type.
+                arr = pa.array(vals, type=pa.string() if type(None) in tkeys else str_pa_type)
             elif tkeys <= _SIMPLE_INT_SET:
                 arr = pa.array(np.asarray(vals, dtype=np.int64), type=pa.int64())
             elif tkeys <= _SIMPLE_BOOL_SET:
                 arr = pa.array(np.asarray(vals, dtype=bool), type=pa.bool_())
             elif tkeys <= _SIMPLE_FLOAT_SET or tkeys <= _SIMPLE_FLOAT_NONE_SET or tkeys <= _SIMPLE_FLOAT_INT_SET:
                 arr = pa.array(np.asarray(vals, dtype=np.float64), type=pa.float64(), from_pandas=True)
+                if type(None) in tkeys and arr.null_count == n:
+                    # pd.concat of 1-row DataFrames with only None and NaN produces object dtype,
+                    # which PyArrow serializes as pa.null() rather than pa.float64().
+                    arr = pa.nulls(n, type=pa.null())
             elif tkeys <= _SIMPLE_LIST_NONE_SET:
                 packed = pack_list_c(vals) if pack_list_c is not None else None
                 if packed is None:
@@ -1071,6 +1094,8 @@ class _ColumnarMetricBuffer:
         return pa.Table.from_arrays(arrays, names=names)
 
     def to_dataframe(self) -> pd.DataFrame:
+        pd = _get_lazy_attr("pd")
+
         n = self.n_rows
         series_map: Dict[str, Any] = {}
         has_missing = self.has_missing
@@ -1152,10 +1177,14 @@ class MetricFileFastAggregator:
                     buffers[metric_name] = buf
                 buf.append_row(dataframe)
             else:
+                pd = _get_lazy_attr("pd")
+
                 self._flush_buffer(metric_name)
                 self.metrics[metric_name].append(pd.DataFrame(dataframe))
 
     def finalize(self) -> Dict[str, pd.DataFrame]:
+        pd = _get_lazy_attr("pd")
+
         for metric_name in list(self._buffers.keys()):
             self._flush_buffer(metric_name)
         return {
@@ -1183,12 +1212,17 @@ class MetricFileFastAggregator:
                     continue
             if buf.n_rows > 0:
                 self.metrics[metric_name].append(buf.to_dataframe())
+            pd = _get_lazy_attr("pd")
+
             dfs = self.metrics[metric_name]
             df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
             payloads.append((metric_name, df, False))
 
-        for metric_name, dfs in self.metrics.items():
-            if metric_name not in seen and dfs:
-                df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
-                payloads.append((metric_name, df, False))
+        if self.metrics:
+            pd = _get_lazy_attr("pd")
+
+            for metric_name, dfs in self.metrics.items():
+                if metric_name not in seen and dfs:
+                    df = dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
+                    payloads.append((metric_name, df, False))
         return payloads

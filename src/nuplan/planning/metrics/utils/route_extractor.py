@@ -345,6 +345,69 @@ def extract_corners_route(
     corners_route: List[CornersGraphEdgeMapObject] = []
     curr_candid_route_obj: List[GraphEdgeMapObject] = []
 
+    batch_objs_fn = getattr(map_api, "_batch_containing_map_objects_xy", None) if is_fast_enabled() else None
+    supports_batch = getattr(map_api, "_supports_batch_layer_xy", None)
+    if batch_objs_fn is not None and (
+        supports_batch is None
+        or (
+            supports_batch(SemanticMapLayer.LANE, True)
+            and supports_batch(SemanticMapLayer.LANE_CONNECTOR, True)
+        )
+    ):
+        all_corners_list = [fp.all_corners() for fp in ego_footprint_list]
+        n_steps = len(all_corners_list)
+        xs = np.empty(n_steps * 4, dtype=np.float64)
+        ys = np.empty(n_steps * 4, dtype=np.float64)
+        k = 0
+        for corners in all_corners_list:
+            for c in corners:
+                xs[k] = float(c.x)
+                ys[k] = float(c.y)
+                k += 1
+        lane_hits = batch_objs_fn(xs, ys, SemanticMapLayer.LANE)
+        lc_hits = batch_objs_fn(xs, ys, SemanticMapLayer.LANE_CONNECTOR)
+        if lane_hits is not None and lc_hits is not None:
+            for ind, ego_corners in enumerate(all_corners_list):
+                base_k = ind * 4
+                next_candid_route_obj: List[GraphEdgeMapObject] = []
+                next_candid_ids: Set[str] = set()
+                curr_candid_ids: Optional[Set[str]] = None
+                corner_lists: List[List[GraphEdgeMapObject]] = [[], [], [], []]
+                for c_idx in range(4):
+                    ego_corner = ego_corners[c_idx]
+                    route_object: List[GraphEdgeMapObject] = []
+                    if curr_candid_route_obj:
+                        route_object = get_route_obj_with_candidates(ego_corner, curr_candid_route_obj)
+                    if not route_object:
+                        lh = lane_hits[base_k + c_idx]
+                        if len(lh) > 1:
+                            raise AssertionError(
+                                f"{len(lh)} map objects found. Expected only one. Try using get_all_map_objects()"
+                            )
+                        if lh and lh[0] is not None:
+                            route_object = lh  # type: ignore[assignment]
+                        else:
+                            route_object = lc_hits[base_k + c_idx]  # type: ignore[assignment]
+                        if ind == 1:
+                            if curr_candid_ids is None:
+                                curr_candid_ids = {candid.id for candid in curr_candid_route_obj}
+                            for obj in route_object:
+                                oid = obj.id
+                                if oid not in curr_candid_ids:
+                                    curr_candid_route_obj.append(obj)
+                                    curr_candid_ids.add(oid)
+                    for obj in route_object:
+                        oid = obj.id
+                        if oid not in next_candid_ids:
+                            next_candid_route_obj.append(obj)
+                            next_candid_ids.add(oid)
+                    corner_lists[c_idx] = route_object
+                corners_route.append(
+                    CornersGraphEdgeMapObject(corner_lists[0], corner_lists[1], corner_lists[2], corner_lists[3])
+                )
+                curr_candid_route_obj = next_candid_route_obj
+            return corners_route
+
     for ind, ego_footprint in enumerate(ego_footprint_list):
         # Initialize the obj to store the corners' lane/lane_conns in this iteration
         corners_route_objs = CornersGraphEdgeMapObject([], [], [], [])

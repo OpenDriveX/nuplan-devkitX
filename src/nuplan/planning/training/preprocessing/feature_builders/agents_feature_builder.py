@@ -1,4 +1,4 @@
-from typing import Dict, List, Tuple, Type, cast
+from typing import Dict, List, Optional, Tuple, Type, cast
 
 import torch
 
@@ -25,6 +25,86 @@ from nuplan.planning.training.preprocessing.utils.agents_preprocessing import (
     sampled_past_timestamps_to_tensor,
     sampled_tracked_objects_to_tensor_list,
 )
+
+
+def _extract_scenario_agent_inputs(
+    scenario: AbstractScenario, num_past_poses: int, past_time_horizon: float
+) -> Tuple[List[EgoState], List[TimePoint], List[TrackedObjects]]:
+    sampled_past_ego_states = list(
+        scenario.get_ego_past_trajectory(iteration=0, num_samples=num_past_poses, time_horizon=past_time_horizon)
+    ) + [scenario.initial_ego_state]
+    time_stamps = list(
+        scenario.get_past_timestamps(iteration=0, num_samples=num_past_poses, time_horizon=past_time_horizon)
+    ) + [scenario.start_time]
+    sampled_past_observations = [
+        tracked_objects.tracked_objects
+        for tracked_objects in scenario.get_past_tracked_objects(
+            iteration=0, time_horizon=past_time_horizon, num_samples=num_past_poses
+        )
+    ] + [scenario.initial_tracked_objects.tracked_objects]
+    assert len(sampled_past_ego_states) == len(sampled_past_observations), (
+        "Expected the trajectory length of ego and agent to be equal. "
+        f"Got ego: {len(sampled_past_ego_states)} and agent: {len(sampled_past_observations)}"
+    )
+    assert len(sampled_past_observations) > 2, (
+        f"Trajectory of length of {len(sampled_past_observations)} needs to be at least 3"
+    )
+    return sampled_past_ego_states, time_stamps, sampled_past_observations
+
+
+def _extract_simulation_agent_inputs(
+    current_input: PlannerInput, num_past_poses: int, past_time_horizon: float
+) -> Tuple[List[EgoState], List[TimePoint], List[TrackedObjects]]:
+    history = current_input.history
+    assert isinstance(
+        history.observations[0], DetectionsTracks
+    ), f"Expected observation of type DetectionTracks, got {type(history.observations[0])}"
+    present_ego_state, present_observation = history.current_state
+    past_observations = history.observations[:-1]
+    past_ego_states = history.ego_states[:-1]
+    assert history.sample_interval, "SimulationHistoryBuffer sample interval is None"
+    indices = sample_indices_with_time_horizon(num_past_poses, past_time_horizon, history.sample_interval)
+    try:
+        sampled_past_observations = [
+            cast(DetectionsTracks, past_observations[-idx]).tracked_objects for idx in reversed(indices)
+        ]
+        sampled_past_ego_states = [past_ego_states[-idx] for idx in reversed(indices)]
+    except IndexError:
+        raise RuntimeError(
+            f"SimulationHistoryBuffer duration: {history.duration} is "
+            f"too short for requested past_time_horizon: {past_time_horizon}. "
+            f"Please increase the simulation_buffer_duration in default_simulation.yaml"
+        )
+    sampled_past_observations.append(cast(DetectionsTracks, present_observation).tracked_objects)
+    sampled_past_ego_states.append(present_ego_state)
+    return sampled_past_ego_states, [state.time_point for state in sampled_past_ego_states], sampled_past_observations
+
+
+def _build_agents_tensor_from_raw(
+    agents: List[torch.Tensor],
+    anchor_ego_state: torch.Tensor,
+    time_stamps: torch.Tensor,
+    agents_states_dim: int,
+) -> torch.Tensor:
+    agent_history = filter_agents_tensor(agents, reverse=True)
+    if agent_history[-1].shape[0] == 0:
+        return torch.zeros((len(agent_history), 0, agents_states_dim)).float()
+    padded_agent_states = pad_agent_states(agent_history, reverse=True)
+    local_coords_agent_states = convert_absolute_quantities_to_relative(padded_agent_states, anchor_ego_state)
+    yaw_rate_horizon = compute_yaw_rate_from_state_tensors(padded_agent_states, time_stamps)
+    return pack_agents_tensor(local_coords_agent_states, yaw_rate_horizon)
+
+
+def _base_precomputed_feature_config(
+    num_past_poses: int, past_time_horizon: float, extra_tracked_fields: Optional[Dict[str, str]] = None
+) -> Dict[str, Dict[str, str]]:
+    base = {"iteration": "0", "num_samples": str(num_past_poses), "time_horizon": str(past_time_horizon)}
+    tracked = {**base, **(extra_tracked_fields or {})}
+    return {
+        "past_ego_states": dict(base),
+        "past_time_stamps": dict(base),
+        "past_tracked_objects": tracked,
+    }
 
 
 class AgentsFeatureBuilder(ScriptableFeatureBuilder):
@@ -63,99 +143,43 @@ class AgentsFeatureBuilder(ScriptableFeatureBuilder):
     @torch.jit.unused
     def get_features_from_scenario(self, scenario: AbstractScenario) -> Agents:
         """Inherited, see superclass."""
+        if type(self) is AgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_scenario
+
+            fast = fast_build_agents_from_scenario(self, scenario, generic_mode=False)
+            if fast is not None:
+                return cast(Agents, fast)
         # Retrieve present/past ego states and agent boxes
         with torch.no_grad():
-            anchor_ego_state = scenario.initial_ego_state
-
-            past_ego_states = scenario.get_ego_past_trajectory(
-                iteration=0, num_samples=self.num_past_poses, time_horizon=self.past_time_horizon
+            sampled_past_ego_states, time_stamps, sampled_past_observations = _extract_scenario_agent_inputs(
+                scenario, self.num_past_poses, self.past_time_horizon
             )
-            sampled_past_ego_states = list(past_ego_states) + [anchor_ego_state]
-            time_stamps = list(
-                scenario.get_past_timestamps(
-                    iteration=0, num_samples=self.num_past_poses, time_horizon=self.past_time_horizon
-                )
-            ) + [scenario.start_time]
-            # Retrieve present/future agent boxes
-            present_tracked_objects = scenario.initial_tracked_objects.tracked_objects
-            past_tracked_objects = [
-                tracked_objects.tracked_objects
-                for tracked_objects in scenario.get_past_tracked_objects(
-                    iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses
-                )
-            ]
-
-            # Extract and pad features
-            sampled_past_observations = past_tracked_objects + [present_tracked_objects]
-
-            assert len(sampled_past_ego_states) == len(sampled_past_observations), (
-                "Expected the trajectory length of ego and agent to be equal. "
-                f"Got ego: {len(sampled_past_ego_states)} and agent: {len(sampled_past_observations)}"
-            )
-
-            assert len(sampled_past_observations) > 2, (
-                "Trajectory of length of " f"{len(sampled_past_observations)} needs to be at least 3"
-            )
-
             tensors, list_tensors, list_list_tensors = self._pack_to_feature_tensor_dict(
                 sampled_past_ego_states, time_stamps, sampled_past_observations
             )
-
             tensors, list_tensors, list_list_tensors = self.scriptable_forward(tensors, list_tensors, list_list_tensors)
-
-            output: Agents = self._unpack_feature_from_tensor_dict(tensors, list_tensors, list_list_tensors)
-
-            return output
+            return self._unpack_feature_from_tensor_dict(tensors, list_tensors, list_list_tensors)
 
     @torch.jit.unused
     def get_features_from_simulation(
         self, current_input: PlannerInput, initialization: PlannerInitialization
     ) -> Agents:
         """Inherited, see superclass."""
+        if type(self) is AgentsFeatureBuilder:
+            from nuplan._fast.feature_builders import fast_build_agents_from_simulation
+
+            fast = fast_build_agents_from_simulation(self, current_input, generic_mode=False)
+            if fast is not None:
+                return cast(Agents, fast)
         with torch.no_grad():
-            history = current_input.history
-            assert isinstance(
-                history.observations[0], DetectionsTracks
-            ), f"Expected observation of type DetectionTracks, got {type(history.observations[0])}"
-
-            present_ego_state, present_observation = history.current_state
-
-            past_observations = history.observations[:-1]
-            past_ego_states = history.ego_states[:-1]
-
-            assert history.sample_interval, "SimulationHistoryBuffer sample interval is None"
-
-            indices = sample_indices_with_time_horizon(
-                self.num_past_poses, self.past_time_horizon, history.sample_interval
+            sampled_past_ego_states, time_stamps, sampled_past_observations = _extract_simulation_agent_inputs(
+                current_input, self.num_past_poses, self.past_time_horizon
             )
-
-            try:
-                sampled_past_observations = [
-                    cast(DetectionsTracks, past_observations[-idx]).tracked_objects for idx in reversed(indices)
-                ]
-                sampled_past_ego_states = [past_ego_states[-idx] for idx in reversed(indices)]
-            except IndexError:
-                raise RuntimeError(
-                    f"SimulationHistoryBuffer duration: {history.duration} is "
-                    f"too short for requested past_time_horizon: {self.past_time_horizon}. "
-                    f"Please increase the simulation_buffer_duration in default_simulation.yaml"
-                )
-
-            sampled_past_observations = sampled_past_observations + [
-                cast(DetectionsTracks, present_observation).tracked_objects
-            ]
-            sampled_past_ego_states = sampled_past_ego_states + [present_ego_state]
-            time_stamps = [state.time_point for state in sampled_past_ego_states]
-
             tensors, list_tensors, list_list_tensors = self._pack_to_feature_tensor_dict(
                 sampled_past_ego_states, time_stamps, sampled_past_observations
             )
-
             tensors, list_tensors, list_list_tensors = self.scriptable_forward(tensors, list_tensors, list_list_tensors)
-
-            output: Agents = self._unpack_feature_from_tensor_dict(tensors, list_tensors, list_list_tensors)
-
-            return output
+            return self._unpack_feature_from_tensor_dict(tensors, list_tensors, list_list_tensors)
 
     @torch.jit.unused
     def _pack_to_feature_tensor_dict(
@@ -220,50 +244,13 @@ class AgentsFeatureBuilder(ScriptableFeatureBuilder):
         agents: List[torch.Tensor] = list_tensor_data["past_tracked_objects"]
 
         anchor_ego_state = ego_history[-1, :].squeeze()
-        agent_history = filter_agents_tensor(agents, reverse=True)
-
-        if agent_history[-1].shape[0] == 0:
-            # Return zero array when there are no agents in the scene
-            agents_tensor: torch.Tensor = torch.zeros((len(agent_history), 0, self._agents_states_dim)).float()
-        else:
-            padded_agent_states = pad_agent_states(agent_history, reverse=True)
-
-            local_coords_agent_states = convert_absolute_quantities_to_relative(padded_agent_states, anchor_ego_state)
-
-            # Calculate yaw rate
-            yaw_rate_horizon = compute_yaw_rate_from_state_tensors(padded_agent_states, time_stamps)
-
-            agents_tensor = pack_agents_tensor(local_coords_agent_states, yaw_rate_horizon)
-
+        agents_tensor = _build_agents_tensor_from_raw(agents, anchor_ego_state, time_stamps, self._agents_states_dim)
         ego_tensor = build_ego_features_from_tensor(ego_history, reverse=True)
-
-        output_dict: Dict[str, torch.Tensor] = {}
-
-        output_list_dict: Dict[str, List[torch.Tensor]] = {"agents.ego": [ego_tensor], "agents.agents": [agents_tensor]}
-
-        output_list_list_dict: Dict[str, List[List[torch.Tensor]]] = {}
-
-        return output_dict, output_list_dict, output_list_list_dict
+        return {}, {"agents.ego": [ego_tensor], "agents.agents": [agents_tensor]}, {}
 
     @torch.jit.export
     def precomputed_feature_config(self) -> Dict[str, Dict[str, str]]:
         """
         Inherited. See interface.
         """
-        return {
-            "past_ego_states": {
-                "iteration": "0",
-                "num_samples": str(self.num_past_poses),
-                "time_horizon": str(self.past_time_horizon),
-            },
-            "past_time_stamps": {
-                "iteration": "0",
-                "num_samples": str(self.num_past_poses),
-                "time_horizon": str(self.past_time_horizon),
-            },
-            "past_tracked_objects": {
-                "iteration": "0",
-                "time_horizon": str(self.past_time_horizon),
-                "num_samples": str(self.num_past_poses),
-            },
-        }
+        return _base_precomputed_feature_config(self.num_past_poses, self.past_time_horizon)

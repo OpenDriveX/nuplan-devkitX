@@ -15,16 +15,31 @@ import os
 import sqlite3
 import threading
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 
-import geopandas as gpd
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import shapely
 import shapely.geometry as geom
 
+if TYPE_CHECKING:
+    import geopandas as gpd
+
 from nuplan._fast.sqlite import connect_sqlite_ro
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gpd":
+        import geopandas as gpd
+
+        globals()["gpd"] = gpd
+        return gpd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"gpd"})
 
 _DRIVABLE_SUBLAYERS: Tuple[str, ...] = (
     "road_segments",
@@ -63,11 +78,20 @@ def _strip_gpkg_wkb(blob: bytes) -> Optional[bytes]:
     return blob[offset:]
 
 
+def _unpickle_lazy_layer_gdf(gdf: Any) -> Any:
+    return gdf
+
+
 class _LazyGpkgLayerBase:
     """Common marker base class for lazy GPKG vector layers."""
 
     def to_gdf(self) -> gpd.GeoDataFrame:
         raise NotImplementedError
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any]]:
+        # Materialize to a standard GeoDataFrame when pickled (e.g. SimulationLogCallback)
+        # because weakref/RLock handles on the live SQLite backend are non-picklable.
+        return (_unpickle_lazy_layer_gdf, (self.to_gdf(),))
 
     def __len__(self) -> int:
         return len(self.to_gdf())
@@ -373,6 +397,10 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
                 pk_int = int(desired_value)
             except ValueError:
                 return None
+            # Reject non-canonical integer strings (e.g. "00020000" or " 42 ") so behavior
+            # stays identical before and after _meta_loaded populates exact str(pk) dict.
+            if str(pk_int) != desired_value:
+                return None
             g = self.get_geom_by_pk(pk_int)
             if g is None:
                 return None
@@ -520,7 +548,7 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         self._ensure_meta()
         col_strs = self.get_col_str_list(column_label)
         pk_to_pos = self._pk_to_pos
-        return [col_strs[pk_to_pos[pk]] for pk in pks]
+        return [col_strs[pos] for pk in pks if (pos := pk_to_pos.get(pk)) is not None]
 
     def intersecting_fids_patch(self, patch: geom.Polygon) -> Optional[List[str]]:
         if self._rtree_table is None:
@@ -550,7 +578,9 @@ class _LazyGpkgLayer(_LazyGpkgLayerBase):
         self._ensure_meta()
         stop_types = self.get_col_list("stop_polygon_type_fid")
         pk_to_pos = self._pk_to_pos
-        matching_pks = [pk for pk in pks if stop_types[pk_to_pos[pk]] == target_type_val]
+        matching_pks = [
+            pk for pk in pks if (pos := pk_to_pos.get(pk)) is not None and stop_types[pos] == target_type_val
+        ]
         if not matching_pks:
             return False
         geoms = self.get_geoms_by_pks(matching_pks)
@@ -668,7 +698,7 @@ class _LazyDrivableAreaLayer(_LazyGpkgLayerBase):
     def to_gdf(self) -> gpd.GeoDataFrame:
         if self._gdf_cache is None:
             frames = [sub.to_gdf() for sub in self._sublayers]
-            self._gdf_cache = cast(gpd.GeoDataFrame, pd.concat(frames).dropna(axis=1, how="any"))
+            self._gdf_cache = cast("gpd.GeoDataFrame", pd.concat(frames).dropna(axis=1, how="any"))
         return self._gdf_cache
 
     def is_in_xy(self, x: float, y: float) -> Optional[bool]:
@@ -1008,7 +1038,7 @@ class _LazyGpkgMapBackend:
             pass
 
     def _load_full_gdf(self, layer_name: str) -> gpd.GeoDataFrame:
-        return cast(gpd.GeoDataFrame, self._maps_db.load_vector_layer(self._location, layer_name))
+        return cast("gpd.GeoDataFrame", self._maps_db.load_vector_layer(self._location, layer_name))
 
     def supports_layer(self, layer_name: str) -> bool:
         if layer_name == "drivable_area":

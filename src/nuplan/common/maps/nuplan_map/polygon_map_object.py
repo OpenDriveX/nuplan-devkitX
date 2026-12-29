@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 from shapely.geometry import Polygon
@@ -6,8 +9,23 @@ from shapely.geometry import Polygon
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import fast_get_geom_at, fast_get_row_pos
 from nuplan.common.maps.abstract_map_objects import PolygonMapObject
-from nuplan.common.maps.maps_datatypes import VectorLayer
 from nuplan.common.maps.nuplan_map.utils import get_row_with_value
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer"})
 
 
 class NuPlanPolygonMapObject(PolygonMapObject):

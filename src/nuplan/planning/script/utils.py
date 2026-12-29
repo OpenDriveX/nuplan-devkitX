@@ -4,13 +4,15 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
-import pandas as pd
 from omegaconf import DictConfig
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.metric_handoff import metric_file_handoff_context
 from nuplan.common.utils.file_backed_barrier import distributed_sync
 from nuplan.common.utils.io_utils import safe_path_to_string
+from nuplan.common.utils.s3_utils import is_s3_path
 from nuplan.planning.script.builders.folder_builder import build_simulation_experiment_folder
 from nuplan.planning.script.builders.logging_builder import build_logger
 from nuplan.planning.script.builders.main_callback_builder import build_main_multi_callback
@@ -29,6 +31,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_ROOT = os.path.expanduser('~/nuplan/dataset')
 DEFAULT_EXP_ROOT = os.path.expanduser('~/nuplan/exp')
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pd":
+        import pandas as pd
+
+        globals()["pd"] = pd
+        return pd
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"pd"})
 
 
 @dataclass
@@ -70,10 +93,41 @@ def save_runner_reports(reports: List[RunnerReport], output_dir: Path, report_na
             del report["planner_report"]
             report.update(planner_report_statistics)
         report_dicts.append(report)
+    save_path = output_dir / report_name
+    if is_fast_enabled() and report_dicts and not is_s3_path(save_path):
+        try:
+            import numpy as np
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            from nuplan._fast.arrow_nopandas import pa_any_col_from_seq, pa_f64_from_numpy
+            from nuplan._fast.metrics import _get_pandas_pyarrow_str_type
+
+            keys = list(report_dicts[0].keys())
+            if all(len(d) == len(keys) and d.keys() == report_dicts[0].keys() for d in report_dicts):
+                str_t = _get_pandas_pyarrow_str_type(pa)
+                cols: dict = {k: [d[k] for d in report_dicts] for k in keys}
+                starts = np.asarray(cols["start_time"], dtype=np.float64)
+                ends = np.asarray(cols["end_time"], dtype=np.float64)
+                cols["duration"] = ends - starts
+                pa_arrays = []
+                pa_names = []
+                for k, v in cols.items():
+                    if isinstance(v, np.ndarray):
+                        pa_arrays.append(pa_f64_from_numpy(pa, v))
+                    else:
+                        pa_arrays.append(pa_any_col_from_seq(pa, v, str_t))
+                    pa_names.append(k)
+                pq.write_table(pa.Table.from_arrays(pa_arrays, names=pa_names), safe_path_to_string(save_path))
+                logger.info(f'Saved runner reports to {save_path}')
+                return
+        except Exception:
+            pass
+    pd = _get_lazy_attr("pd")
+
     df = pd.DataFrame(report_dicts)
     df['duration'] = df['end_time'] - df['start_time']
 
-    save_path = output_dir / report_name
     df.to_parquet(safe_path_to_string(save_path))
     logger.info(f'Saved runner reports to {save_path}')
 
@@ -142,25 +196,40 @@ def run_runners(
         common_builder.profiler.start_profiler(profiler_name)
 
     logger.info('Executing runners...')
-    reports = execute_runners(
-        runners=runners,
-        worker=common_builder.worker,
-        num_gpus=cfg.number_of_gpus_allocated_per_simulation,
-        num_cpus=cfg.number_of_cpus_allocated_per_simulation,
-        exit_on_failure=cfg.exit_on_failure,
-        verbose=cfg.verbose,
-    )
-    logger.info('Finished executing runners!')
+    handoff_dirs: List[Path] = []
+    parquet_handoff_dirs: List[Path] = []
+    if is_fast_enabled() and int(os.environ.get('NODE_RANK', 0)) == 0:
+        from nuplan.planning.simulation.main_callback.metric_file_callback import MetricFileCallback
 
-    # Save RunnerReports as parquet file
-    save_runner_reports(reports, common_builder.output_dir, cfg.runner_report_file)
+        for cb in getattr(common_builder.multi_main_callback, "_main_callbacks", ()):
+            if isinstance(cb, MetricFileCallback):
+                out_p = getattr(cb, "_metric_file_output_path", None)
+                if out_p is not None and not is_s3_path(out_p):
+                    parquet_handoff_dirs.append(Path(out_p))
+                if getattr(cb, "_delete_scenario_metric_files", False):
+                    for p in getattr(cb, "_scenario_metric_paths", ()):
+                        if not is_s3_path(p):
+                            handoff_dirs.append(Path(p))
+    with metric_file_handoff_context(handoff_dirs, parquet_output_dirs=parquet_handoff_dirs):
+        reports = execute_runners(
+            runners=runners,
+            worker=common_builder.worker,
+            num_gpus=cfg.number_of_gpus_allocated_per_simulation,
+            num_cpus=cfg.number_of_cpus_allocated_per_simulation,
+            exit_on_failure=cfg.exit_on_failure,
+            verbose=cfg.verbose,
+        )
+        logger.info('Finished executing runners!')
 
-    # Sync up nodes when running distributed simulation
-    distributed_sync(Path(cfg.output_dir / Path("barrier")), cfg.distributed_timeout_seconds)
+        # Save RunnerReports as parquet file
+        save_runner_reports(reports, common_builder.output_dir, cfg.runner_report_file)
 
-    # Only run on_run_simulation_end callbacks on master node
-    if int(os.environ.get('NODE_RANK', 0)) == 0:
-        common_builder.multi_main_callback.on_run_simulation_end()
+        # Sync up nodes when running distributed simulation
+        distributed_sync(Path(cfg.output_dir / Path("barrier")), cfg.distributed_timeout_seconds)
+
+        # Only run on_run_simulation_end callbacks on master node
+        if int(os.environ.get('NODE_RANK', 0)) == 0:
+            common_builder.multi_main_callback.on_run_simulation_end()
 
     # Save profiler
     if common_builder.profiler:

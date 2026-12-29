@@ -14,16 +14,17 @@
 </p>
 
 <p align="center">
-  <img alt="nuplan-devkitX Val14 closed-loop speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="nuplan-devkitX Val14 closed-loop speed comparison" src="docs/assets/benchmark.png" width="680"><br>
+  <sub>Full Val14 (1,118 scenarios, IDM, 48-core CPU · 100% discrete parity, 0.000000 MAE) · <a href="benchmarks/README.md">Full methodology, tuned baselines, external models &amp; parity &rarr; benchmarks/README.md</a></sub>
 </p>
 
 ## nuplan-devkitX: Fast, Dual-Mode Simulation Engine for nuPlan
 
 `nuplan-devkitX` is a drop-in fork of [`motional/nuplan-devkit`](https://github.com/motional/nuplan-devkit) backed by a native C++ simulation and metric engine. Run existing `import nuplan` planners, Hydra configs, open- and closed-loop challenges, and `nuplan_cli` tools directly.
 
-- **Fast**: [up to 40x faster end-to-end](benchmarks/README.md) closed-loop simulation and evaluation
+- **Fast**: [up to 122x faster end-to-end](benchmarks/README.md) closed-loop simulation and evaluation (`77.8x` across all 6 official splits)
 - **Drop-in compatible**: preserves the `nuplan` API, Hydra configuration hierarchy, and `nuplan_cli` commands unchanged
-- **Dual numerical modes**: reproduces upstream discrete outcomes (`100%` agreement) in `algo_exact`, or switches to continuous-time ODE and exact geometry solvers in `math_exact`
+- **Dual numerical modes**: reproduces upstream discrete outcomes (`100%` agreement, `0.000000` MAE) in `algo_exact`, or switches to continuous-time ODE and exact geometry solvers in `math_exact`
 
 See [dataset setup](docs/dataset_setup.md), [metrics](docs/metrics_description.md), or the [tutorials](tutorials/).
 

@@ -1,19 +1,14 @@
 import concurrent.futures
-import json
 import logging
-import lzma
 import math
-import pathlib
-import pickle
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
-import msgpack
 import numpy as np
 from bokeh.document.document import Document
 from bokeh.events import PointEvent
@@ -60,54 +55,6 @@ def extract_source_from_states(states: List[EgoState]) -> ColumnDataSource:
         y_coords.append(state.center.y)
     source = ColumnDataSource(dict(xs=x_coords, ys=y_coords))
     return source
-
-
-def _extract_serialization_type(first_file: pathlib.Path) -> str:
-    """
-    Deduce the serialization type
-    :param first_file: serialized file
-    :return: one from ["msgpack", "pickle", "json"].
-    """
-    msg_pack = first_file.suffixes == [".msgpack", ".xz"]
-    msg_pickle = first_file.suffixes == [".pkl", ".xz"]
-    msg_json = first_file.suffix == ".json"
-    number_of_available_types = int(msg_pack) + int(msg_json) + int(msg_pickle)
-
-    # We can handle only conclusive serialization type
-    if number_of_available_types != 1:
-        raise RuntimeError(f"Inconclusive file type: {first_file}!")
-
-    if msg_pickle:
-        return "pickle"
-    elif msg_json:
-        return "json"
-    elif msg_pack:
-        return "msgpack"
-    else:
-        raise RuntimeError("Unknown condition!")
-
-
-def _load_data(file_name: pathlib.Path, serialization_type: str) -> Any:
-    """
-    Load data from file_name
-    :param file_name: the name of a file which we want to deserialize
-    :param serialization_type: type of serialization of the file
-    :return: deserialized type
-    """
-    if serialization_type == "json":
-        with open(str(file_name), "r") as f:
-            return json.load(f)
-    elif serialization_type == "msgpack":
-        with lzma.open(str(file_name), "rb") as f:
-            return msgpack.unpackb(f.read())
-    elif serialization_type == "pickle":
-        with lzma.open(
-            str(file_name),
-            "rb",
-        ) as f:
-            return pickle.load(f)
-    else:
-        raise ValueError(f"Unknown serialization type: {serialization_type}!")
 
 
 class SimulationTile:
@@ -774,21 +721,16 @@ class SimulationTile:
 
         for layer_name, color in polygon_layer_names:
             map_polygon = MapPoint(point_2d=[])
-            # Render RoadBlock
             if layer_name == SemanticMapLayer.ROADBLOCK:
-                layer = vector_map[SemanticMapLayer.LANE] + vector_map[SemanticMapLayer.LANE_CONNECTOR]
-                for map_obj in layer:
-                    roadblock_id = map_obj.get_roadblock_id()
-                    if roadblock_id in roadblock_ids:
-                        coords = map_obj.polygon.exterior.coords
-                        points = [Point2D(x=x, y=y) for x, y in coords]
-                        map_polygon.point_2d.append(points)
+                objs = [
+                    o
+                    for o in (vector_map[SemanticMapLayer.LANE] + vector_map[SemanticMapLayer.LANE_CONNECTOR])
+                    if o.get_roadblock_id() in roadblock_ids
+                ]
             else:
-                layer = vector_map[layer_name]
-                for map_obj in layer:
-                    coords = map_obj.polygon.exterior.coords
-                    points = [Point2D(x=x, y=y) for x, y in coords]
-                    map_polygon.point_2d.append(points)
+                objs = vector_map[layer_name]
+            for map_obj in objs:
+                map_polygon.point_2d.append([Point2D(x=x, y=y) for x, y in map_obj.polygon.exterior.coords])
 
             polygon_source = ColumnDataSource(
                 dict(
@@ -893,34 +835,18 @@ class SimulationTile:
                 doc=self._doc,
             )
 
-        # Update ego state plot.
         main_figure.ego_state_plot.update_plot(
             main_figure=main_figure.figure,
             frame_index=frame_index,
             radius=self._radius,
             doc=self._doc,
         )
-
-        # Update ego pose trajectory state plot.
-        main_figure.ego_state_trajectory_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
-
-        # Update agent state plot.
-        main_figure.agent_state_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
-
-        # Update agent heading plot.
-        main_figure.agent_state_heading_plot.update_plot(
-            main_figure=main_figure.figure,
-            frame_index=frame_index,
-            doc=self._doc,
-        )
+        for plot in (
+            main_figure.ego_state_trajectory_plot,
+            main_figure.agent_state_plot,
+            main_figure.agent_state_heading_plot,
+        ):
+            plot.update_plot(main_figure=main_figure.figure, frame_index=frame_index, doc=self._doc)
 
         def update_decorations() -> None:
             main_figure.figure.title.text = main_figure.figure_title_name_with_timestamp(frame_index=frame_index)

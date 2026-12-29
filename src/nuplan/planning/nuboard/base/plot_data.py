@@ -3,7 +3,7 @@ from __future__ import annotations
 import abc
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, NamedTuple, Optional, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union
 
 import numpy as np
 from bokeh.document import Document
@@ -50,49 +50,29 @@ class MapPoint:
 
     point_2d: List[List[Point2D]] = field(default_factory=list)  # A list of a list of 2D points
 
+    def _extract_coords(self, attr: str, polygon: bool) -> Any:
+        pts_fn = (lambda pts: [[[getattr(p, attr) for p in pts]]]) if polygon else (lambda pts: [getattr(p, attr) for p in pts])
+        return [pts_fn(points) for points in self.point_2d]
+
     @property
     def polygon_xs(self) -> List[List[List[List[float]]]]:
         """Return a list of xs from point 2d to render polygons."""
-        polygon_xs = []
-        for points in self.point_2d:
-            xs = []
-            for point in points:
-                xs.append(point.x)
-            polygon_xs.append([[xs]])
-        return polygon_xs
+        return self._extract_coords("x", polygon=True)
 
     @property
     def polygon_ys(self) -> List[List[List[List[float]]]]:
         """Return a list of ys from point 2d to render polygons."""
-        polygon_ys = []
-        for points in self.point_2d:
-            ys = []
-            for point in points:
-                ys.append(point.y)
-            polygon_ys.append([[ys]])
-        return polygon_ys
+        return self._extract_coords("y", polygon=True)
 
     @property
     def line_xs(self) -> List[List[float]]:
         """Return a list of xs from point 2d to render lines."""
-        line_xs = []
-        for points in self.point_2d:
-            xs = []
-            for point in points:
-                xs.append(point.x)
-            line_xs.append(xs)
-        return line_xs
+        return self._extract_coords("x", polygon=False)
 
     @property
     def line_ys(self) -> List[List[float]]:
         """Return a list of ys from point 2d to render lines."""
-        line_ys = []
-        for points in self.point_2d:
-            ys = []
-            for point in points:
-                ys.append(point.y)
-            line_ys.append(ys)
-        return line_ys
+        return self._extract_coords("y", polygon=False)
 
 
 @dataclass(frozen=True)
@@ -120,134 +100,115 @@ class BaseScenarioPlot(abc.ABC):
         if not self.render_event:
             self.render_event = threading.Event()
 
+    def _schedule_frame_render(self, frame_index: int, doc: Document, render_fn: Callable[[Any], None]) -> None:
+        """Wait for frame data source under lock and schedule Bokeh UI mutation on next tick."""
+        if not self.data_source_condition:
+            return
+        self.render_event.set()  # type: ignore
+        with self.data_source_condition:
+            while self.data_sources.get(frame_index, None) is None:  # type: ignore[attr-defined]
+                self.data_source_condition.wait()
+            frame_source = self.data_sources[frame_index]  # type: ignore[attr-defined]
+
+            def _apply() -> None:
+                try:
+                    render_fn(frame_source)
+                finally:
+                    self.render_event.clear()  # type: ignore
+
+            doc.add_next_tick_callback(_apply)
+
+    def _publish_frames(self, history: SimulationHistory, build_fn: Callable[[Any], Any]) -> None:
+        """Build and publish frame data sources while notifying waiting renderers."""
+        if not self.data_source_condition:
+            return
+        with self.data_source_condition:
+            for frame_index, sample in enumerate(history.data):
+                built = build_fn(sample)
+                if built is not None:
+                    self.data_sources[frame_index] = built  # type: ignore[attr-defined]
+                    self.data_source_condition.notify()
+
 
 @dataclass
 class TrafficLightPlot(BaseScenarioPlot):
     """A dataclass for traffic light plot."""
 
-    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)  # A dict of data sources for each frame
-    plot: Optional[GlyphRenderer] = None  # A bokeh glyph element
+    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)
+    plot: Optional[GlyphRenderer] = None
 
     def update_plot(self, main_figure: figure, frame_index: int, doc: Document) -> None:
-        """
-        Update the plot.
-        :param main_figure: The plotting figure.
-        :param frame_index: Frame index.
-        :param doc: The Bokeh document that the plot lives in.
-        """
-        if not self.data_source_condition:
-            return
+        """Update the traffic light plot for a given frame."""
+        def _render(frame_source: ColumnDataSource) -> None:
+            data = dict(frame_source.data)
+            if self.plot is None:
+                self.plot = main_figure.multi_line(
+                    xs="xs",
+                    ys="ys",
+                    line_color="line_colors",
+                    line_alpha="line_color_alphas",
+                    line_width=3.0,
+                    line_dash="dashed",
+                    source=data,
+                )
+            else:
+                self.plot.data_source.data = data
 
-        self.render_event.set()  # type: ignore
-
-        with self.data_source_condition:
-            while self.data_sources.get(frame_index, None) is None:
-                self.data_source_condition.wait()
-
-            def update_main_figure() -> None:
-                """Wrapper for the main_figure update logic to support multi-threading."""
-                data_sources = dict(self.data_sources[frame_index].data)
-                if self.plot is None:
-                    self.plot = main_figure.multi_line(
-                        xs="xs",
-                        ys="ys",
-                        line_color="line_colors",
-                        line_alpha="line_color_alphas",
-                        line_width=3.0,
-                        line_dash="dashed",
-                        source=data_sources,
-                    )
-                else:
-                    self.plot.data_source.data = data_sources
-
-                self.render_event.clear()  # type: ignore
-
-            # Defer updating the main_figure to the next tick to be compatible with multi-threading approach
-            doc.add_next_tick_callback(lambda: update_main_figure())
+        self._schedule_frame_render(frame_index, doc, _render)
 
     def update_data_sources(
         self, scenario: AbstractScenario, history: SimulationHistory, lane_connectors: Dict[str, LaneConnector]
     ) -> None:
-        """
-        Update traffic light status datasource of each frame.
-        :param scenario: Scenario traffic light status information.
-        :param history: SimulationHistory time-series data.
-        :param lane_connectors: Lane connectors.
-        """
-        if not self.data_source_condition:
-            return
+        """Update traffic light status datasource of each frame."""
+        lc_alpha = simulation_map_layer_color[SemanticMapLayer.LANE_CONNECTOR]["line_color_alpha"]
 
-        with self.data_source_condition:
-            for frame_index in range(len(history.data)):
-                traffic_light_status = history.data[frame_index].traffic_light_status
-
-                traffic_light_map_line = TrafficLightMapLine(point_2d=[], line_colors=[], line_color_alphas=[])
-                lane_connector_colors = simulation_map_layer_color[SemanticMapLayer.LANE_CONNECTOR]
-                for traffic_light in traffic_light_status:
-                    lane_connector = lane_connectors.get(str(traffic_light.lane_connector_id), None)
-
-                    if lane_connector is not None:
-                        path = lane_connector.baseline_path.discrete_path
-                        points = [Point2D(x=pose.x, y=pose.y) for pose in path]
-                        traffic_light_map_line.line_colors.append(traffic_light.status.name)
-                        traffic_light_map_line.line_color_alphas.append(lane_connector_colors["line_color_alpha"])
-                        traffic_light_map_line.point_2d.append(points)
-
-                line_source = ColumnDataSource(
-                    dict(
-                        xs=traffic_light_map_line.line_xs,
-                        ys=traffic_light_map_line.line_ys,
-                        line_colors=traffic_light_map_line.line_colors,
-                        line_color_alphas=traffic_light_map_line.line_color_alphas,
-                    )
+        def _build(sample: Any) -> ColumnDataSource:
+            tl_line = TrafficLightMapLine(point_2d=[], line_colors=[], line_color_alphas=[])
+            for tl in sample.traffic_light_status:
+                lc = lane_connectors.get(str(tl.lane_connector_id))
+                if lc is not None:
+                    tl_line.line_colors.append(tl.status.name)
+                    tl_line.line_color_alphas.append(lc_alpha)
+                    tl_line.point_2d.append([Point2D(x=p.x, y=p.y) for p in lc.baseline_path.discrete_path])
+            return ColumnDataSource(
+                dict(
+                    xs=tl_line.line_xs,
+                    ys=tl_line.line_ys,
+                    line_colors=tl_line.line_colors,
+                    line_color_alphas=tl_line.line_color_alphas,
                 )
-                self.data_sources[frame_index] = line_source
-                self.data_source_condition.notify()
+            )
+
+        self._publish_frames(history, _build)
 
 
 @dataclass
 class EgoStatePlot(BaseScenarioPlot):
     """A dataclass for ego state plot."""
 
-    vehicle_parameters: VehicleParameters  # Ego vehicle parameters
-    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)  # A dict of data sources for each frame
-    init_state: bool = True  # True to indicate it is in init state
-    plot: Optional[GlyphRenderer] = None  # A bokeh glyph element
+    vehicle_parameters: VehicleParameters
+    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)
+    init_state: bool = True
+    plot: Optional[GlyphRenderer] = None
 
     def update_plot(self, main_figure: figure, radius: float, frame_index: int, doc: Document) -> None:
-        """
-        Update the plot.
-        :param main_figure: The plotting figure.
-        :param radius: Figure radius.
-        :param frame_index: Frame index.
-        :param doc: Bokeh document that the plot lives in.
-        """
-        if not self.data_source_condition:
-            return
-
-        self.render_event.set()  # type: ignore
-
-        with self.data_source_condition:
-            while self.data_sources.get(frame_index, None) is None:
-                self.data_source_condition.wait()
-
-            data_sources = dict(self.data_sources[frame_index].data)
-            center_x = data_sources["center_x"][0]
-            center_y = data_sources["center_y"][0]
-
-            def update_main_figure() -> None:
-                """Wrapper for the main_figure update logic to support multi-threading."""
-                if self.plot is None:
-                    self.plot = main_figure.multi_polygons(
-                        xs="xs",
-                        ys="ys",
-                        fill_color=simulation_tile_agent_style["ego"]["fill_color"],
-                        fill_alpha=simulation_tile_agent_style["ego"]["fill_alpha"],
-                        line_color=simulation_tile_agent_style["ego"]["line_color"],
-                        line_width=simulation_tile_agent_style["ego"]["line_width"],
-                        source=data_sources,
-                    )
-                    ego_hover = HoverTool(
+        """Update the ego pose plot and recenter viewport."""
+        def _render(frame_source: ColumnDataSource) -> None:
+            data = dict(frame_source.data)
+            cx, cy = data["center_x"][0], data["center_y"][0]
+            if self.plot is None:
+                style = simulation_tile_agent_style["ego"]
+                self.plot = main_figure.multi_polygons(
+                    xs="xs",
+                    ys="ys",
+                    fill_color=style["fill_color"],
+                    fill_alpha=style["fill_alpha"],
+                    line_color=style["line_color"],
+                    line_width=style["line_width"],
+                    source=data,
+                )
+                main_figure.add_tools(
+                    HoverTool(
                         renderers=[self.plot],
                         tooltips=[
                             ("center_x [m]", "@center_x{0.2f}"),
@@ -264,379 +225,218 @@ class EgoStatePlot(BaseScenarioPlot):
                             ("type", "Ego"),
                         ],
                     )
-                    main_figure.add_tools(ego_hover)
-                else:
-                    self.plot.data_source.data = data_sources
+                )
+            else:
+                self.plot.data_source.data = data
 
-                # This will (re)center the view around the ego, actually making the plot visible
-                if self.init_state:
-                    main_figure.x_range.start = center_x - radius / 2
-                    main_figure.x_range.end = center_x + radius / 2
-                    main_figure.y_range.start = center_y - radius / 2
-                    main_figure.y_range.end = center_y + radius / 2
-                    self.init_state = False
-                else:
-                    x_radius = main_figure.x_range.end - main_figure.x_range.start
-                    y_radius = main_figure.y_range.end - main_figure.y_range.start
-                    main_figure.x_range.start = center_x - x_radius / 2
-                    main_figure.x_range.end = center_x + x_radius / 2
-                    main_figure.y_range.start = center_y - y_radius / 2
-                    main_figure.y_range.end = center_y + y_radius / 2
+            half_x = radius / 2 if self.init_state else (main_figure.x_range.end - main_figure.x_range.start) / 2
+            half_y = radius / 2 if self.init_state else (main_figure.y_range.end - main_figure.y_range.start) / 2
+            main_figure.x_range.start, main_figure.x_range.end = cx - half_x, cx + half_x
+            main_figure.y_range.start, main_figure.y_range.end = cy - half_y, cy + half_y
+            self.init_state = False
 
-                self.render_event.clear()  # type: ignore
-
-            # Defer updating the main_figure to the next tick to be compatible with multi-threading approach
-            doc.add_next_tick_callback(lambda: update_main_figure())
+        self._schedule_frame_render(frame_index, doc, _render)
 
     def update_data_sources(self, history: SimulationHistory) -> None:
-        """
-        Update ego_pose state data sources.
-        :param history: SimulationHistory time-series data.
-        """
-        if not self.data_source_condition:
-            return
-
-        with self.data_source_condition:
-            for frame_index, sample in enumerate(history.data):
-                ego_pose = sample.ego_state.car_footprint
-                dynamic_car_state = sample.ego_state.dynamic_car_state
-                ego_corners = ego_pose.all_corners()
-
-                corner_xs = [corner.x for corner in ego_corners]
-                corner_ys = [corner.y for corner in ego_corners]
-
-                # Connect to the first point
-                corner_xs.append(corner_xs[0])
-                corner_ys.append(corner_ys[0])
-                source = ColumnDataSource(
-                    dict(
-                        center_x=[ego_pose.center.x],
-                        center_y=[ego_pose.center.y],
-                        velocity_x=[dynamic_car_state.rear_axle_velocity_2d.x],
-                        velocity_y=[dynamic_car_state.rear_axle_velocity_2d.y],
-                        speed=[dynamic_car_state.speed],
-                        acceleration_x=[dynamic_car_state.rear_axle_acceleration_2d.x],
-                        acceleration_y=[dynamic_car_state.rear_axle_acceleration_2d.y],
-                        acceleration=[dynamic_car_state.acceleration],
-                        heading=[ego_pose.center.heading],
-                        steering_angle=[sample.ego_state.tire_steering_angle],
-                        yaw_rate=[sample.ego_state.dynamic_car_state.angular_velocity],
-                        xs=[[[corner_xs]]],
-                        ys=[[[corner_ys]]],
-                    )
+        """Update ego_pose state data sources."""
+        def _build(sample: Any) -> ColumnDataSource:
+            ego_pose = sample.ego_state.car_footprint
+            dyn = sample.ego_state.dynamic_car_state
+            corners = ego_pose.all_corners()
+            cxs = [c.x for c in corners] + [corners[0].x]
+            cys = [c.y for c in corners] + [corners[0].y]
+            return ColumnDataSource(
+                dict(
+                    center_x=[ego_pose.center.x],
+                    center_y=[ego_pose.center.y],
+                    velocity_x=[dyn.rear_axle_velocity_2d.x],
+                    velocity_y=[dyn.rear_axle_velocity_2d.y],
+                    speed=[dyn.speed],
+                    acceleration_x=[dyn.rear_axle_acceleration_2d.x],
+                    acceleration_y=[dyn.rear_axle_acceleration_2d.y],
+                    acceleration=[dyn.acceleration],
+                    heading=[ego_pose.center.heading],
+                    steering_angle=[sample.ego_state.tire_steering_angle],
+                    yaw_rate=[dyn.angular_velocity],
+                    xs=[[[cxs]]],
+                    ys=[[[cys]]],
                 )
-                self.data_sources[frame_index] = source
-                self.data_source_condition.notify()
+            )
+
+        self._publish_frames(history, _build)
 
 
 @dataclass
 class EgoStateTrajectoryPlot(BaseScenarioPlot):
     """A dataclass for ego state trajectory plot."""
 
-    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)  # A dict of data sources for each frame
-    plot: Optional[GlyphRenderer] = None  # A bokeh glyph element
+    data_sources: Dict[int, ColumnDataSource] = field(default_factory=dict)
+    plot: Optional[GlyphRenderer] = None
 
     def update_plot(self, main_figure: figure, frame_index: int, doc: Document) -> None:
-        """
-        Update the plot.
-        :param main_figure: The plotting figure.
-        :param frame_index: Frame index.
-        :param doc: Bokeh document that the plot lives in.
-        """
-        if not self.data_source_condition:
-            return
+        """Update the ego trajectory plot for a given frame."""
+        def _render(frame_source: ColumnDataSource) -> None:
+            data = dict(frame_source.data)
+            if self.plot is None:
+                style = simulation_tile_trajectory_style["ego"]
+                self.plot = main_figure.line(
+                    x="xs",
+                    y="ys",
+                    line_color=style["line_color"],
+                    line_width=style["line_width"],
+                    line_alpha=style["line_alpha"],
+                    source=data,
+                )
+            else:
+                self.plot.data_source.data = data
 
-        self.render_event.set()  # type: ignore
-
-        with self.data_source_condition:
-            while self.data_sources.get(frame_index, None) is None:
-                self.data_source_condition.wait()
-
-            data_sources = dict(self.data_sources[frame_index].data)
-
-            def update_main_figure() -> None:
-                """Wrapper for the main_figure update logic to support multi-threading."""
-                if self.plot is None:
-                    self.plot = main_figure.line(
-                        x="xs",
-                        y="ys",
-                        line_color=simulation_tile_trajectory_style["ego"]["line_color"],
-                        line_width=simulation_tile_trajectory_style["ego"]["line_width"],
-                        line_alpha=simulation_tile_trajectory_style["ego"]["line_alpha"],
-                        source=data_sources,
-                    )
-                else:
-                    self.plot.data_source.data = data_sources
-
-                self.render_event.clear()  # type: ignore
-
-            # Defer updating the main_figure to the next tick to be compatible with multi-threading approach
-            doc.add_next_tick_callback(lambda: update_main_figure())
+        self._schedule_frame_render(frame_index, doc, _render)
 
     def update_data_sources(self, history: SimulationHistory) -> None:
-        """
-        Update ego_pose trajectory data sources.
-        :param history: SimulationHistory time-series data.
-        """
-        if not self.data_source_condition:
-            return
+        """Update ego_pose trajectory data sources."""
+        def _build(sample: Any) -> ColumnDataSource:
+            traj = sample.trajectory.get_sampled_trajectory()
+            return ColumnDataSource(dict(xs=[s.center.x for s in traj], ys=[s.center.y for s in traj]))
 
-        with self.data_source_condition:
-            for frame_index, sample in enumerate(history.data):
-                trajectory = sample.trajectory.get_sampled_trajectory()
-
-                x_coords = []
-                y_coords = []
-                for state in trajectory:
-                    x_coords.append(state.center.x)
-                    y_coords.append(state.center.y)
-
-                source = ColumnDataSource(dict(xs=x_coords, ys=y_coords))
-                self.data_sources[frame_index] = source
-                self.data_source_condition.notify()
+        self._publish_frames(history, _build)
 
 
 @dataclass
 class AgentStatePlot(BaseScenarioPlot):
     """A dataclass for agent state plot."""
 
-    data_sources: Dict[int, Dict[str, ColumnDataSource]] = field(default_factory=dict)  # A dict of data for each frame
-    plots: Dict[str, GlyphRenderer] = field(default_factory=dict)  # A dict of plots for each type
-    track_id_history: Optional[Dict[str, int]] = None  # Track id history
+    data_sources: Dict[int, Dict[str, ColumnDataSource]] = field(default_factory=dict)
+    plots: Dict[str, GlyphRenderer] = field(default_factory=dict)
+    track_id_history: Optional[Dict[str, int]] = None
 
     def __post_init__(self) -> None:
         """Initialize track id history."""
         super().__post_init__()
-
         if not self.track_id_history:
             self.track_id_history = {}
 
     def _get_track_id(self, track_id: str) -> Union[int, float]:
-        """
-        Get a number representation for track ids.
-        :param track_id: Agent track id.
-        :return A number representation for a track id.
-        """
+        """Get a numeric representation for agent track ids."""
         if track_id == "null" or not self.track_id_history:
             return np.nan
-
-        number_track_id = self.track_id_history.get(track_id, None)
-        if not number_track_id:
+        num = self.track_id_history.get(track_id)
+        if not num:
             self.track_id_history[track_id] = len(self.track_id_history)
-            number_track_id = len(self.track_id_history)
-
-        return number_track_id
+            num = self.track_id_history[track_id]
+        return num
 
     def update_plot(self, main_figure: figure, frame_index: int, doc: Document) -> None:
-        """
-        Update the plot.
-        :param main_figure: The plotting figure.
-        :param frame_index: Frame index.
-        :param doc: Bokeh document that the plot lives in.
-        """
-        if not self.data_source_condition:
-            return
+        """Update agent polygon plots for a given frame."""
+        def _render(frame_sources: Dict[str, ColumnDataSource]) -> None:
+            for category, data_source in frame_sources.items():
+                data = dict(data_source.data)
+                if category not in self.plots:
+                    style = simulation_tile_agent_style.get(category)
+                    renderer = main_figure.multi_polygons(
+                        xs="xs",
+                        ys="ys",
+                        fill_color=style["fill_color"],
+                        fill_alpha=style["fill_alpha"],
+                        line_color=style["line_color"],
+                        line_width=style["line_width"],
+                        source=data,
+                    )
+                    self.plots[category] = renderer
+                    main_figure.add_tools(
+                        HoverTool(
+                            renderers=[renderer],
+                            tooltips=[
+                                ("center_x [m]", "@center_xs{0.2f}"),
+                                ("center_y [m]", "@center_y{0.2f}"),
+                                ("velocity_x [m/s]", "@velocity_xs{0.2f}"),
+                                ("velocity_y [m/s]", "@velocity_ys{0.2f}"),
+                                ("speed [m/s]", "@speeds{0.2f}"),
+                                ("heading [rad]", "@headings{0.2f}"),
+                                ("type", "@agent_type"),
+                                ("track token", "@track_token"),
+                            ],
+                        )
+                    )
+                else:
+                    self.plots[category].data_source.data = data
 
-        self.render_event.set()  # type: ignore
-
-        with self.data_source_condition:
-            while self.data_sources.get(frame_index, None) is None:
-                self.data_source_condition.wait()
-
-            def update_main_figure() -> None:
-                """Wrapper for the main_figure update logic to support multi-threading."""
-                try:
-                    data_sources = self.data_sources.get(frame_index, None)
-                    if not data_sources:
-                        return
-
-                    for category, data_source in data_sources.items():
-                        plot = self.plots.get(category, None)
-                        data = dict(data_source.data)
-                        if plot is None:
-                            agent_color = simulation_tile_agent_style.get(category)
-                            self.plots[category] = main_figure.multi_polygons(
-                                xs="xs",
-                                ys="ys",
-                                fill_color=agent_color["fill_color"],
-                                fill_alpha=agent_color["fill_alpha"],
-                                line_color=agent_color["line_color"],
-                                line_width=agent_color["line_width"],
-                                source=data,
-                            )
-                            agent_hover = HoverTool(
-                                renderers=[self.plots[category]],
-                                tooltips=[
-                                    ("center_x [m]", "@center_xs{0.2f}"),
-                                    ("center_y [m]", "@center_ys{0.2f}"),
-                                    ("velocity_x [m/s]", "@velocity_xs{0.2f}"),
-                                    ("velocity_y [m/s]", "@velocity_ys{0.2f}"),
-                                    ("speed [m/s]", "@speeds{0.2f}"),
-                                    ("heading [rad]", "@headings{0.2f}"),
-                                    ("type", "@agent_type"),
-                                    ("track token", "@track_token"),
-                                ],
-                            )
-                            main_figure.add_tools(agent_hover)
-                        else:
-                            self.plots[category].data_source.data = data
-                finally:
-                    self.render_event.clear()  # type: ignore
-
-            # Defer updating the main_figure to the next tick to be compatible with multi-threading approach
-            doc.add_next_tick_callback(lambda: update_main_figure())
+        self._schedule_frame_render(frame_index, doc, _render)
 
     def update_data_sources(self, history: SimulationHistory) -> None:
-        """
-        Update agents data sources.
-        :param history: SimulationHistory time-series data.
-        """
-        if not self.data_source_condition:
-            return
+        """Update agents data sources."""
+        def _build(sample: Any) -> Optional[Dict[str, ColumnDataSource]]:
+            if not isinstance(sample.observation, DetectionsTracks):
+                return None
+            tracked_objects = sample.observation.tracked_objects
+            frame_dict: Dict[str, ColumnDataSource] = {}
+            for type_name, obj_type in tracked_object_types.items():
+                cxs, cys, tids, ttoks, types, cx, cy, vx, vy, spds, hdgs = ([] for _ in range(11))
+                for obj in tracked_objects.get_tracked_objects_of_type(obj_type):
+                    corners = obj.box.all_corners()
+                    cxs.append([[([c.x for c in corners] + [corners[0].x])]])
+                    cys.append([[([c.y for c in corners] + [corners[0].y])]])
+                    cx.append(obj.center.x)
+                    cy.append(obj.center.y)
+                    vx.append(obj.velocity.x)
+                    vy.append(obj.velocity.y)
+                    spds.append(obj.velocity.magnitude())
+                    hdgs.append(obj.center.heading)
+                    types.append(obj_type.fullname)
+                    tids.append(self._get_track_id(obj.track_token))
+                    ttoks.append(sanitize_text_label(obj.track_token, default="") or "")
+                states = BokehAgentStates(
+                    xs=cxs, ys=cys, track_id=tids, track_token=ttoks, agent_type=types,
+                    center_xs=cx, center_ys=cy, velocity_xs=vx, velocity_ys=vy, speeds=spds, headings=hdgs,
+                )
+                frame_dict[type_name] = ColumnDataSource(states._asdict())
+            return frame_dict
 
-        with self.data_source_condition:
-            for frame_index, sample in enumerate(history.data):
-                if not isinstance(sample.observation, DetectionsTracks):
-                    continue
-
-                tracked_objects = sample.observation.tracked_objects
-                frame_dict = {}
-                for tracked_object_type_name, tracked_object_type in tracked_object_types.items():
-                    corner_xs = []
-                    corner_ys = []
-                    track_ids = []
-                    track_tokens = []
-                    agent_types = []
-                    center_xs = []
-                    center_ys = []
-                    velocity_xs = []
-                    velocity_ys = []
-                    speeds = []
-                    headings = []
-
-                    for tracked_object in tracked_objects.get_tracked_objects_of_type(tracked_object_type):
-                        agent_corners = tracked_object.box.all_corners()
-                        corners_x = [corner.x for corner in agent_corners]
-                        corners_y = [corner.y for corner in agent_corners]
-                        corners_x.append(corners_x[0])
-                        corners_y.append(corners_y[0])
-                        corner_xs.append([[corners_x]])
-                        corner_ys.append([[corners_y]])
-                        center_xs.append(tracked_object.center.x)
-                        center_ys.append(tracked_object.center.y)
-                        velocity_xs.append(tracked_object.velocity.x)
-                        velocity_ys.append(tracked_object.velocity.y)
-                        speeds.append(tracked_object.velocity.magnitude())
-                        headings.append(tracked_object.center.heading)
-                        agent_types.append(tracked_object_type.fullname)
-                        track_ids.append(self._get_track_id(tracked_object.track_token))
-                        track_tokens.append(sanitize_text_label(tracked_object.track_token, default="") or "")
-
-                    agent_states = BokehAgentStates(
-                        xs=corner_xs,
-                        ys=corner_ys,
-                        track_id=track_ids,
-                        track_token=track_tokens,
-                        agent_type=agent_types,
-                        center_xs=center_xs,
-                        center_ys=center_ys,
-                        velocity_xs=velocity_xs,
-                        velocity_ys=velocity_ys,
-                        speeds=speeds,
-                        headings=headings,
-                    )
-
-                    frame_dict[tracked_object_type_name] = ColumnDataSource(agent_states._asdict())
-
-                self.data_sources[frame_index] = frame_dict
-                self.data_source_condition.notify()
+        self._publish_frames(history, _build)
 
 
 @dataclass
 class AgentStateHeadingPlot(BaseScenarioPlot):
     """A dataclass for agent state heading plot."""
 
-    data_sources: Dict[int, Dict[str, ColumnDataSource]] = field(default_factory=dict)  # A dict of data for each frame
-    plots: Dict[str, GlyphRenderer] = field(default_factory=dict)  # A dict of plots for each type
+    data_sources: Dict[int, Dict[str, ColumnDataSource]] = field(default_factory=dict)
+    plots: Dict[str, GlyphRenderer] = field(default_factory=dict)
 
     def update_plot(self, main_figure: figure, frame_index: int, doc: Document) -> None:
-        """
-        Update the plot.
-        :param main_figure: The plotting figure.
-        :param frame_index: Frame index.
-        :param doc: Bokeh document that the plot lives in.
-        """
-        if not self.data_source_condition:
-            return
+        """Update agent heading plots for a given frame."""
+        def _render(frame_sources: Dict[str, ColumnDataSource]) -> None:
+            for category, data_source in frame_sources.items():
+                data = dict(data_source.data)
+                if category not in self.plots:
+                    style = simulation_tile_agent_style.get(category)
+                    self.plots[category] = main_figure.multi_line(
+                        xs="trajectory_x",
+                        ys="trajectory_y",
+                        line_color=style["line_color"],
+                        line_width=style["line_width"],
+                        source=data,
+                    )
+                else:
+                    self.plots[category].data_source.data = data
 
-        self.render_event.set()  # type: ignore
-
-        with self.data_source_condition:
-            while self.data_sources.get(frame_index, None) is None:
-                self.data_source_condition.wait()
-
-            def update_main_figure() -> None:
-                """Wrapper for the main_figure update logic to support multi-threading."""
-                try:
-                    data_sources = self.data_sources.get(frame_index, None)
-                    if not data_sources:
-                        return
-
-                    for category, data_source in data_sources.items():
-                        plot = self.plots.get(category, None)
-                        data = dict(data_source.data)
-                        if plot is None:
-                            agent_color = simulation_tile_agent_style.get(category)
-                            self.plots[category] = main_figure.multi_line(
-                                xs="trajectory_x",
-                                ys="trajectory_y",
-                                line_color=agent_color["line_color"],
-                                line_width=agent_color["line_width"],
-                                source=data,
-                            )
-                        else:
-                            self.plots[category].data_source.data = data
-                finally:
-                    self.render_event.clear()  # type: ignore
-
-            doc.add_next_tick_callback(lambda: update_main_figure())
+        self._schedule_frame_render(frame_index, doc, _render)
 
     def update_data_sources(self, history: SimulationHistory) -> None:
-        """
-        Update agent heading data sources.
-        :param history: SimulationHistory time-series data.
-        """
-        if not self.data_source_condition:
-            return
+        """Update agent heading data sources."""
+        def _build(sample: Any) -> Optional[Dict[str, ColumnDataSource]]:
+            if not isinstance(sample.observation, DetectionsTracks):
+                return None
+            tracked_objects = sample.observation.tracked_objects
+            frame_dict: Dict[str, ColumnDataSource] = {}
+            for type_name, obj_type in tracked_object_types.items():
+                txs, tys = [], []
+                for obj in tracked_objects.get_tracked_objects_of_type(obj_type):
+                    end = translate_longitudinally(obj.box.center, distance=obj.box.length / 2 + 1)
+                    txs.append([obj.box.center.x, end.x])
+                    tys.append([obj.box.center.y, end.y])
+                frame_dict[type_name] = ColumnDataSource(dict(trajectory_x=txs, trajectory_y=tys))
+            return frame_dict
 
-        with self.data_source_condition:
-            for frame_index, sample in enumerate(history.data):
-                if not isinstance(sample.observation, DetectionsTracks):
-                    continue
-
-                tracked_objects = sample.observation.tracked_objects
-                frame_dict: Dict[str, Any] = {}
-                for tracked_object_type_name, tracked_object_type in tracked_object_types.items():
-                    trajectory_xs = []
-                    trajectory_ys = []
-                    for tracked_object in tracked_objects.get_tracked_objects_of_type(tracked_object_type):
-                        object_box = tracked_object.box
-                        agent_trajectory = translate_longitudinally(
-                            object_box.center, distance=object_box.length / 2 + 1
-                        )
-                        trajectory_xs.append([object_box.center.x, agent_trajectory.x])
-                        trajectory_ys.append([object_box.center.y, agent_trajectory.y])
-
-                    trajectories = ColumnDataSource(
-                        dict(
-                            trajectory_x=trajectory_xs,
-                            trajectory_y=trajectory_ys,
-                        )
-                    )
-                    frame_dict[tracked_object_type_name] = trajectories
-
-                self.data_sources[frame_index] = frame_dict
-                self.data_source_condition.notify()
+        self._publish_frames(history, _build)
 
 
 @dataclass

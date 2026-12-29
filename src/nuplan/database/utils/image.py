@@ -1,13 +1,41 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, List, cast
 
 import numpy as np
 import numpy.typing as npt
 
 if TYPE_CHECKING:
     import PIL.Image as PilImage
+
+_LAZY_ATTRS = ("cv2", "PilImage")
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "cv2":
+        import cv2
+
+        globals()["cv2"] = cv2
+        return cv2
+    if name == "PilImage":
+        import PIL.Image as PilImage
+
+        globals()["PilImage"] = PilImage
+        return PilImage
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
 class Image:
@@ -62,7 +90,7 @@ class Image:
         is a convenience for to be used with cv2.imshow(). A non caching variation to save on memory if needed.
         :return: An image as a CV2 image.
         """
-        import cv2
+        cv2 = _get_lazy_attr("cv2")
 
         return cast(npt.NDArray[np.uint8], cv2.cvtColor(np.array(self._image, dtype=np.uint8), cv2.COLOR_RGB2BGR))
 
@@ -73,6 +101,6 @@ class Image:
         :param blob: Data to load.
         :return: An Image object.
         """
-        import PIL.Image as PilImage
+        PilImage = _get_lazy_attr("PilImage")
 
         return cls(PilImage.open(blob))

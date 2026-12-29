@@ -1,7 +1,7 @@
 from __future__ import annotations  # postpone evaluation of annotations
 
 import os.path as osp
-from typing import TYPE_CHECKING, Any, BinaryIO, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, BinaryIO, List, Optional
 
 import cv2
 import matplotlib.pyplot as plt

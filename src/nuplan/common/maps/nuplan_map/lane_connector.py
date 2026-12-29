@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from functools import cached_property
-from typing import List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
@@ -10,7 +12,6 @@ from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.maps import (
     fast_get_col_list,
     fast_get_geom_at,
-    fast_get_polyline_fid_geom,
     fast_get_row_pos,
 )
 from nuplan.common.actor_state.state_representation import Point2D
@@ -22,13 +23,28 @@ from nuplan.common.maps.abstract_map_objects import (
     RoadBlockGraphEdgeMapObject,
     StopLine,
 )
-from nuplan.common.maps.maps_datatypes import LaneConnectorType, SemanticMapLayer, VectorLayer
-from nuplan.common.maps.nuplan_map.polyline_map_object import NuPlanPolylineMapObject
+from nuplan.common.maps.maps_datatypes import LaneConnectorType, SemanticMapLayer
 from nuplan.common.maps.nuplan_map.stop_line import NuPlanStopLine
-from nuplan.common.maps.nuplan_map.utils import get_row_with_value
+from nuplan.common.maps.nuplan_map.utils import LazyBoundariesMixin, get_row_with_value, resolve_polyline_object
+
+if TYPE_CHECKING:
+    from nuplan.common.maps.maps_datatypes import VectorLayer
 
 
-class NuPlanLaneConnector(LaneConnector):
+def __getattr__(name: str) -> Any:
+    if name == "VectorLayer":
+        from nuplan.common.maps.maps_datatypes import VectorLayer
+
+        globals()["VectorLayer"] = VectorLayer
+        return VectorLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"VectorLayer"})
+
+
+class NuPlanLaneConnector(LazyBoundariesMixin, LaneConnector):
     """
     NuPlanMap implementation of LaneConnector.
     """
@@ -65,16 +81,6 @@ class NuPlanLaneConnector(LaneConnector):
         self._lc_row_pos: Optional[int] = None
         self._map_data = map_data
 
-    @property
-    def _boundaries_df(self) -> VectorLayer:
-        if self._boundaries_df_raw is None:
-            self._boundaries_df_raw = self._map_data._get_vector_map_layer(SemanticMapLayer.BOUNDARIES)  # type: ignore[attr-defined]
-        return self._boundaries_df_raw
-
-    @_boundaries_df.setter
-    def _boundaries_df(self, value: Optional[VectorLayer]) -> None:
-        self._boundaries_df_raw = value
-
     def _fast_pos(self) -> int:
         pos = self._lc_row_pos
         if pos is None:
@@ -82,22 +88,16 @@ class NuPlanLaneConnector(LaneConnector):
             self._lc_row_pos = pos
         return pos
 
-    @cached_property
-    def incoming_edges(self) -> List[LaneGraphEdgeMapObject]:
-        """Inherited from superclass."""
-        if is_fast_enabled():
-            pos = self._fast_pos()
-            incoming_lane_id = (
-                fast_get_col_list(self._lane_connectors_df, "exit_lane_fid")[pos]
-                if pos >= 0
-                else self._get_lane_connector()["exit_lane_fid"]
-            )
-        else:
-            incoming_lane_id = self._get_lane_connector()["exit_lane_fid"]
-
+    def _edge_lane(self, col_name: str) -> List[LaneGraphEdgeMapObject]:
+        pos = self._fast_pos() if is_fast_enabled() else -1
+        lane_id = (
+            fast_get_col_list(self._lane_connectors_df, col_name)[pos]
+            if pos >= 0
+            else self._get_lane_connector()[col_name]
+        )
         return [
             lane.NuPlanLane(
-                str(incoming_lane_id),
+                str(lane_id),
                 self._lanes_df,
                 self._lane_connectors_df,
                 self._baseline_paths_df,
@@ -107,32 +107,16 @@ class NuPlanLaneConnector(LaneConnector):
                 self._map_data,
             )
         ]
+
+    @cached_property
+    def incoming_edges(self) -> List[LaneGraphEdgeMapObject]:
+        """Inherited from superclass."""
+        return self._edge_lane("exit_lane_fid")
 
     @cached_property
     def outgoing_edges(self) -> List[LaneGraphEdgeMapObject]:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            pos = self._fast_pos()
-            outgoing_lane_id = (
-                fast_get_col_list(self._lane_connectors_df, "entry_lane_fid")[pos]
-                if pos >= 0
-                else self._get_lane_connector()["entry_lane_fid"]
-            )
-        else:
-            outgoing_lane_id = self._get_lane_connector()["entry_lane_fid"]
-
-        return [
-            lane.NuPlanLane(
-                str(outgoing_lane_id),
-                self._lanes_df,
-                self._lane_connectors_df,
-                self._baseline_paths_df,
-                self._boundaries_df_raw,  # type: ignore[arg-type]
-                self._stop_lines_df,
-                self._lane_connector_polygon_df,
-                self._map_data,
-            )
-        ]
+        return self._edge_lane("entry_lane_fid")
 
     @cached_property
     def parallel_edges(self) -> List[LaneGraphEdgeMapObject]:
@@ -142,41 +126,21 @@ class NuPlanLaneConnector(LaneConnector):
     @cached_property
     def baseline_path(self) -> PolylineMapObject:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            fg = fast_get_polyline_fid_geom(self._baseline_paths_df, "lane_connector_fid", self.id)
-            if fg is not None:
-                return NuPlanPolylineMapObject._from_fid_and_geom(fg[0], fg[1], length_verified=fg[2])
-        return NuPlanPolylineMapObject(get_row_with_value(self._baseline_paths_df, "lane_connector_fid", self.id))
+        return resolve_polyline_object(self._baseline_paths_df, "lane_connector_fid", self.id, None)
 
     @cached_property
     def left_boundary(self) -> PolylineMapObject:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            pos = fast_get_row_pos(self._lane_connector_polygon_df, "lane_connector_fid", self.id)
-            if pos >= 0:
-                boundary_fid = fast_get_col_list(self._lane_connector_polygon_df, "left_boundary_fid")[pos]
-                fg = fast_get_polyline_fid_geom(self._boundaries_df, "fid", str(boundary_fid))
-                if fg is not None:
-                    return NuPlanPolylineMapObject._from_fid_and_geom(fg[0], fg[1], length_verified=fg[2])
-        boundary_fid = get_row_with_value(self._lane_connector_polygon_df, "lane_connector_fid", self.id)[
-            "left_boundary_fid"
-        ]
-        return NuPlanPolylineMapObject(get_row_with_value(self._boundaries_df, "fid", str(boundary_fid)))
+        return resolve_polyline_object(
+            self._lane_connector_polygon_df, "lane_connector_fid", self.id, self._boundaries_df, "left_boundary_fid"
+        )
 
     @cached_property
     def right_boundary(self) -> PolylineMapObject:
         """Inherited from superclass."""
-        if is_fast_enabled():
-            pos = fast_get_row_pos(self._lane_connector_polygon_df, "lane_connector_fid", self.id)
-            if pos >= 0:
-                boundary_fid = fast_get_col_list(self._lane_connector_polygon_df, "right_boundary_fid")[pos]
-                fg = fast_get_polyline_fid_geom(self._boundaries_df, "fid", str(boundary_fid))
-                if fg is not None:
-                    return NuPlanPolylineMapObject._from_fid_and_geom(fg[0], fg[1], length_verified=fg[2])
-        boundary_fid = get_row_with_value(self._lane_connector_polygon_df, "lane_connector_fid", self.id)[
-            "right_boundary_fid"
-        ]
-        return NuPlanPolylineMapObject(get_row_with_value(self._boundaries_df, "fid", str(boundary_fid)))
+        return resolve_polyline_object(
+            self._lane_connector_polygon_df, "lane_connector_fid", self.id, self._boundaries_df, "right_boundary_fid"
+        )
 
     @cached_property
     def speed_limit_mps(self) -> Optional[float]:

@@ -7,7 +7,6 @@ from omegaconf import DictConfig
 
 from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.hydra_fast import compile_instantiate_plan, fast_has_key, locate_cached
-from nuplan._fast.sqlite import prefetch_mission_goals_for_scenarios
 from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
 from nuplan.planning.script.builders.metric_builder import build_metrics_engines
@@ -139,10 +138,6 @@ def build_simulations(
             compiled_planners.append((p_plan, bool(p_cls.requires_scenario)))
         if all_compiled and compiled_planners:
             planner_plans = compiled_planners
-
-    if fast_mode and scenarios:
-        prefetch_threads = min(16, max(1, int(worker.number_of_threads)))
-        prefetch_mission_goals_for_scenarios(scenarios, num_threads=prefetch_threads)
 
     history_buffer_duration = cfg.simulation_history_buffer_duration if scenarios else None
 

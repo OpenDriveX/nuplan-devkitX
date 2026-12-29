@@ -6,7 +6,6 @@ from typing import Any, Callable, List, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.optimize import linear_sum_assignment
 from shapely.geometry import Point, Polygon
 
 from nuplan.database.utils.boxes.box3d import Box3D
@@ -16,6 +15,27 @@ from nuplan.database.utils.geometry import quaternion_yaw
 Rectangle = Tuple[float, float, float, float]
 # (xcenter, ycenter, width, height, yaw).
 TwoDimBox = Tuple[float, float, float, float, float]
+
+
+def _get_lazy_attr(name: str) -> Any:
+    """Resolve a lazily imported module attribute while respecting monkeypatches."""
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "linear_sum_assignment":
+        from scipy.optimize import linear_sum_assignment
+
+        globals()["linear_sum_assignment"] = linear_sum_assignment
+        return linear_sum_assignment
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"linear_sum_assignment"})
 
 
 def intersection(a: Rectangle, b: Rectangle) -> float:
@@ -278,6 +298,8 @@ def assign(
 
     # Prevent assignment if cost greater than assign_th.
     costmatrix[costmatrix > assign_th] = 1000 * assign_th
+
+    linear_sum_assignment = _get_lazy_attr("linear_sum_assignment")
 
     row_ind, col_ind = linear_sum_assignment(costmatrix)
     pairs = zip(row_ind, col_ind)

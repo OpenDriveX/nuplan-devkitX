@@ -1,13 +1,18 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
-from nuplan.planning.training.data_augmentation.data_augmentation_util import ParameterToScale
+from nuplan.planning.training.data_augmentation.data_augmentation_util import ParameterToScale, ScalingDirection
 from nuplan.planning.training.modeling.types import FeaturesType, TargetsType
 
 
 class AbstractAugmentor(ABC):
     """Augmentor interface used in applying data augmentation techniques to input features/targets during training."""
+
+    _required_features: Tuple[str, ...] = ()
+    _required_targets: Tuple[str, ...] = ()
+    _augment_prob: float = 0.0
+    _random_offset_generator: Any = None
 
     def validate(self, features: FeaturesType, targets: TargetsType) -> None:
         """
@@ -33,40 +38,31 @@ class AbstractAugmentor(ABC):
     def augment(
         self, features: FeaturesType, targets: TargetsType, scenario: Optional[AbstractScenario] = None
     ) -> Tuple[FeaturesType, TargetsType]:
-        """
-        Run augmentation against the input feature and target tensors.
-        :param features: Input feature tensors to be augmented.
-        :param targets: Input target tensors to be augmented.
-        :param scenario: The scenario where features and targets are generated from.
-        :return: Augmented features and targets.
-        """
+        """Run augmentation against the input feature and target tensors."""
         pass
 
     @property
-    @abstractmethod
     def required_features(self) -> List[str]:
         """List of required features by the augmentor."""
-        pass
+        return list(self._required_features)
 
     @property
-    @abstractmethod
     def required_targets(self) -> List[str]:
         """List of required targets by the augmentor."""
-        pass
+        return list(self._required_targets)
 
     @property
-    @abstractmethod
     def augmentation_probability(self) -> ParameterToScale:
-        """
-        Augmentation probability
-        :return: Augmentation probability of the augmentor.
-        """
-        pass
+        """Augmentation probability of the augmentor."""
+        return ParameterToScale(
+            param=self._augment_prob,
+            param_name="_augment_prob",
+            scaling_direction=ScalingDirection.MAX,
+        )
 
     @property
     def get_schedulable_attributes(self) -> List[ParameterToScale]:
-        """
-        Gets attributes to be modified by augmentation scheduler callback.
-        :return: Attributes to be modified by augmentation scheduler callback.
-        """
+        """Gets attributes to be modified by augmentation scheduler callback."""
+        if self._random_offset_generator is not None:
+            return cast(List[ParameterToScale], self._random_offset_generator.get_schedulable_attributes())
         return []

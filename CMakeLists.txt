@@ -44,6 +44,14 @@ set(NUPLAN_FAST_CPP_SOURCES
     csrc/geos_bridge.cpp
     csrc/idm_batch.cpp
     csrc/module.cpp
+    csrc/native_db_loader.cpp
+    csrc/native_eval_runner.cpp
+    csrc/native_external_eval.cpp
+    csrc/native_features.cpp
+    csrc/native_map.cpp
+    csrc/native_metrics_engine.cpp
+    csrc/native_sim_engine.cpp
+    csrc/omegaconf_fast_c.cpp
     csrc/sqlite_bridge.cpp
 )
 
@@ -134,8 +142,13 @@ else()
         target_link_options(_fast_sim_cpp PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-s")
         target_link_libraries(_fast_sim_cpp PRIVATE dl m pthread)
     elseif(APPLE)
-        # CPython C-API symbol used directly by csrc/ and not listed in nanobind's darwin-ld-cpython.sym
-        target_link_options(_fast_sim_cpp PRIVATE "-Wl,-U,_PyObject_CallOneArg")
+        # CPython C-API symbols used directly by csrc/ and not listed in nanobind's darwin-ld-cpython.sym
+        target_link_options(_fast_sim_cpp PRIVATE
+            "-Wl,-U,_PyObject_CallOneArg"
+            "-Wl,-U,_PyFunction_GetCode"
+            "-Wl,-U,_PyFunction_GetModule"
+            "-Wl,-U,_PyFunction_Type"
+        )
     endif()
 endif()
 
