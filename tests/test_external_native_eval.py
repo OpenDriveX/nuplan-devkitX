@@ -1346,7 +1346,8 @@ def test_gpu_spawn_worker_bounds_openblas_threads_from_import() -> None:
         expr = (
             '(__import__("os").environ.get("OPENBLAS_NUM_THREADS"), '
             '(__import__("numpy").ones((128, 128)) @ __import__("numpy").ones((128, 128))).shape, '
-            'int([l.split()[1] for l in open("/proc/self/status") if l.startswith("Threads:")][0]))'
+            '(int([l.split()[1] for l in open("/proc/self/status") if l.startswith("Threads:")][0]) '
+            'if __import__("os").path.exists("/proc/self/status") else None))'
         )
         ctx = multiprocessing.get_context("spawn")
         with concurrent.futures.ProcessPoolExecutor(
@@ -1362,7 +1363,8 @@ def test_gpu_spawn_worker_bounds_openblas_threads_from_import() -> None:
         assert ob_env == "2"
         assert shape == (128, 128)
         # Without pre-exec BLAS env + stdlib-only initializer, OpenBLAS spawns up to logical_cpus (64-192) threads!
-        assert n_os_threads <= 16, f"Expected bounded OpenBLAS OS threads, got {n_os_threads}"
+        if n_os_threads is not None:
+            assert n_os_threads <= 16, f"Expected bounded OpenBLAS OS threads, got {n_os_threads}"
     finally:
         for k, v in orig_env.items():
             if v is None:
