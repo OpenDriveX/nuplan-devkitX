@@ -190,6 +190,9 @@ manylinux-aarch64-image = "manylinux_2_28"
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "13.3" }
 
+[tool.cibuildwheel.windows]
+test-command = "pytest -q {project}/tests/test_fast_config.py {project}/tests/test_packaging.py {project}/tests/test_hardware_autotune.py {project}/tests/test_perf_optimizations.py {project}/tests/test_fast_cpp.py"
+
 [tool.uv]
 cache-keys = [
     { file = "pyproject.toml" },

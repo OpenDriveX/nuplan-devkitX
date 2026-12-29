@@ -2474,6 +2474,8 @@ def test_bug_210_fork_cow_ipc_large_payloads_fd_closure_and_child_crash_handling
     n_batches: int, n_workers: int, payload_kb: int, mode: str, exit_on_failure: bool
 ) -> None:
     """NUPLAN_DEVKITX-BUG-210: _execute_fork_cow_batches transfers >512 KiB payloads intact in index order and raises RuntimeError without hanging on exception/SIGKILL/nonzero exit."""
+    if not hasattr(os, "fork") or not hasattr(signal, "SIGKILL"):
+        pytest.skip("POSIX os.fork/SIGKILL required")
     from nuplan._fast import external_eval as ext_mod
 
     blob = bytes([0xA5]) * (payload_kb * 1024)
